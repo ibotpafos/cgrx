@@ -59,7 +59,7 @@ fn append_reference_arcs(
         for target in targets {
             if target.provenance == "SYNTAX" {
                 let source_hash = path_hashes
-                    .get(&document.path)
+                    .get(document.path.as_str())
                     .copied()
                     .unwrap_or(Hash32([0; 32]));
                 arcs.push(StoredArc {
@@ -67,7 +67,7 @@ fn append_reference_arcs(
                     target: target.node_id,
                     kind: RelationKind::References,
                     evidence: Some(EdgeEvidence {
-                        path: document.path.clone(),
+                        path: document.path.to_string(),
                         span: ByteRange::new(document.span_start, document.span_end),
                         source_hash,
                         resolver: ResolverClass::SyntaxExact,
@@ -124,7 +124,7 @@ fn append_import_arcs(
                     && let Some(target) = targets.first()
                 {
                     let source_hash = path_hashes
-                        .get(&document.path)
+                        .get(document.path.as_str())
                         .copied()
                         .unwrap_or(Hash32([0; 32]));
                     arcs.push(StoredArc {
@@ -132,7 +132,7 @@ fn append_import_arcs(
                         target: target.node_id,
                         kind: RelationKind::Imports,
                         evidence: Some(EdgeEvidence {
-                            path: document.path.clone(),
+                            path: document.path.to_string(),
                             span: ByteRange::new(document.span_start, document.span_end),
                             source_hash,
                             resolver: ResolverClass::SyntaxExact,
@@ -188,7 +188,7 @@ fn append_import_arcs(
                     for target in targets {
                         if target.provenance == "SYNTAX" {
                             let source_hash = path_hashes
-                                .get(&document.path)
+                                .get(document.path.as_str())
                                 .copied()
                                 .unwrap_or(Hash32([0; 32]));
                             arcs.push(StoredArc {
@@ -196,7 +196,7 @@ fn append_import_arcs(
                                 target: target.node_id,
                                 kind: RelationKind::Imports,
                                 evidence: Some(EdgeEvidence {
-                                    path: document.path.clone(),
+                                    path: document.path.to_string(),
                                     span: ByteRange::new(document.span_start, document.span_end),
                                     source_hash,
                                     resolver: ResolverClass::SyntaxExact,
@@ -372,7 +372,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                 call.path.clone(),
                 call.span_start,
                 call.span_end,
-                call.qualified_name.clone(),
+                call.qualified_name.to_string(),
             ))
         {
             continue;
@@ -527,7 +527,7 @@ pub(super) fn rebuild_arcs_with_cargo(
         {
             call.rust_parameter_target.as_ref().and_then(|proof| {
                 if !call.path.ends_with(".rs")
-                    || path_hashes.get(&call.path) != Some(&proof.source_hash)
+                    || path_hashes.get(call.path.as_str()) != Some(&proof.source_hash)
                 {
                     return None;
                 }
@@ -748,7 +748,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                     let caller_body = ByteRange::new(caller.body_start, caller.body_end);
                     let owner_body = ByteRange::new(owner.body_start, owner.body_end);
                     let call_span = ByteRange::new(call.span_start, call.span_end);
-                    if path_hashes.get(&call.path) != Some(&binding.source_hash)
+                    if path_hashes.get(call.path.as_str()) != Some(&binding.source_hash)
                         || !encloses(&owner_body, &binding.collection)
                         || proof.field.end > binding.collection.start
                         || !encloses(&caller_body, &binding.statement)
@@ -963,7 +963,7 @@ pub(super) fn rebuild_arcs_with_cargo(
             })
         };
         if let (Some(source), Some(target)) = (source, target) {
-            let Some(source_hash) = path_hashes.get(&call.path).copied() else {
+            let Some(source_hash) = path_hashes.get(call.path.as_str()).copied() else {
                 continue;
             };
             arcs.push(StoredArc {
@@ -971,7 +971,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                 target,
                 kind: cgrx_core::RelationKind::Calls,
                 evidence: Some(EdgeEvidence {
-                    path: call.path.clone(),
+                    path: call.path.to_string(),
                     span: ByteRange::new(call.span_start, call.span_end),
                     source_hash,
                     resolver: ResolverClass::SyntaxExact,
@@ -1104,7 +1104,10 @@ fn go_function_declaration(document: &StoredDocument) -> bool {
     document
         .search_text
         .strip_prefix("func")
-        .and_then(|s| s.trim_start().strip_prefix(&document.qualified_name))
+        .and_then(|s| {
+            s.trim_start()
+                .strip_prefix(document.qualified_name.as_str())
+        })
         .is_some_and(|s| s.trim_start().starts_with('('))
 }
 

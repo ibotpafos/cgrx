@@ -24,6 +24,7 @@ mod scan_helpers;
 mod scip_resolution;
 pub mod security;
 mod semantic_rerank;
+mod stored_text;
 mod swift_compiler;
 mod swift_resolution;
 mod target_types;
@@ -210,47 +211,216 @@ fn is_zero(value: &usize) -> bool {
 
 // body_fingerprint is defined in helpers.rs
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+// Index generations keep the existing JSON representation; uncommon language
+// details do not occupy space in every retained graph document.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(from = "StoredDocumentWire", into = "StoredDocumentWire")]
 struct StoredDocument {
+    node_id: u64,
+    qualified_name: stored_text::StoredText,
+    path: stored_text::StoredText,
+    text: stored_text::StoredText,
+    search_text: stored_text::StoredText,
+    span_start: usize,
+    span_end: usize,
+    body_start: usize,
+    body_end: usize,
+    provenance: stored_text::StoredText,
+    semantic_tags: stored_text::StoredTags,
+    details: Option<Box<StoredDocumentDetails>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct StoredDocumentDetails {
+    php_function_target: Option<Box<php_resolution::PhpFunctionTarget>>,
+    php_type_target: Option<Box<php_resolution::PhpTypeTarget>>,
+    rust_module_target: Option<Box<TsLexicalTarget>>,
+    rust_self_target: Option<Box<RustSelfTarget>>,
+    rust_parameter_target: Option<Box<RustParameterTarget>>,
+    ts_lexical_target: Option<Box<TsLexicalTarget>>,
+    ts_constructor_target: Option<Box<TsLexicalTarget>>,
+    go_field_target: Option<Box<GoFieldTarget>>,
+    go_local_constructor_target: Option<Box<GoLocalConstructorTarget>>,
+    java_constructor_target: Option<Box<JavaConstructorTarget>>,
+    semantic_fingerprint: Option<String>,
+    go_receiver_target: Option<Box<GoReceiverTarget>>,
+    go_import_path: Option<String>,
+    go_import_explicit_alias: bool,
+    go_package: Option<String>,
+}
+
+impl StoredDocumentDetails {
+    const EMPTY: Self = Self {
+        php_function_target: None,
+        php_type_target: None,
+        rust_module_target: None,
+        rust_self_target: None,
+        rust_parameter_target: None,
+        ts_lexical_target: None,
+        ts_constructor_target: None,
+        go_field_target: None,
+        go_local_constructor_target: None,
+        java_constructor_target: None,
+        semantic_fingerprint: None,
+        go_receiver_target: None,
+        go_import_path: None,
+        go_import_explicit_alias: false,
+        go_package: None,
+    };
+}
+
+impl PartialEq for StoredDocument {
+    fn eq(&self, other: &Self) -> bool {
+        self.node_id == other.node_id
+            && self.qualified_name == other.qualified_name
+            && self.path == other.path
+            && self.text == other.text
+            && self.search_text == other.search_text
+            && self.span_start == other.span_start
+            && self.span_end == other.span_end
+            && self.body_start == other.body_start
+            && self.body_end == other.body_end
+            && self.provenance == other.provenance
+            && self.semantic_tags == other.semantic_tags
+            && self.details.as_deref().unwrap_or(&EMPTY_DOCUMENT_DETAILS)
+                == other.details.as_deref().unwrap_or(&EMPTY_DOCUMENT_DETAILS)
+    }
+}
+
+impl Eq for StoredDocument {}
+
+static EMPTY_DOCUMENT_DETAILS: StoredDocumentDetails = StoredDocumentDetails::EMPTY;
+
+impl std::ops::Deref for StoredDocument {
+    type Target = StoredDocumentDetails;
+
+    fn deref(&self) -> &Self::Target {
+        self.details
+            .as_deref()
+            .unwrap_or(&StoredDocumentDetails::EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for StoredDocument {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.details
+            .get_or_insert_with(|| Box::new(StoredDocumentDetails::EMPTY))
+    }
+}
+
+impl From<StoredDocumentWire> for StoredDocument {
+    fn from(wire: StoredDocumentWire) -> Self {
+        let details = StoredDocumentDetails {
+            php_function_target: wire.php_function_target,
+            php_type_target: wire.php_type_target,
+            rust_module_target: wire.rust_module_target,
+            rust_self_target: wire.rust_self_target,
+            rust_parameter_target: wire.rust_parameter_target,
+            ts_lexical_target: wire.ts_lexical_target,
+            ts_constructor_target: wire.ts_constructor_target,
+            go_field_target: wire.go_field_target,
+            go_local_constructor_target: wire.go_local_constructor_target,
+            java_constructor_target: wire.java_constructor_target,
+            semantic_fingerprint: wire.semantic_fingerprint,
+            go_receiver_target: wire.go_receiver_target,
+            go_import_path: wire.go_import_path,
+            go_import_explicit_alias: wire.go_import_explicit_alias,
+            go_package: wire.go_package,
+        };
+        Self {
+            node_id: wire.node_id,
+            qualified_name: wire.qualified_name,
+            path: wire.path,
+            text: wire.text,
+            search_text: wire.search_text,
+            span_start: wire.span_start,
+            span_end: wire.span_end,
+            body_start: wire.body_start,
+            body_end: wire.body_end,
+            provenance: wire.provenance,
+            semantic_tags: wire.semantic_tags,
+            details: (details != StoredDocumentDetails::EMPTY).then(|| Box::new(details)),
+        }
+    }
+}
+
+impl From<StoredDocument> for StoredDocumentWire {
+    fn from(document: StoredDocument) -> Self {
+        let details = document
+            .details
+            .map_or(StoredDocumentDetails::EMPTY, |details| *details);
+        Self {
+            php_function_target: details.php_function_target,
+            php_type_target: details.php_type_target,
+            rust_module_target: details.rust_module_target,
+            rust_self_target: details.rust_self_target,
+            rust_parameter_target: details.rust_parameter_target,
+            ts_lexical_target: details.ts_lexical_target,
+            ts_constructor_target: details.ts_constructor_target,
+            go_field_target: details.go_field_target,
+            go_local_constructor_target: details.go_local_constructor_target,
+            java_constructor_target: details.java_constructor_target,
+            semantic_fingerprint: details.semantic_fingerprint,
+            node_id: document.node_id,
+            qualified_name: document.qualified_name,
+            path: document.path,
+            text: document.text,
+            search_text: document.search_text,
+            span_start: document.span_start,
+            span_end: document.span_end,
+            body_start: document.body_start,
+            body_end: document.body_end,
+            provenance: document.provenance,
+            semantic_tags: document.semantic_tags,
+            go_receiver_target: details.go_receiver_target,
+            go_import_path: details.go_import_path,
+            go_import_explicit_alias: details.go_import_explicit_alias,
+            go_package: details.go_package,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct StoredDocumentWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     php_function_target: Option<Box<php_resolution::PhpFunctionTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     php_type_target: Option<Box<php_resolution::PhpTypeTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rust_module_target: Option<TsLexicalTarget>,
+    rust_module_target: Option<Box<TsLexicalTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rust_self_target: Option<Box<RustSelfTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rust_parameter_target: Option<Box<RustParameterTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ts_lexical_target: Option<TsLexicalTarget>,
+    ts_lexical_target: Option<Box<TsLexicalTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ts_constructor_target: Option<TsLexicalTarget>,
+    ts_constructor_target: Option<Box<TsLexicalTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     go_field_target: Option<Box<GoFieldTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    go_local_constructor_target: Option<GoLocalConstructorTarget>,
+    go_local_constructor_target: Option<Box<GoLocalConstructorTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     java_constructor_target: Option<Box<JavaConstructorTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     semantic_fingerprint: Option<String>,
     node_id: u64,
-    qualified_name: String,
-    path: String,
-    text: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    search_text: String,
+    qualified_name: stored_text::StoredText,
+    path: stored_text::StoredText,
+    text: stored_text::StoredText,
+    #[serde(default, skip_serializing_if = "stored_text::StoredText::is_empty")]
+    search_text: stored_text::StoredText,
     span_start: usize,
     span_end: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     body_start: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     body_end: usize,
-    provenance: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    semantic_tags: Vec<String>,
+    provenance: stored_text::StoredText,
+    #[serde(default, skip_serializing_if = "stored_text::StoredTags::is_empty")]
+    semantic_tags: stored_text::StoredTags,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    go_receiver_target: Option<GoReceiverTarget>,
+    go_receiver_target: Option<Box<GoReceiverTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     go_import_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -933,7 +1103,7 @@ impl Runtime {
     pub fn open(state: &Path) -> Result<Self, RuntimeError> {
         let (reader, bytes) = GenerationReader::open_current_with_segment(state, NODES_SEGMENT)
             .map_err(|error| RuntimeError::new("store_open", error.to_string()))?;
-        let mut stored: StoredIndex = serde_json::from_slice(&bytes)
+        let mut stored: StoredIndex = stored_text::with_pool(|| serde_json::from_slice(&bytes))
             .map_err(|error| RuntimeError::new("deserialize", error.to_string()))?;
         drop(bytes);
         if &stored.snapshot != reader.snapshot()
@@ -963,7 +1133,7 @@ impl Runtime {
         let base_traversal_truncated = stored.coverage.traversal_truncated;
         let similarity_background = refactors::SimilarityBackground::ready(
             stored.snapshot.clone(),
-            stored.similarity_index.clone(),
+            std::mem::take(&mut stored.similarity_index),
         );
         Ok(Self {
             quality_cancel: None,
@@ -1063,8 +1233,8 @@ impl Runtime {
                         .find(|document| document.node_id == *node_id)?;
                     Some(Candidate {
                         node_id: document.node_id,
-                        qualified_name: document.qualified_name.clone(),
-                        path: document.path.clone(),
+                        qualified_name: document.qualified_name.to_string(),
+                        path: document.path.to_string(),
                         span: Span {
                             start: document.span_start,
                             end: document.span_end,
@@ -1116,9 +1286,9 @@ impl Runtime {
                 .filter(|document| candidate_ids.contains(&document.node_id))
                 .map(|document| {
                     let text = if document.search_text.is_empty() {
-                        document.text.clone()
+                        document.text.to_string()
                     } else {
-                        document.search_text.clone()
+                        document.search_text.to_string()
                     };
                     (document.node_id, text)
                 })
@@ -1157,14 +1327,14 @@ impl Runtime {
                     path: candidate.path.clone(),
                     span_start: candidate.span.start,
                     span_end: candidate.span.end,
-                    text: document.text.clone(),
+                    text: document.text.to_string(),
                     obligation_ids: obligation_ids.clone(),
                     neighbors: neighbors
                         .get(&candidate.node_id)
                         .cloned()
                         .unwrap_or_default(),
                     uncertainty_penalty: 0,
-                    provenance: document.provenance.clone(),
+                    provenance: document.provenance.to_string(),
                 })
             })
             .collect();

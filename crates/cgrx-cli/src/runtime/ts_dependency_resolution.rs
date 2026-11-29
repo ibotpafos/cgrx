@@ -154,7 +154,7 @@ pub(super) fn append_arcs<F: Borrow<TsFileFacts>>(
                 .any(|t| t == "TS_IMPORT_BINDING")
         {
             if !files
-                .get(&document.path)
+                .get(document.path.as_str())
                 .map(Borrow::borrow)
                 .and_then(|f| f.declaration_facts.as_ref())
                 .is_some_and(|facts| {
@@ -206,7 +206,7 @@ pub(super) fn append_arcs<F: Borrow<TsFileFacts>>(
         else {
             continue;
         };
-        let Some(source_hash) = hashes.get(&document.path).copied() else {
+        let Some(source_hash) = hashes.get(document.path.as_str()).copied() else {
             continue;
         };
         arcs.push(StoredArc {
@@ -214,7 +214,7 @@ pub(super) fn append_arcs<F: Borrow<TsFileFacts>>(
             target: target.node_id,
             kind,
             evidence: Some(EdgeEvidence {
-                path: document.path.clone(),
+                path: document.path.to_string(),
                 span: ByteRange::new(site[0], site[1]),
                 source_hash,
                 resolver: ResolverClass::SyntaxExact,

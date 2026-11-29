@@ -87,7 +87,7 @@ impl super::Runtime {
         let mut matches = matching_symbol_documents(&self.stored, &link.symbol, None);
         matches.retain(|document| {
             document.qualified_name == link.symbol
-                && self.stored.path_hashes.contains_key(&document.path)
+                && self.stored.path_hashes.contains_key(document.path.as_str())
                 && super::scan_helpers::syntax_document(&self.stored, document.node_id).is_some()
         });
         matches.sort_by_key(|document| {
@@ -103,8 +103,8 @@ impl super::Runtime {
             .into_iter()
             .take(limit)
             .map(|document| MemoryCodeCandidate {
-                path: document.path.clone(),
-                symbol: document.qualified_name.clone(),
+                path: document.path.to_string(),
+                symbol: document.qualified_name.to_string(),
                 symbol_ref: self.symbol_reference(document),
                 definition_span: MemoryCodeRange {
                     start: document.span_start,
@@ -165,7 +165,7 @@ impl super::Runtime {
             &document.path,
             document.span_start,
             document.span_end,
-            self.stored.path_hashes.get(&document.path),
+            self.stored.path_hashes.get(document.path.as_str()),
         ))
         .expect("symbol reference contains only serializable index identity fields")
     }
@@ -901,7 +901,7 @@ impl super::Runtime {
                     "symbol_ref":self.symbol_reference(document),
             "symbol":document.qualified_name,
             "path":document.path,
-            "source_hash":self.stored.path_hashes.get(&document.path),
+            "source_hash":self.stored.path_hashes.get(document.path.as_str()),
             "definition_span":{"start":document.span_start,"end":document.span_end},
             "body_span":{"start":document.body_start,"end":document.body_end},
             "declaration":document.text,

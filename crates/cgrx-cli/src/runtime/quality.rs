@@ -206,13 +206,13 @@ impl Runtime {
                 } else if kind == "dead_code" {
                     ids.iter()
                         .filter_map(|id| docs.get(id))
-                        .map(|d| d.search_text.clone())
+                        .map(|d| d.search_text.as_str())
                         .collect::<Vec<_>>()
                         .join("\n")
                 } else {
                     ids.iter()
                         .filter_map(|id| docs.get(id))
-                        .map(|d| d.search_text.clone())
+                        .map(|d| d.search_text.as_str())
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
@@ -247,14 +247,14 @@ impl Runtime {
             let callable =
                 source.contains("fn ") || source.contains("def ") || source.contains("function ");
             let visibility_key = doc.node_id.to_string();
-            let cached_visibility = &old_memo[&doc.path]["visibility"][&visibility_key];
-            let externally_visible = if old_memo[&doc.path]["hash"]
-                == json!(self.stored.path_hashes.get(&doc.path))
+            let cached_visibility = &old_memo[doc.path.as_str()]["visibility"][&visibility_key];
+            let externally_visible = if old_memo[doc.path.as_str()]["hash"]
+                == json!(self.stored.path_hashes.get(doc.path.as_str()))
                 && cached_visibility.is_boolean()
             {
                 cached_visibility.as_bool().unwrap()
             } else {
-                if !prefix_cache.contains_key(&doc.path) {
+                if !prefix_cache.contains_key(doc.path.as_str()) {
                     if prefix_cache.len() >= 500 || prefix_bytes >= 8 * 1024 * 1024 {
                         partial = true;
                         scan_gaps.push(json!({"code":"VISIBILITY_BUDGET","path":doc.path}));
@@ -263,7 +263,7 @@ impl Runtime {
                     match read_source(root, &doc.path) {
                         Ok(text) => {
                             prefix_bytes += text.len();
-                            prefix_cache.insert(doc.path.clone(), text);
+                            prefix_cache.insert(doc.path.to_string(), text);
                         }
                         Err(_) => {
                             partial = true;
@@ -272,11 +272,11 @@ impl Runtime {
                         }
                     }
                 }
-                let prefix = prefix_cache[&doc.path]
+                let prefix = prefix_cache[doc.path.as_str()]
                     .get(..doc.span_start)
                     .and_then(|s| s.rsplit('\n').next())
                     .unwrap_or("");
-                let file_source = &prefix_cache[&doc.path];
+                let file_source = &prefix_cache[doc.path.as_str()];
                 let callable_language = super::pack_for_path(Path::new(&doc.path))
                     .map(|p| p.id())
                     .unwrap_or("");
@@ -306,8 +306,8 @@ impl Runtime {
                     || source.contains("#[")
                     || source.contains("extern ")
             };
-            memo[&doc.path]["hash"] = json!(self.stored.path_hashes.get(&doc.path));
-            memo[&doc.path]["visibility"][&visibility_key] = json!(externally_visible);
+            memo[doc.path.as_str()]["hash"] = json!(self.stored.path_hashes.get(doc.path.as_str()));
+            memo[doc.path.as_str()]["visibility"][&visibility_key] = json!(externally_visible);
             let entry = matches!(name, "main" | "__init__" | "__new__" | "setUp" | "tearDown")
                 || name.starts_with("test")
                 || name.starts_with("__")

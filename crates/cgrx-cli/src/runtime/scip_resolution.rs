@@ -156,7 +156,7 @@ pub(super) fn resolve(
                 .iter()
                 .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY")
     }) {
-        let Some(source_hash) = path_hashes.get(&call.path).copied() else {
+        let Some(source_hash) = path_hashes.get(call.path.as_str()).copied() else {
             continue;
         };
         let Some(source_bytes) = source_by_path.get(call.path.as_str()).copied() else {
@@ -194,7 +194,7 @@ pub(super) fn resolve(
         // Resolve one semantic identity at the callee itself before mapping it
         // to graph nodes. Unknown, local or polymorphic alternatives cannot be
         // discarded to manufacture a unique concrete target.
-        let Some(references) = occurrences.get(&call.path) else {
+        let Some(references) = occurrences.get(call.path.as_str()) else {
             continue;
         };
         let name_span = (name.start, name.end);
@@ -230,7 +230,7 @@ pub(super) fn resolve(
             target,
             kind: RelationKind::Calls,
             evidence: Some(EdgeEvidence {
-                path: call.path.clone(),
+                path: call.path.to_string(),
                 span: ByteRange::new(call.span_start, call.span_end),
                 source_hash,
                 resolver: ResolverClass::ScipConfirmed,

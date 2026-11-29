@@ -244,9 +244,9 @@ impl Runtime {
                 boundary.relations.insert("IMPORTS".to_owned());
                 if boundary.evidence.len() < 8 {
                     let evidence = EdgeEvidence {
-                        path: import.path.clone(),
+                        path: import.path.to_string(),
                         span: ByteRange::new(import.span_start, import.span_end),
-                        source_hash: self.stored.path_hashes[&import.path],
+                        source_hash: self.stored.path_hashes[import.path.as_str()],
                         resolver: ResolverClass::ImportExact,
                         confidence: ConfidenceClass::Proven,
                         assumptions: Vec::new(),
@@ -324,7 +324,7 @@ impl Runtime {
                         let module = self
                             .stored
                             .ts_files
-                            .get(&reference.path)
+                            .get(reference.path.as_str())
                             .and_then(|f| f.facts.declaration_facts.as_ref())
                             .and_then(|f| {
                                 f.imports
@@ -334,7 +334,8 @@ impl Runtime {
                             .map(|i| i.module.as_str());
                         if module.is_some_and(|m| {
                             !m.starts_with('.')
-                                && !ts_modules.contains_key(&(reference.path.clone(), m.to_owned()))
+                                && !ts_modules
+                                    .contains_key(&(reference.path.to_string(), m.to_owned()))
                         }) {
                             ImportResolution::External
                         } else {
@@ -398,9 +399,9 @@ impl Runtime {
             boundary.relations.insert("REFERENCES".to_owned());
             if boundary.evidence.len() < 8 {
                 let evidence = native_evidence.cloned().unwrap_or_else(|| EdgeEvidence {
-                    path: reference.path.clone(),
+                    path: reference.path.to_string(),
                     span: ByteRange::new(reference.span_start, reference.span_end),
-                    source_hash: self.stored.path_hashes[&reference.path],
+                    source_hash: self.stored.path_hashes[reference.path.as_str()],
                     resolver: ResolverClass::TypeExact,
                     confidence: ConfidenceClass::Proven,
                     assumptions: Vec::new(),

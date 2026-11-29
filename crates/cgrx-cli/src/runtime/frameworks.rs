@@ -783,7 +783,7 @@ mod tests {
     use super::*;
 
     fn make_document(path: &str, text: &str, span_start: usize) -> crate::runtime::StoredDocument {
-        crate::runtime::StoredDocument {
+        crate::runtime::StoredDocumentWire {
             php_function_target: None,
             php_type_target: None,
             rust_module_target: None,
@@ -796,21 +796,22 @@ mod tests {
             java_constructor_target: None,
             semantic_fingerprint: None,
             node_id: 1,
-            qualified_name: path.to_owned(),
-            path: path.to_owned(),
-            text: text.to_owned(),
-            search_text: text.to_owned(),
+            qualified_name: path.into(),
+            path: path.into(),
+            text: text.into(),
+            search_text: text.into(),
             span_start,
             span_end: span_start + text.len(),
             body_start: 0,
             body_end: 0,
-            provenance: "SYNTAX".to_owned(),
-            semantic_tags: Vec::new(),
+            provenance: "SYNTAX".into(),
+            semantic_tags: Vec::new().into(),
             go_receiver_target: None,
             go_import_path: None,
             go_import_explicit_alias: false,
             go_package: None,
         }
+        .into()
     }
 
     #[test]

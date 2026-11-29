@@ -78,13 +78,16 @@ pub(super) fn build(
             gaps.extend(
                 reasons
                     .into_iter()
-                    .map(|code| (test.path.clone(), code.to_owned())),
+                    .map(|code| (test.path.to_string(), code.to_owned())),
             );
             if material_gap {
                 continue;
             }
             let Some(line) = reader.line(&test.path, test.span_start) else {
-                gaps.insert((test.path.clone(), "SOURCE_UNVERIFIED_OR_BUDGET".to_owned()));
+                gaps.insert((
+                    test.path.to_string(),
+                    "SOURCE_UNVERIFIED_OR_BUDGET".to_owned(),
+                ));
                 continue;
             };
             if tests.len() >= limit {
@@ -100,7 +103,7 @@ pub(super) fn build(
             let call_depth = chain.len();
             tests.push(json!({
                 "path":test.path,"symbol":test.qualified_name,"line":line,
-                "source_hash":stored.path_hashes.get(&test.path),
+                "source_hash":stored.path_hashes.get(test.path.as_str()),
                 "selection":"test_convention_candidate","execution_status":"not_run",
                 "impact_index":index,"call_chain":chain,
                 "reach":{

@@ -250,7 +250,7 @@ impl Runtime {
             if body_len == 0 || body_len > MAX_PARSE_BYTES.saturating_sub(parsed_bytes) {
                 continue;
             }
-            let Some(&hash) = self.stored.path_hashes.get(&document.path) else {
+            let Some(&hash) = self.stored.path_hashes.get(document.path.as_str()) else {
                 continue;
             };
             let cached = match sources.entry(document.path.as_str()) {

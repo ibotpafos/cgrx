@@ -29,24 +29,28 @@ const UNTRACKED_OPEN_DIRECTORY_LIMIT: usize = 32;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct QueryIndex {
     ready: bool,
-    document_indices_by_path: BTreeMap<String, Vec<usize>>,
-    import_document_indices_by_path: BTreeMap<String, Vec<usize>>,
+    document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
+    import_document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
     syntax_documents_by_node: BTreeMap<u64, Vec<usize>>,
-    syntax_documents_by_name: BTreeMap<String, Vec<usize>>,
+    syntax_documents_by_name: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
     syntax_documents_by_folded_name: BTreeMap<String, Vec<usize>>,
-    syntax_document_indices_by_path: BTreeMap<String, Vec<usize>>,
+    syntax_document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
     definitive_arc_indices: Vec<usize>,
     incoming_definitive_arcs: BTreeMap<u64, Vec<usize>>,
     outgoing_definitive_arcs: BTreeMap<u64, Vec<usize>>,
 }
 
 pub(super) fn rebuild_query_index(stored: &mut StoredIndex) {
-    let mut document_indices_by_path = BTreeMap::<String, Vec<usize>>::new();
-    let mut import_document_indices_by_path = BTreeMap::<String, Vec<usize>>::new();
+    let mut document_indices_by_path =
+        BTreeMap::<super::stored_text::StoredText, Vec<usize>>::new();
+    let mut import_document_indices_by_path =
+        BTreeMap::<super::stored_text::StoredText, Vec<usize>>::new();
     let mut syntax_documents_by_node = BTreeMap::<u64, Vec<usize>>::new();
-    let mut syntax_documents_by_name = BTreeMap::<String, Vec<usize>>::new();
+    let mut syntax_documents_by_name =
+        BTreeMap::<super::stored_text::StoredText, Vec<usize>>::new();
     let mut syntax_documents_by_folded_name = BTreeMap::<String, Vec<usize>>::new();
-    let mut syntax_document_indices_by_path = BTreeMap::<String, Vec<usize>>::new();
+    let mut syntax_document_indices_by_path =
+        BTreeMap::<super::stored_text::StoredText, Vec<usize>>::new();
     let mut live_nodes = BTreeSet::new();
     for (index, document) in stored.documents.iter().enumerate() {
         document_indices_by_path
