@@ -622,7 +622,12 @@ impl Server {
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "cgrx", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": format!(
-                    "Use status first when using CGRX; pass repo: absolute Git root. Recall memory when prior context helps; save useful verified outcomes. Memory is worktree-local. Facts: <=4000 characters; details in source_ref. Updates replace all fields, including task_id. Use orient narrowly; handles are repo/session-bound. Copy symbol_ref; rediscover after changes. Check coverage and source for gaps; empty results prove no absence. Toolset: {}; response profile: {}.",
+                    "Use status first. Skip only for memory_recall with a known worktree and task_id, \
+                     memory_kind=working, include_code=false, no query, id or history. \
+                     Pass repo as absolute Git root. Recall memory when prior context helps. \
+                     Save verified outcomes. Memory is worktree-local. Facts <=4000 chars. Details in source_ref. \
+                     Updates replace all fields. Use orient narrowly. Handles are repo/session-bound. \
+                     Refresh symbol_ref after changes. Check coverage and source. Toolset: {}; response profile: {}.",
                     self.toolset.label(), self.response_profile.label()
                 )
             })),

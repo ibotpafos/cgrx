@@ -21,6 +21,12 @@ graph generation, freshness, changed paths, and coverage state. Repeat after
 switching repositories or after source changes when later evidence depends on
 the refreshed graph.
 
+For a checkpoint-only resume in a known worktree with a known task ID, you may
+skip `status` and call
+`memory_recall(repo=..., memory_kind="working", task_id=..., include_code=false)`.
+Omit `query` and `id`, and leave `include_history` false. All other memory
+operations and graph work follow the status-first workflow.
+
 When checking a server update, inspect `status.server`: its `pid` and optional
 `build_id` identify the running process. Compare the build ID with the installed
 build receipt; a null ID means the binary was not stamped. Repository revision
@@ -90,14 +96,14 @@ graph does not model. A missing graph edge is not proof that code is unused.
 
 ## Use project memory
 
-Recall memory after status when previous decisions, failed attempts, or
+Recall memory when previous decisions, failed attempts, or
 continuation state could affect the task. A Git task does not by itself require
 recall or recording. Save only useful verified decisions, failures, reusable
 procedures, or meaningful checkpoints; routine command success needs no entry.
 Correct existing records rather than duplicating them. Report unavailable memory
 without treating it as empty, and continue without inventing saved results.
 
-When recall is useful, after status use `memory_recall` for relevant decisions, failed
+When recall is useful, use `memory_recall` for relevant decisions, failed
 approaches, procedures or task checkpoints when the server advertises it.
 Keep the query, kind/task filters and token budget specific to the task.
 Use `include_code: true` only when source fragments are needed with memories.
