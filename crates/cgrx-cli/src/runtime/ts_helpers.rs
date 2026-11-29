@@ -259,6 +259,7 @@ pub(super) fn ts_paths_portable_for(
     })
 }
 
+#[cfg(test)]
 pub(super) fn store_ts_presence_blocker(
     relative: &str,
     marker: Hash32,
@@ -289,6 +290,40 @@ pub(super) fn scan_ts_inventory(
     scan_ts_inventory_cached(root, path_hashes, ts_files, configs, &mut BTreeMap::new())
 }
 
+pub(super) struct TsInventoryPlan {
+    pub(super) changed: bool,
+    pub(super) invalid_sources: Vec<(String, Hash32)>,
+    path_hashes: BTreeMap<String, Option<Hash32>>,
+    ts_files: BTreeMap<String, Option<StoredTsFileFacts>>,
+    configs: Option<BTreeMap<String, TsResolutionConfig>>,
+}
+
+impl TsInventoryPlan {
+    pub(super) fn apply(
+        self,
+        path_hashes: &mut BTreeMap<String, Hash32>,
+        ts_files: &mut BTreeMap<String, StoredTsFileFacts>,
+        configs: &mut BTreeMap<String, TsResolutionConfig>,
+    ) -> (bool, Vec<(String, Hash32)>) {
+        apply_delta(path_hashes, self.path_hashes);
+        apply_delta(ts_files, self.ts_files);
+        if let Some(updated) = self.configs {
+            *configs = updated;
+        }
+        (self.changed, self.invalid_sources)
+    }
+}
+
+fn apply_delta<T>(target: &mut BTreeMap<String, T>, delta: BTreeMap<String, Option<T>>) {
+    for (path, value) in delta {
+        if let Some(value) = value {
+            target.insert(path, value);
+        } else {
+            target.remove(&path);
+        }
+    }
+}
+
 pub(super) fn scan_ts_inventory_cached(
     root: &Path,
     path_hashes: &mut BTreeMap<String, Hash32>,
@@ -296,16 +331,32 @@ pub(super) fn scan_ts_inventory_cached(
     configs: &mut BTreeMap<String, TsResolutionConfig>,
     verified_fingerprints: &mut BTreeMap<String, SourceFingerprint>,
 ) -> Result<(bool, Vec<(String, Hash32)>), RuntimeError> {
+    let plan =
+        plan_ts_inventory_cached(root, path_hashes, ts_files, configs, verified_fingerprints);
+    Ok(plan.apply(path_hashes, ts_files, configs))
+}
+
+// Observe each candidate once. Keep only per-path changes, so neither a
+// pinned reader nor a change to one file forces a whole-map copy.
+pub(super) fn plan_ts_inventory_cached(
+    root: &Path,
+    path_hashes: &BTreeMap<String, Hash32>,
+    ts_files: &BTreeMap<String, StoredTsFileFacts>,
+    configs: &BTreeMap<String, TsResolutionConfig>,
+    verified_fingerprints: &mut BTreeMap<String, SourceFingerprint>,
+) -> TsInventoryPlan {
     let mut directory_cache = TsDirectoryCache::default();
     let mut candidates = ts_inventory_candidates(ts_files);
+    let original_configs = configs;
+    let mut hash_delta = BTreeMap::new();
+    let mut files_delta = BTreeMap::new();
     let (collected_configs, config_paths, config_witness) =
         ts_config::collect(root, &candidates, &mut directory_cache);
     #[cfg(test)]
     ts_config::tests::after_collect(root);
-    let mut changed = *configs != collected_configs;
-    *configs = collected_configs;
+    let mut configs = collected_configs;
     candidates.extend(config_paths.iter().cloned());
-    for ((from, _), mapped) in ts_config_modules(ts_files, configs) {
+    for ((from, _), mapped) in ts_config_modules(ts_files, &configs) {
         candidates.extend(cgrx_languages::ts_imports::module_candidates(
             &from, &mapped,
         ));
@@ -332,10 +383,9 @@ pub(super) fn scan_ts_inventory_cached(
                     .get(&relative)
                     .is_some_and(|stored| stored.inventory_only)
                 {
-                    ts_files.remove(&relative);
-                    path_hashes.remove(&relative);
+                    files_delta.insert(relative.clone(), None);
+                    hash_delta.insert(relative.clone(), None);
                     configs.remove(&relative);
-                    changed = true;
                 }
                 continue;
             }
@@ -348,8 +398,20 @@ pub(super) fn scan_ts_inventory_cached(
                 {
                     invalid_sources.push((relative, marker));
                 } else {
-                    store_ts_presence_blocker(&relative, marker, path_hashes, ts_files, configs);
-                    changed = true;
+                    let blocker = StoredTsFileFacts {
+                        source_hash: marker,
+                        facts: TsFileFacts::default(),
+                        inventory_only: true,
+                    };
+                    if ts_files.get(&relative) != Some(&blocker) {
+                        files_delta.insert(relative.clone(), Some(blocker));
+                    }
+                    if path_hashes.get(&relative) != Some(&marker) {
+                        hash_delta.insert(relative.clone(), Some(marker));
+                    }
+                    if is_ts_resolution_config(Path::new(&relative)) {
+                        configs.insert(relative.clone(), TsResolutionConfig::default());
+                    }
                 }
                 continue;
             }
@@ -409,23 +471,37 @@ pub(super) fn scan_ts_inventory_cached(
         let current = ts_files.get(&relative);
         if current.map(|stored| stored.source_hash) != Some(hash) {
             let inventory_only = current.is_none_or(|stored| stored.inventory_only);
-            ts_files.insert(
+            files_delta.insert(
                 relative.clone(),
-                StoredTsFileFacts {
+                Some(StoredTsFileFacts {
                     source_hash: hash,
                     facts,
                     inventory_only,
-                },
+                }),
             );
-            path_hashes.insert(relative.clone(), hash);
-            changed = true;
+            hash_delta.insert(relative.clone(), Some(hash));
         }
     }
     // Configs read during discovery must still equal the bytes inventoried in
     // this pass; a race invalidates proof rather than retargeting stale candidates.
-    changed |=
-        ts_config::validate_final(root, configs, path_hashes, &config_witness, |p| fs::read(p));
-    Ok((changed, invalid_sources))
+    ts_config::validate_final(
+        root,
+        &mut configs,
+        |path| match hash_delta.get(path) {
+            Some(new) => *new,
+            None => path_hashes.get(path).copied(),
+        },
+        &config_witness,
+        |p| fs::read(p),
+    );
+    let configs = (configs != *original_configs).then_some(configs);
+    TsInventoryPlan {
+        changed: configs.is_some() || !hash_delta.is_empty() || !files_delta.is_empty(),
+        invalid_sources,
+        path_hashes: hash_delta,
+        ts_files: files_delta,
+        configs,
+    }
 }
 
 // Pass-local only: do not retain filesystem absence/presence across refreshes.
@@ -533,5 +609,160 @@ pub(super) fn source_fingerprint(metadata: &fs::Metadata) -> SourceFingerprint {
         modified_nanoseconds: metadata.mtime_nsec(),
         changed_seconds: metadata.ctime(),
         changed_nanoseconds: metadata.ctime_nsec(),
+    }
+}
+
+#[cfg(test)]
+mod inventory_plan_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ID: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cgrx-inventory-plan-{}-{}",
+                std::process::id(),
+                ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("main.ts"), SOURCE).unwrap();
+            fs::write(root.join("worker.ts"), "export function target() {}\n").unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    const SOURCE: &str = "import { target } from './worker'; export function caller(){target();}";
+    fn inventory(
+        root: &Path,
+    ) -> (
+        BTreeMap<String, Hash32>,
+        BTreeMap<String, StoredTsFileFacts>,
+        BTreeMap<String, TsResolutionConfig>,
+    ) {
+        let hash = Hash32(*blake3::hash(SOURCE.as_bytes()).as_bytes());
+        let mut hashes = BTreeMap::from([("main.ts".to_owned(), hash)]);
+        let mut files = BTreeMap::from([(
+            "main.ts".to_owned(),
+            StoredTsFileFacts {
+                source_hash: hash,
+                facts: TsFileFacts::parse("main.ts", SOURCE.as_bytes()),
+                inventory_only: false,
+            },
+        )]);
+        let mut configs = BTreeMap::new();
+        scan_ts_inventory(root, &mut hashes, &mut files, &mut configs).unwrap();
+        (hashes, files, configs)
+    }
+    fn assert_borrowed(plan: &TsInventoryPlan) {
+        assert!(plan.path_hashes.is_empty(), "unchanged hashes were copied");
+        assert!(
+            plan.ts_files.is_empty(),
+            "unchanged declaration ledger was copied"
+        );
+        assert!(
+            plan.configs.is_none(),
+            "unchanged configuration was replaced"
+        );
+    }
+    #[test]
+    fn unchanged_inventory_returns_no_map_replacements() {
+        let fixture = Fixture::new();
+        let (hashes, files, configs) = inventory(&fixture.0);
+        let mut proofs = BTreeMap::new();
+        for _ in 0..2 {
+            let plan = plan_ts_inventory_cached(&fixture.0, &hashes, &files, &configs, &mut proofs);
+            assert!(!plan.changed);
+            assert!(plan.invalid_sources.is_empty());
+            assert_borrowed(&plan);
+        }
+    }
+    #[test]
+    fn discarded_inventory_edit_preserves_inputs_and_can_be_planned_again() {
+        let fixture = Fixture::new();
+        let (hashes, files, configs) = inventory(&fixture.0);
+        let before = (hashes.clone(), files.clone(), configs.clone());
+        fs::write(
+            fixture.0.join("worker.ts"),
+            "export function changed() {}\n",
+        )
+        .unwrap();
+        let mut proofs = BTreeMap::new();
+        let first = plan_ts_inventory_cached(&fixture.0, &hashes, &files, &configs, &mut proofs);
+        assert!(first.changed);
+        assert_eq!(
+            first
+                .path_hashes
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["worker.ts"]
+        );
+        assert_eq!(
+            first
+                .ts_files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["worker.ts"]
+        );
+        assert!(first.invalid_sources.is_empty());
+        assert_eq!(
+            (&hashes, &files, &configs),
+            (&before.0, &before.1, &before.2)
+        );
+        let second = plan_ts_inventory_cached(&fixture.0, &hashes, &files, &configs, &mut proofs);
+        assert_eq!(first.path_hashes, second.path_hashes);
+        assert_eq!(first.ts_files, second.ts_files);
+        let (mut actual_hashes, mut actual_files, mut actual_configs) = before;
+        second.apply(&mut actual_hashes, &mut actual_files, &mut actual_configs);
+        let next = plan_ts_inventory_cached(
+            &fixture.0,
+            &actual_hashes,
+            &actual_files,
+            &actual_configs,
+            &mut proofs,
+        );
+        assert!(!next.changed);
+        assert_borrowed(&next);
+    }
+    #[test]
+    fn missing_inventory_target_is_removed_only_on_apply() {
+        let fixture = Fixture::new();
+        let (mut hashes, mut files, mut configs) = inventory(&fixture.0);
+        assert!(files["worker.ts"].inventory_only);
+        fs::remove_file(fixture.0.join("worker.ts")).unwrap();
+        let plan =
+            plan_ts_inventory_cached(&fixture.0, &hashes, &files, &configs, &mut BTreeMap::new());
+        assert!(plan.changed && plan.invalid_sources.is_empty());
+        assert!(files.contains_key("worker.ts") && hashes.contains_key("worker.ts"));
+        let (changed, invalid) = plan.apply(&mut hashes, &mut files, &mut configs);
+        assert!(changed && invalid.is_empty());
+        assert!(!files.contains_key("worker.ts") && !hashes.contains_key("worker.ts"));
+    }
+    #[test]
+    fn changed_proven_source_is_reported_without_replacing_published_maps() {
+        let fixture = Fixture::new();
+        let (hashes, files, configs) = inventory(&fixture.0);
+        let mut proofs = BTreeMap::new();
+        let original = plan_ts_inventory_cached(&fixture.0, &hashes, &files, &configs, &mut proofs);
+        assert_borrowed(&original);
+        let source = "export function replacement() {}\n";
+        fs::write(fixture.0.join("main.ts"), source).unwrap();
+        let plan = plan_ts_inventory_cached(&fixture.0, &hashes, &files, &configs, &mut proofs);
+        assert_eq!(
+            plan.invalid_sources,
+            vec![(
+                "main.ts".to_owned(),
+                Hash32(*blake3::hash(source.as_bytes()).as_bytes())
+            )]
+        );
+        assert_borrowed(&plan);
+        assert_ne!(hashes["main.ts"], plan.invalid_sources[0].1);
     }
 }

@@ -547,7 +547,7 @@ pub(super) fn mapped(
 pub(super) fn validate_final(
     root: &Path,
     configs: &mut BTreeMap<String, TsResolutionConfig>,
-    path_hashes: &BTreeMap<String, Hash32>,
+    path_hash: impl Fn(&str) -> Option<Hash32>,
     witness: &Witness,
     mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
 ) -> bool {
@@ -577,8 +577,7 @@ pub(super) fn validate_final(
     for config in configs.values_mut() {
         if !coherent
             || config.dependencies.iter().any(|(path, expected)| {
-                path_hashes.get(path) != Some(expected)
-                    || observed.get(path) != Some(&Some(*expected))
+                path_hash(path) != Some(*expected) || observed.get(path) != Some(&Some(*expected))
             })
         {
             config.supported = false;
@@ -755,7 +754,7 @@ pub(super) mod tests {
             assert!(!validate_final(
                 Path::new("fixture"),
                 &mut configs,
-                &hashes,
+                |path| hashes.get(path).copied(),
                 &Witness::default(),
                 |p| {
                     *reads.entry(p.to_owned()).or_default() += 1;
@@ -772,7 +771,7 @@ pub(super) mod tests {
         assert!(validate_final(
             Path::new("fixture"),
             &mut configs,
-            &hashes,
+            |path| hashes.get(path).copied(),
             &Witness::default(),
             |_| Ok(b"changed".to_vec())
         ));
@@ -853,7 +852,7 @@ pub(super) mod tests {
         assert!(validate_final(
             Path::new("fixture"),
             &mut configs,
-            &hashes,
+            |path| hashes.get(path).copied(),
             &Witness::default(),
             |_| {
                 reads += 1;
@@ -869,7 +868,12 @@ pub(super) mod tests {
             assert!(validate_final(
                 Path::new("fixture"),
                 &mut configs,
-                if fail_read { &hashes } else { &inventory },
+                |path| if fail_read {
+                    hashes.get(path)
+                } else {
+                    inventory.get(path)
+                }
+                .copied(),
                 &Witness::default(),
                 |_| {
                     if fail_read {
@@ -888,7 +892,7 @@ pub(super) mod tests {
         assert!(validate_final(
             &temp.0,
             &mut configs,
-            &hashes,
+            |path| hashes.get(path).copied(),
             &witness,
             |_| {
                 fs::write(temp.0.join("src/sub/tsconfig.json"), "{}").unwrap();
