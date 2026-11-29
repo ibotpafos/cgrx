@@ -321,6 +321,10 @@ fn has_budget_exclusions(report: &cgrx_cli::OrientReport) -> bool {
 }
 
 impl ToolBackend for RuntimeMcpBackend {
+    fn relieve_memory(&mut self) {
+        self.runtime.cancel_pending_similarity();
+    }
+
     fn maintenance_wait(&self) -> Option<Duration> {
         self.quality_refresh_due
             .map(|due| due.saturating_duration_since(Instant::now()))

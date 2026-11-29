@@ -313,13 +313,16 @@ impl Router {
         }
         self.model_releases += u64::from(cgrx_store::release_memory_model());
         resources::relieve();
-        // The router can only purge its own allocator. Give an isolated owner
-        // the same pressure relief before deciding to drop its verified graph.
+        // Reclaim speculative work before dropping a verified graph.
         for entry in self.entries.values_mut() {
-            if let EntryBackend::Worker(worker) = &mut entry.backend {
-                let _ = worker.relieve();
+            match &mut entry.backend {
+                EntryBackend::Worker(worker) => {
+                    let _ = worker.relieve();
+                }
+                EntryBackend::Local(server) => server.relieve_backend_memory(),
             }
         }
+        resources::relieve();
         while self
             .footprint()
             .is_some_and(|bytes| bytes > self.limits.memory_bytes)

@@ -205,6 +205,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         if line.trim_end() == TRIM {
+            server.relieve_backend_memory();
             crate::resources::relieve();
             writeln!(stdout, "{TRIMMED}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;

@@ -291,11 +291,12 @@ impl SimilarityBackground {
             }
         }
     }
-}
-
-impl Drop for SimilarityBackground {
-    fn drop(&mut self) {
-        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+    fn cancel_pending(&mut self) {
+        {
+            let mut state = self.write_state();
+            self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+            state.building = false;
+        }
         self.shared
             .queue
             .lock()
@@ -312,6 +313,12 @@ impl Drop for SimilarityBackground {
         {
             let _ = worker.join();
         }
+    }
+}
+
+impl Drop for SimilarityBackground {
+    fn drop(&mut self) {
+        self.cancel_pending();
     }
 }
 
@@ -1140,6 +1147,10 @@ fn scan_candidates_direct<'a>(
 }
 
 impl Runtime {
+    pub fn cancel_pending_similarity(&mut self) {
+        self.similarity_background.cancel_pending();
+    }
+
     pub(super) fn schedule_similarity_index_rebuild(&self) {
         let input = SimilarityBuildInput::from_stored(&self.stored);
         self.similarity_background
@@ -1795,6 +1806,41 @@ mod tests {
         Similarity, fingerprint_text, is_callable_candidate, jaccard, normalized_tokens,
         rank_similarity, reserve_evidence, similarity,
     };
+
+    #[test]
+    fn pressure_cancels_pending_similarity_without_discarding_ready_evidence() {
+        let snapshot = cgrx_core::RepoSnapshot {
+            repo_revision: "revision".into(),
+            working_tree_digest: cgrx_core::Hash32([0; 32]),
+            graph_generation: 1,
+        };
+        let input = super::SimilarityBuildInput {
+            documents: Vec::new(),
+            arcs: Vec::new(),
+            path_hashes: Default::default(),
+        };
+        let mut background = super::SimilarityBackground::ready(
+            snapshot.clone(),
+            super::build_similarity_index_from_input(&input),
+        );
+        let ready = background.ready_index(&snapshot).unwrap();
+        background.cancel_pending();
+        assert!(super::Arc::ptr_eq(
+            &ready,
+            &background.ready_index(&snapshot).unwrap()
+        ));
+
+        background.write_state().building = true;
+        let epoch = background.shared.epoch.load(super::Ordering::Acquire);
+        background.shared.queue.lock().unwrap().pending = Some((epoch, snapshot, input));
+        background.cancel_pending();
+        assert!(!background.read_state().building);
+        assert!(background.shared.queue.lock().unwrap().pending.is_none());
+        assert_ne!(
+            background.shared.epoch.load(super::Ordering::Acquire),
+            epoch
+        );
+    }
 
     #[test]
     fn similarity_source_shares_retained_document_text() {

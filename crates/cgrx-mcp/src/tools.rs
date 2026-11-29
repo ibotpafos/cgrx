@@ -55,6 +55,8 @@ struct MetricsLog {
 }
 
 pub trait ToolBackend: Send + Sync {
+    fn relieve_memory(&mut self) {}
+
     fn maintenance_wait(&self) -> Option<Duration> {
         None
     }
@@ -404,6 +406,12 @@ impl Server {
             metrics_log: None,
             toolset: Toolset::Full,
             response_profile: ResponseProfile::Full,
+        }
+    }
+
+    pub fn relieve_backend_memory(&mut self) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.relieve_memory();
         }
     }
 
