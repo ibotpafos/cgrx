@@ -48,6 +48,22 @@ try {
    let background;for(let i=0;i<50;i++){background=(await invoke('get_quality_index_status')).raw;if(background.phase==='ready'&&background.fresh)break;await new Promise(r=>setTimeout(r,100));}assert.equal(background.phase,'ready');assert.equal(background.fresh,true);
    const record={fact:'Contract test fixture decision',confidence:700,source_kind:'user',source_ref:'contract://fixture/user-note',memory_kind:'semantic'};
    const saved=await invoke('memory_record',record);const id=saved.raw.record?.id??saved.raw.id??saved.text.id;assert.ok(id,JSON.stringify(saved));
+   const batchRecord={...record,fact:'Contract batch fixture decision'};
+   const batchArgs={records:[record,{...record,confidence:'private invalid input'},batchRecord,batchRecord]};
+   const batch=(await invoke('memory_record_batch',batchArgs)).raw.results;
+   assert.deepEqual(batch.map(row=>row.status),['duplicate','error','created','duplicate']);
+   assert.deepEqual(batch[1],{status:'error',code:'cgrx.invalid_arguments'});
+   assert.equal(batch[0].id,id);
+   assert.equal(batch[2].id,batch[3].id);
+   assert.equal(batch[2].version,1);
+   const repeated=(await invoke('memory_record_batch',batchArgs)).raw.results;
+   assert.deepEqual(repeated.map(row=>row.status),['duplicate','error','duplicate','duplicate']);
+   assert.equal(repeated[2].id,batch[2].id);
+   for(const [query,expectedId] of [[record.fact,id],[batchRecord.fact,batch[2].id]]) {
+    const batchRecall=(await invoke('memory_recall',{query,limit:5})).raw;
+    assert.ok(JSON.stringify(batchRecall).includes(expectedId));
+   }
+   await invoke('memory_record_batch',{records:Array(17).fill(batchRecord)},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('memory_recall',{query:'Contract test fixture',limit:5});
    await invoke('memory_update',{id,expected_version:1,reason:'contract update',record:{...record,fact:'Updated contract fixture decision'}});
    await invoke('memory_forget',{id,expected_version:2});

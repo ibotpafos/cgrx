@@ -566,6 +566,9 @@ impl Router {
             let inner = entry.unwrap_handle(handle)?;
             args.insert("handle".to_owned(), json!(inner));
         }
+        if name == "memory_record_batch" {
+            args.insert("repo".to_owned(), json!(root));
+        }
         let frame = json!({"jsonrpc":"2.0","id":request.id,"method":"tools/call","params":{"name":name,"arguments":args}});
         let (mut response, released) = match entry.backend.dispatch(&frame.to_string()) {
             Ok(reply) => reply,

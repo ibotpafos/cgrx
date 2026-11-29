@@ -414,6 +414,53 @@ fn multi_repo_architecture_returns_snapshot_bound_package_projection() {
 }
 
 #[test]
+fn batch_routes_only_the_explicit_worktree_and_rejects_bad_envelopes() {
+    let d = Dir::new();
+    let a = d.repo("batch-a", "fn main() {}\n");
+    let b = d.repo("batch-b", "fn main() {}\n");
+    let mut m = Mcp::new(&d.0, "1", &d.0.join("log"));
+    let note = json!({"fact":"A routed batch note","confidence":900,
+        "source_kind":"tool","source_ref":"isolated fixture"});
+    let mut nested = note.clone();
+    nested["repo"] = json!(b);
+    let too_many = m.tool(
+        "memory_record_batch",
+        json!({"repo":a,"records":vec![note.clone();17]}),
+    );
+    error(&too_many, "cgrx.invalid_arguments");
+    let invalid_root = m.tool(
+        "memory_record_batch",
+        json!({"repo":a.join(".git"),"records":[note.clone()]}),
+    );
+    error(&invalid_root, "cgrx.invalid_repository");
+    assert!(!a.join(".cgrx/memory/agent.mv2").exists());
+    assert!(!b.join(".cgrx/memory/agent.mv2").exists());
+
+    let saved = m.tool(
+        "memory_record_batch",
+        json!({"repo":a,"records":[nested,note,note]}),
+    );
+    let data = &saved["result"]["structuredContent"];
+    assert_eq!(
+        data["results"][0],
+        json!({"status":"error","code":"cgrx.invalid_arguments"}),
+        "{saved}"
+    );
+    assert_eq!(data["results"][1]["status"], "created");
+    assert_eq!(data["results"][2]["status"], "duplicate");
+    assert_eq!(data["results"][1]["id"], data["results"][2]["id"]);
+    assert!(!b.join(".cgrx/memory/agent.mv2").exists());
+    let id = &data["results"][1]["id"];
+    let other = m.tool("memory_recall", json!({"repo":b,"id":id}));
+    assert_eq!(other["result"]["structuredContent"]["results"], json!([]));
+    let recalled = m.tool("memory_recall", json!({"repo":a,"id":id}));
+    assert_eq!(
+        recalled["result"]["structuredContent"]["results"][0]["fact"],
+        note["fact"]
+    );
+}
+
+#[test]
 fn multi_repo_memory_survives_eviction_restart_and_checks_current_sources() {
     let d = Dir::new();
     let a = d.repo("memory-a", "fn parse() {}\n");
@@ -2480,8 +2527,8 @@ fn single_repo_presets_match_the_wire_schema_and_reject_unadvertised_tools() {
     let schema: Vec<Value> = serde_json::from_str(&cgrx_mcp::model_visible_schema_json()).unwrap();
     for (preset, count) in [
         (Toolset::Minimal, 10),
-        (Toolset::Standard, 17),
-        (Toolset::Full, 29),
+        (Toolset::Standard, 18),
+        (Toolset::Full, 30),
     ] {
         let mut server = Server::new(RepoSnapshot {
             repo_revision: String::new(),

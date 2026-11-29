@@ -58,7 +58,7 @@ Memvid core **2.0.140** and FastEmbed **5.2.0** are pinned to compatible ONNX Ru
 
 ## MCP commands
 
-Memory requires an attached repository backend. Multi-repo calls require the absolute Git worktree root in `repo`. Single-repo mode derives it and accepts `repo` only when it matches. The server refreshes its snapshot before memory operations. `standard` and `full` expose all four commands; `minimal` exposes only recall.
+Memory requires an attached repository backend. Multi-repo calls require the absolute Git worktree root in `repo`. Single-repo mode derives it and accepts `repo` only when it matches. The server refreshes its snapshot before memory operations. `standard` and `full` expose all five commands; `minimal` exposes only recall.
 
 ### Record
 
@@ -84,6 +84,21 @@ checkpoint, use `memory_update` with the returned ID/version and a complete
 replacement; omitting its explicit expiry starts a new 24-hour window.
 
 A task checkpoint can instead use `memory_kind: working`, `task_id: parser-fix`, `source_kind: agent`, and `source_ref: parser-fix checkpoint`, omitting the code path/span.
+
+### Batch recording
+
+`memory_record_batch` takes one absolute worktree root as `repo` and a
+`records` array of 1–16 items. Each item uses the `memory_record` fields
+without its own `repo`. Records remain separate and use the same identity
+and revision checks as single writes.
+
+The result contains `results` in input order. A `created` or `duplicate`
+row includes `id` and `version`; an `error` row includes a typed `code`
+without note text. Invalid items do not stop other items. An invalid batch
+envelope or worktree rejects the whole request before any write. When
+`cgrx.memory_write_uncertain` includes an ID and expected version,
+reconcile it with `memory_recall` before retrying. The server does not
+retry an uncertain identity during the same batch.
 
 ### Recall
 
@@ -152,6 +167,7 @@ When the result cannot be confirmed, `cgrx.memory_write_uncertain` carries `id`,
 SDK index fragmentation can exhaust capacity even when the stored facts are small. On a typed pre-journal capacity rejection, CGRX rebuilds a disposable file under the existing writer lock. It preserves all visible historical versions, duplicate multiplicities, frame metadata and embedding bits, then checks the complete inventory through a fresh read-only reopen before atomic publication. One append retry follows this verified rebuild. This does not raise the SDK's capacity or replay uncertain commits. If the compacted store still cannot fit the mutation, `cgrx.memory_capacity_exhausted` reports the sizes and `mutation_applied:false`.
 
 Usage and metrics logs contain tool names, timings and counts, without memory facts, queries, references or IDs. Uncertain-write errors include a bounded `backend_class` and `io_kind`; they do not expose potentially private SDK diagnostic strings.
+
 
 ## Migration and maintenance
 

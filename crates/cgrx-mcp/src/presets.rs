@@ -126,6 +126,7 @@ impl Toolset {
                 "check_index_coverage",
                 "orient",
                 "memory_record",
+                "memory_record_batch",
                 "memory_update",
                 "memory_forget",
                 "expand",
@@ -146,6 +147,7 @@ impl Toolset {
                 "check_index_coverage",
                 "orient",
                 "memory_record",
+                "memory_record_batch",
                 "memory_update",
                 "memory_forget",
                 "expand",
@@ -257,7 +259,12 @@ mod tests {
         assert!(names.contains(&"get_code_snippet"));
         assert!(names.contains(&"check_index_coverage"));
         assert!(names.contains(&"memory_recall"));
-        for write in ["memory_record", "memory_update", "memory_forget"] {
+        for write in [
+            "memory_record",
+            "memory_record_batch",
+            "memory_update",
+            "memory_forget",
+        ] {
             assert!(!names.contains(&write));
         }
         assert_eq!(names.len(), 10);
@@ -272,10 +279,15 @@ mod tests {
         assert!(names.contains(&"orient"));
         assert!(names.contains(&"expand"));
         assert!(names.contains(&"get_architecture"));
-        for memory in ["memory_record", "memory_update", "memory_forget"] {
+        for memory in [
+            "memory_record",
+            "memory_record_batch",
+            "memory_update",
+            "memory_forget",
+        ] {
             assert!(names.contains(&memory));
         }
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
     }
 
     #[test]
@@ -290,7 +302,7 @@ mod tests {
         assert!(names.contains(&"ingest_runtime_evidence"));
         assert!(!names.contains(&"find_similar"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 29);
+        assert_eq!(names.len(), 30);
     }
 
     #[test]
