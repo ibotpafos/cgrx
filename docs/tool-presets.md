@@ -9,8 +9,8 @@ managed calls may refresh persistent indexes and session state.
 | Preset | Count | Tools |
 | --- | ---: | --- |
 | `minimal` | 10 | `status`, `memory_recall`, `search_graph`, `get_outline`, `trace_path`, `find_usages`, `get_code_snippet`, `check_index_coverage`, `check_framework_gates`, `check_security_gates` |
-| `standard` | 17 | `minimal` + `orient`, `expand`, `get_architecture`, `explain_symbol`, `memory_record`, `memory_update`, `memory_forget` |
-| `full` | 29 | `standard` + `find_examples`, `scan_risks`, `check_change_gates`, `check_repository_gates`, `ingest_runtime_evidence`, `suggest_refactors`, `detect_dead_code`, `list_quality_candidates`, `get_candidate_details`, `prepare_candidate_patch`, `get_quality_index_status`, `update_quality_candidate_status` |
+| `standard` | 18 | `minimal` + `orient`, `expand`, `get_architecture`, `explain_symbol`, `memory_record`, `memory_record_batch`, `memory_update`, `memory_forget` |
+| `full` | 30 | `standard` + `find_examples`, `scan_risks`, `check_change_gates`, `check_repository_gates`, `ingest_runtime_evidence`, `suggest_refactors`, `detect_dead_code`, `list_quality_candidates`, `get_candidate_details`, `prepare_candidate_patch`, `get_quality_index_status`, `update_quality_candidate_status` |
 
 Single-repository serving defaults to **standard**. Multi-repository serving
 defaults to **full** for compatibility. `find_similar` is not a wire tool and is

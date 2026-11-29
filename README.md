@@ -470,6 +470,7 @@ is not required by the released executable.
 | orient | Budgeted task context |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
+| memory_record_batch | Record 1–16 independent notes in one worktree with ordered result statuses |
 | memory_recall | Retrieve project memory with local multilingual search and source freshness |
 | memory_update | Correct a record with version checking and retained history |
 | memory_forget | Remove all versions of a memory from recall and search |

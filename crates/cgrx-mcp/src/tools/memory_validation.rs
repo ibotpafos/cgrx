@@ -1,9 +1,46 @@
 use super::*;
 
+pub(super) const MAX_MEMORY_BATCH: usize = 16;
+
+fn validate_batch(value: &Value) -> Result<(), JsonRpcError> {
+    let arguments = value
+        .as_object()
+        .ok_or_else(|| invalid("records", "batch arguments must be an object"))?;
+    if !arguments
+        .get("repo")
+        .and_then(Value::as_str)
+        .is_some_and(|repo| Path::new(repo).is_absolute())
+    {
+        return Err(JsonRpcError::typed(
+            -32602,
+            "cgrx.invalid_repository",
+            "repo must be an absolute Git worktree root",
+        ));
+    }
+    if arguments
+        .keys()
+        .any(|key| !matches!(key.as_str(), "repo" | "records"))
+    {
+        return Err(invalid("records", "batch accepts only repo and records"));
+    }
+    if !arguments
+        .get("records")
+        .and_then(Value::as_array)
+        .is_some_and(|records| (1..=MAX_MEMORY_BATCH).contains(&records.len()))
+    {
+        return Err(invalid(
+            "records",
+            &format!("records must be an array of 1..{MAX_MEMORY_BATCH} items"),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate memory arguments before loading an index or acquiring shared resources.
 /// Source, revision and version checks still run against the refreshed repository.
 pub fn validate_memory_arguments(name: &str, value: &Value) -> Result<(), JsonRpcError> {
     match name {
+        "memory_record_batch" => validate_batch(value),
         "memory_record" => validate_record(&from_value(value.clone())?, ""),
         "memory_update" => {
             let args: MemoryUpdateArguments = from_value(value.clone())?;
@@ -47,7 +84,10 @@ pub fn validate_memory_arguments(name: &str, value: &Value) -> Result<(), JsonRp
     }
 }
 
-fn validate_record(args: &MemoryRecordArguments, prefix: &str) -> Result<(), JsonRpcError> {
+pub(super) fn validate_record(
+    args: &MemoryRecordArguments,
+    prefix: &str,
+) -> Result<(), JsonRpcError> {
     text(
         &args.fact,
         &format!("{prefix}fact"),

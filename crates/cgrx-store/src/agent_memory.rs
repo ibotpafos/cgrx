@@ -491,6 +491,29 @@ impl MemoryStore {
         input: &AgentMemoryInput,
         now: u64,
     ) -> io::Result<AgentMemoryPublication> {
+        self.publish(self.prepare_agent_record(input, now)?)
+    }
+
+    /// Run the same record operation only if the caller accepts its canonical
+    /// identity. Batch callers use this to avoid retrying an uncertain write.
+    pub fn agent_record_if(
+        &self,
+        input: &AgentMemoryInput,
+        now: u64,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> io::Result<Option<AgentMemoryPublication>> {
+        let record = self.prepare_agent_record(input, now)?;
+        if !allowed(&record.decision.id) {
+            return Ok(None);
+        }
+        self.publish(record).map(Some)
+    }
+
+    fn prepare_agent_record(
+        &self,
+        input: &AgentMemoryInput,
+        now: u64,
+    ) -> io::Result<AgentMemoryRecord> {
         let mut record = self.prepare(input, now)?;
         let mut identity = record.clone();
         identity.decision.recorded_unix_nanos = 0;
@@ -499,7 +522,7 @@ impl MemoryStore {
             identity.decision.valid_until_unix_nanos = None;
         }
         record.decision.id = fingerprint(&identity)?;
-        self.publish(record)
+        Ok(record)
     }
 
     pub(crate) fn publish_legacy(
@@ -2874,6 +2897,31 @@ mod tests {
                     .to_string_lossy()
                     .starts_with(".agent-recovery-"))
         );
+    }
+
+    #[test]
+    fn record_guard_uses_canonical_identity_and_can_prevent_mutation() {
+        let f = Fixture::new();
+        let input = f.input("canonical record");
+        let absent = f.store.agent_record_if(&input, NOW, |_| false).unwrap();
+        assert!(absent.is_none());
+        assert!(f.store.all_agent_records().unwrap().is_empty());
+        let first = f.store.agent_record(&input, NOW).unwrap();
+        let skipped = f
+            .store
+            .agent_record_if(&input, NOW + 10, |id| {
+                assert_eq!(id, first.record.decision.id);
+                false
+            })
+            .unwrap();
+        assert!(skipped.is_none());
+        let duplicate = f
+            .store
+            .agent_record_if(&input, NOW + 10, |_| true)
+            .unwrap()
+            .unwrap();
+        assert!(duplicate.duplicate);
+        assert_eq!(duplicate.record, first.record);
     }
 
     #[test]
