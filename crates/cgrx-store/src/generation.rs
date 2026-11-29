@@ -204,7 +204,7 @@ impl GenerationWriter {
     }
 
     /// Verify live input under the writer lock immediately before switching CURRENT.
-    /// Failure leaves the verified generation orphaned, not visible through CURRENT.
+    /// On input rejection, keep CURRENT and discard the unpublished generation.
     pub fn publish_if(self, check_input: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         if !self.validated {
             return Err(io::Error::new(
@@ -238,7 +238,14 @@ impl GenerationWriter {
         publish_current(
             &self.root,
             self.snapshot.graph_generation,
-            check_input,
+            || {
+                check_input().inspect_err(|_| {
+                    // This directory was created by this lock holder and never named by CURRENT.
+                    let _ = fs::remove_dir_all(&self.final_path);
+                    let _ =
+                        segment::sync_dir(self.final_path.parent().expect("generation has parent"));
+                })
+            },
             |site, boundary| {
                 self.crash_at(site, boundary);
             },
