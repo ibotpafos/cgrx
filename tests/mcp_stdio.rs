@@ -489,6 +489,13 @@ fn initialize_advertises_compact_evidence_workflow() {
     );
     let instructions = response["result"]["instructions"].as_str().unwrap();
     assert!(instructions.starts_with("Use status first"));
+    assert!(
+        instructions.contains(concat!(
+            "Skip only for memory_recall with a known worktree and task_id, ",
+            "memory_kind=working, include_code=false, no query, id or history."
+        )),
+        "initialize must scope the status exception to exact working checkpoint recall: {instructions}"
+    );
     assert!(instructions.len() <= 512);
     assert!(instructions.contains("coverage"));
     assert!(instructions.contains("repo"));
