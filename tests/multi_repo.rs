@@ -594,7 +594,7 @@ fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
     let d = Dir::new();
     let repo = d.repo("working-recall", "fn parse() {}\n");
     fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
-    let exact = json!({"repo":repo,"memory_kind":"working","task_id":"parse","include_code":false});
+    let exact = json!({"repo":repo,"task_id":"parse","include_code":false});
     let (expected, snapshot) = {
         let mut m = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
         let saved = m.tool("memory_record", json!({"repo":repo,"memory_kind":"working","task_id":"parse",

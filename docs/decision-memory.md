@@ -116,8 +116,8 @@ Call `memory_recall`:
 
 Optional filters: `memory_kind`, `task_id`, `min_confidence`, `privacy_tag`, exact `revision`, `path`, `symbol`, and `include_stale`. `path` is an exact, case-sensitive repository-relative source path without traversal or globs; it may refer to a missing file when recalling stale context. `symbol` is the exact linked name returned by code discovery. Combine them for repeated names. Filters apply before ranking and the final limit, including to ID/history reads. `limit` is 1–50, default 20. Omit `query` to browse; use `id` to read a specific record and `include_history: true` for its versions. History requires `id`. All recall modes exclude expired records.
 
-In multi-repo mode, recall a checkpoint with `memory_kind: "working"` and its
-exact `task_id`, without `query` or `include_code`. If the graph is not loaded,
+In multi-repo mode, recall a checkpoint with its exact `task_id`, without
+`query` or `include_code`. If the graph is not loaded,
 CGRX can verify the published index and refresh the snapshot without building
 graph query tables. The response and source freshness checks are unchanged.
 Missing, incompatible, or damaged generations and HEAD changes needing a new

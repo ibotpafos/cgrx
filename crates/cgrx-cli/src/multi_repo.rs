@@ -546,7 +546,7 @@ impl Router {
                 )
             })?;
             if name == "memory_recall"
-                && exact_working_recall(&args)
+                && exact_task_recall(&args)
                 && std::env::var_os("CGRX_FAST_ANYTHING_CONFIG").is_none()
             {
                 let frame = json!({"jsonrpc":"2.0","id":request.id,
@@ -718,13 +718,12 @@ impl Entry {
     }
 }
 
-fn exact_working_recall(args: &serde_json::Map<String, Value>) -> bool {
-    args.get("memory_kind").and_then(Value::as_str) == Some("working")
-        && args.get("task_id").is_some_and(Value::is_string)
+fn exact_task_recall(args: &serde_json::Map<String, Value>) -> bool {
+    args.get("task_id").is_some_and(Value::is_string)
         && args
             .get("include_code")
             .is_none_or(|v| v == &Value::Bool(false))
-        && ["query", "id", "path", "symbol"]
+        && ["query", "id"]
             .iter()
             .all(|key| args.get(*key).is_none_or(Value::is_null))
         && args

@@ -284,9 +284,9 @@ fn serve_snapshot(
             || frame["params"]["name"] != "memory_recall"
             || !frame["params"]["arguments"]
                 .as_object()
-                .is_some_and(super::exact_working_recall)
+                .is_some_and(super::exact_task_recall)
         {
-            return Err("snapshot mode only serves exact working recall".to_owned());
+            return Err("snapshot mode only serves exact task recall".to_owned());
         }
         // Errors in this read-only mode fall back to the normal managed path,
         // including automatic reindex on a moved HEAD, with its normal errors.
