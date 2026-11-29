@@ -46,6 +46,10 @@ are available steps, not a mandatory four-call sequence:
 3. `get_code_snippet` for definitions behind material claims.
 4. `check_index_coverage` for every evidence path used in the conclusion.
 
+For intent-first call discovery, use the global `cgrx` MCP's `papr_search_calls`
+in a worktree with a Papr index; see [Papr candidate search](references/papr.md).
+For a known callee, use `trace_path(direction="callers")` or bounded usages.
+
 Use `get_outline` for file structure, `find_usages` for bounded references,
 `get_architecture` for package and symbol topology, and `suggest_refactors` for
 candidate refactors. Treat returned limits and `truncated` as real boundaries;
