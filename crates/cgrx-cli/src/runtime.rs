@@ -199,6 +199,8 @@ impl fmt::Display for RuntimeError {
     }
 }
 
+impl std::error::Error for RuntimeError {}
+
 // Default metadata is optional on disk; preserve the same decoded revision-3
 // document and keep required identity/proof fields unchanged.
 fn is_false(value: &bool) -> bool {

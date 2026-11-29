@@ -129,6 +129,36 @@ fn abandoning_build_before_pointer_swap_keeps_previous_generation() {
 }
 
 #[test]
+fn rejected_publication_preserves_current_and_allows_fresh_rebuild() {
+    let root = fixture();
+    publish(&root, 41);
+    let mut writer = GenerationWriter::begin(&root, snapshot(42)).unwrap();
+    for (name, bytes) in [
+        ("nodes.seg", &b"losing"[..]),
+        ("edges.seg", b"edges"),
+        ("terms.fst", b"terms"),
+    ] {
+        writer.write_segment(name, bytes).unwrap();
+    }
+    writer.validate().unwrap();
+    let error = writer
+        .publish_if(|| Err(std::io::Error::other("superseded")))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "superseded");
+    assert_eq!(GenerationReader::open_current(&root).unwrap().id(), 41);
+    assert!(!root.join(".cgrx/generations/0000000000000042").exists());
+    publish_nodes(&root, 42, b"current");
+    assert_eq!(
+        GenerationReader::open_current(&root)
+            .unwrap()
+            .read_segment("nodes.seg")
+            .unwrap(),
+        b"current"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reader_rejects_a_corrupt_manifest_before_segment_access() {
     let root = fixture();
     publish(&root, 7);

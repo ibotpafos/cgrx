@@ -3,8 +3,8 @@
 //! Extracted from impl Runtime as a standalone function (no self dependency).
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 use cgrx_core::Hash32;
 use cgrx_languages::pack_for_path;
@@ -88,7 +88,31 @@ pub(super) fn index_source(
         working_tree_digest,
         graph_generation,
     };
+    let check_input = || {
+        // The strict CLI index still reads the worktree (including TypeScript
+        // inventory). Only managed construction is based on immutable Git blobs.
+        if !committed_head {
+            return Ok(());
+        }
+        if let Some(path) = scip_index {
+            let bytes = super::scip_resolution::read_index(path)?;
+            if Some(Hash32(*blake3::hash(&bytes).as_bytes())) != scip_input_hash {
+                return Err(RuntimeError::new(
+                    "scip_changed_during_read",
+                    "compiler index changed during construction; retry",
+                ));
+            }
+        }
+        if managed_base_revision(&root)? != snapshot.repo_revision {
+            return Err(RuntimeError::new(
+                "index_input_changed",
+                "HEAD changed during index construction; retry",
+            ));
+        }
+        Ok(())
+    };
     if let Some(report) = open_current_report(state, &snapshot) {
+        check_input()?;
         return Ok(report);
     }
     let mut stored = build_source_index(
@@ -106,6 +130,17 @@ pub(super) fn index_source(
         (EDGES_SEGMENT, b"[]"),
         (TERMS_SEGMENT, TERMS_MARKER),
     ];
+    let check_input = || check_input().map_err(io::Error::other);
+    let publication_error = |code, error: io::Error| {
+        if let Some(input) = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<RuntimeError>())
+        {
+            input.clone()
+        } else {
+            store_writer_error(code, error)
+        }
+    };
     match GenerationWriter::begin(state, snapshot.clone()) {
         Ok(mut writer) => {
             for (name, bytes) in segments {
@@ -117,12 +152,12 @@ pub(super) fn index_source(
                 .validate()
                 .map_err(|error| RuntimeError::new("store_validate", error.to_string()))?;
             writer
-                .publish()
-                .map_err(|error| RuntimeError::new("store_publish", error.to_string()))?;
+                .publish_if(check_input)
+                .map_err(|error| publication_error("store_publish", error))?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            GenerationWriter::reactivate(state, &snapshot, &segments)
-                .map_err(|error| store_writer_error("store_reactivate", error))?;
+            GenerationWriter::reactivate_if(state, &snapshot, &segments, check_input)
+                .map_err(|error| publication_error("store_reactivate", error))?;
         }
         Err(error) => return Err(store_writer_error("store_begin", error)),
     }

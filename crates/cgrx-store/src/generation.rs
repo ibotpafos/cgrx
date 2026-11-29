@@ -200,6 +200,12 @@ impl GenerationWriter {
     }
 
     pub fn publish(self) -> io::Result<()> {
+        self.publish_if(|| Ok(()))
+    }
+
+    /// Verify live input under the writer lock immediately before switching CURRENT.
+    /// On input rejection, keep CURRENT and discard the unpublished generation.
+    pub fn publish_if(self, check_input: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         if !self.validated {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -232,6 +238,14 @@ impl GenerationWriter {
         publish_current(
             &self.root,
             self.snapshot.graph_generation,
+            || {
+                check_input().inspect_err(|_| {
+                    // This directory was created by this lock holder and never named by CURRENT.
+                    let _ = fs::remove_dir_all(&self.final_path);
+                    let _ =
+                        segment::sync_dir(self.final_path.parent().expect("generation has parent"));
+                })
+            },
             |site, boundary| {
                 self.crash_at(site, boundary);
             },
@@ -249,6 +263,16 @@ impl GenerationWriter {
         Self::reactivate_with_crash(root, snapshot, expected, None)
     }
 
+    /// Reactivate an immutable generation only if its live input is still current.
+    pub fn reactivate_if(
+        root: impl AsRef<Path>,
+        snapshot: &RepoSnapshot,
+        expected: &[(&str, &[u8])],
+        check_input: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        Self::reactivate_inner(root.as_ref(), snapshot, expected, None, check_input)
+    }
+
     #[doc(hidden)]
     pub fn reactivate_with_crash(
         root: impl AsRef<Path>,
@@ -256,7 +280,16 @@ impl GenerationWriter {
         expected: &[(&str, &[u8])],
         injection: Option<CrashInjection>,
     ) -> io::Result<()> {
-        let root = root.as_ref();
+        Self::reactivate_inner(root.as_ref(), snapshot, expected, injection, || Ok(()))
+    }
+
+    fn reactivate_inner(
+        root: &Path,
+        snapshot: &RepoSnapshot,
+        expected: &[(&str, &[u8])],
+        injection: Option<CrashInjection>,
+        check_input: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let _writer_lock = acquire_writer_lock(root)?;
         let path = root
             .join(".cgrx/generations")
@@ -280,14 +313,19 @@ impl GenerationWriter {
         // CURRENT may have been lost after the original generation rename.
         // Ensure directory durability before publishing a fresh pointer.
         segment::sync_dir(path.parent().expect("generation parent"))?;
-        publish_current(root, snapshot.graph_generation, |site, boundary| {
-            if injection
-                .as_ref()
-                .is_some_and(|i| i.site == site && i.current_byte_boundary == boundary)
-            {
-                std::process::exit(86);
-            }
-        })
+        publish_current(
+            root,
+            snapshot.graph_generation,
+            check_input,
+            |site, boundary| {
+                if injection
+                    .as_ref()
+                    .is_some_and(|i| i.site == site && i.current_byte_boundary == boundary)
+                {
+                    std::process::exit(86);
+                }
+            },
+        )
     }
 
     fn crash_at(&self, site: CrashSite, current_byte_boundary: Option<usize>) {
@@ -360,6 +398,7 @@ pub(crate) fn acquire_writer_lock_with_timeout(
 fn publish_current(
     root: &Path,
     generation: u64,
+    check_input: impl FnOnce() -> io::Result<()>,
     mut crash_at: impl FnMut(CrashSite, Option<usize>),
 ) -> io::Result<()> {
     let cgrx = root.join(".cgrx");
@@ -378,6 +417,11 @@ fn publish_current(
     }
     pointer.sync_all()?;
     crash_at(CrashSite::CurrentTempFsynced, None);
+    if let Err(error) = check_input() {
+        drop(pointer);
+        let _ = fs::remove_file(current_tmp);
+        return Err(error);
+    }
     fs::rename(&current_tmp, cgrx.join("CURRENT"))?;
     crash_at(CrashSite::CurrentRenamed, None);
     segment::sync_dir(&cgrx)?;
