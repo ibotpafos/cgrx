@@ -107,6 +107,87 @@ fn fixture_repository() -> TestDirectory {
     )
 }
 
+#[cfg(unix)]
+#[test]
+fn moved_head_cannot_publish_a_losing_index_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = fixture_repository();
+    let state = TestDirectory::new("superseded-index-state");
+    let original = Runtime::index(repo.path(), state.path()).unwrap();
+    git(
+        repo.path(),
+        &["commit", "--allow-empty", "-qm", "candidate"],
+    );
+    git(repo.path(), &["commit", "--allow-empty", "-qm", "new head"]);
+    let resolve = |revision| {
+        let output = Command::new("git")
+            .args(["rev-parse", revision])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let winner = resolve("HEAD");
+    let candidate = resolve("HEAD^");
+    let scripts = TestDirectory::new("superseded-index-git");
+    let wrapper = scripts.path().join("git");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nif [ \"$1\" = ls-files ]; then git update-ref HEAD \"$NEW_HEAD\" || exit 1; fi\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for exists in [false, true] {
+        if exists {
+            git(repo.path(), &["reset", "--quiet", "--hard", &candidate]);
+            Runtime::index(repo.path(), state.path()).unwrap();
+            git(
+                repo.path(),
+                &[
+                    "reset",
+                    "--quiet",
+                    "--hard",
+                    &original.snapshot.repo_revision,
+                ],
+            );
+            Runtime::index(repo.path(), state.path()).unwrap();
+        }
+        git(repo.path(), &["reset", "--quiet", "--hard", &candidate]);
+        let output = Command::new(env!("CARGO_BIN_EXE_cgrx"))
+            .args(["index", "--json", "--root"])
+            .arg(repo.path())
+            .arg("--state")
+            .arg(state.path())
+            .env("CGRX_GIT", &wrapper)
+            .env("NEW_HEAD", &winner)
+            .output()
+            .unwrap();
+        assert_eq!(resolve("HEAD"), winner);
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("index_input_changed"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout),
+        );
+        assert_eq!(
+            GenerationReader::open_current(state.path())
+                .unwrap()
+                .snapshot(),
+            &original.snapshot,
+        );
+    }
+    assert_eq!(
+        Runtime::index(repo.path(), state.path())
+            .unwrap()
+            .snapshot
+            .repo_revision,
+        winner,
+    );
+}
+
 fn repository_with_file(label: &str, name: &str, source: &[u8]) -> TestDirectory {
     let repository = TestDirectory::new(label);
     git(repository.path(), &["init", "-q"]);
