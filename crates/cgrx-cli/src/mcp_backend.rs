@@ -141,26 +141,28 @@ impl RuntimeMcpBackend {
 
     fn refresh_with_timing(&mut self) -> Result<(u64, u64), BackendError> {
         let started = Instant::now();
-        let _quality_graph_guard = if self.watch_root.is_some() {
-            Some(
-                self.runtime
-                    .quality_graph_guard()
-                    .map_err(|e| BackendError::new(e.code(), e.to_string()))?,
-            )
-        } else {
-            None
+        let mut lock_wait_us = 0;
+        let mut publication_guard = None;
+        let mut lock_publication = |runtime: &Runtime| {
+            let before_lock = Instant::now();
+            let guard = runtime
+                .quality_graph_guard()
+                .map_err(runtime_backend_error)?;
+            lock_wait_us += before_lock.elapsed().as_micros() as u64;
+            Ok::<_, BackendError>(guard)
         };
-        let lock_wait_us = started.elapsed().as_micros() as u64;
-        let after_lock = Instant::now();
         let current_scip_hash = self.current_scip_hash()?;
         let scip_changed =
             current_scip_hash.is_some() && current_scip_hash != self.imported_scip_hash;
         let Some(root) = &self.watch_root else {
-            return Ok((lock_wait_us, after_lock.elapsed().as_micros() as u64));
+            return Ok((0, started.elapsed().as_micros() as u64));
         };
+        // The worktree overlay belongs to this runtime; only changing the
+        // published generation needs to coordinate with the quality producer.
         let mut changed = match self.runtime.refresh(root) {
             Ok(changed) => changed,
             Err(error) if error.code() == "revision_changed" && self.managed_state.is_some() => {
+                publication_guard = Some(lock_publication(&self.runtime)?);
                 let state = self.managed_state.as_ref().expect("managed state exists");
                 // An unchanged compiler artifact describes the old source
                 // snapshot. Rebuild native evidence until new SCIP arrives.
@@ -178,6 +180,9 @@ impl RuntimeMcpBackend {
             && self.runtime.changed_paths().is_empty()
             && let (Some(path), Some(state)) = (&self.scip_index, &self.managed_state)
         {
+            if publication_guard.is_none() {
+                publication_guard = Some(lock_publication(&self.runtime)?);
+            }
             Runtime::index_committed_head_with_scip_if_hash(
                 root,
                 state,
@@ -197,8 +202,8 @@ impl RuntimeMcpBackend {
             self.orient_preparations.clear();
             self.orient_preparation_order.clear();
         }
-        let refresh_us = after_lock.elapsed().as_micros() as u64;
-        drop(_quality_graph_guard);
+        let refresh_us = (started.elapsed().as_micros() as u64).saturating_sub(lock_wait_us);
+        drop(publication_guard);
         self.runtime.schedule_profile(root);
         Ok((lock_wait_us, refresh_us))
     }
