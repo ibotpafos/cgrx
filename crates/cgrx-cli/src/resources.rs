@@ -223,7 +223,7 @@ fn waiting(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn footprint() -> Option<u64> {
+pub(super) fn footprint_for(pid: u32) -> Option<u64> {
     #[repr(C)]
     struct Usage {
         uuid: [u8; 16],
@@ -244,13 +244,13 @@ pub(super) fn footprint() -> Option<u64> {
     }
     let mut usage = std::mem::MaybeUninit::<Usage>::zeroed();
     // RUSAGE_INFO_V0 from libproc: physical footprint includes compressed pages.
-    let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 0, usage.as_mut_ptr().cast()) };
+    let ok = unsafe { proc_pid_rusage(pid as i32, 0, usage.as_mut_ptr().cast()) };
     (ok == 0).then(|| unsafe { usage.assume_init().footprint })
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn footprint() -> Option<u64> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
+pub(super) fn footprint_for(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let mut bytes = 0;
     for line in status
         .lines()
@@ -262,7 +262,7 @@ pub(super) fn footprint() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) const fn footprint() -> Option<u64> {
+pub(super) const fn footprint_for(_pid: u32) -> Option<u64> {
     None
 }
 

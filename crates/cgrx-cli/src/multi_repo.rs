@@ -1,4 +1,5 @@
 //! One MCP namespace with explicit, isolated local-worktree routing.
+mod worker;
 use super::{managed_state_path, open_managed_runtime};
 use crate::mcp_backend::RuntimeMcpBackend;
 use crate::resources::{self, Limits};
@@ -17,6 +18,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use worker::{COMMAND as WORKER_COMMAND, serve as serve_worker};
 
 fn tool_schema() -> &'static [Value] {
     static SCHEMA: OnceLock<Vec<Value>> = OnceLock::new();
@@ -28,8 +30,29 @@ fn is_public_tool(name: &str) -> bool {
     tool_schema().iter().any(|tool| tool["name"] == name)
 }
 
+enum EntryBackend {
+    Local(Box<Server>),
+    Worker(worker::Worker),
+}
+
+impl EntryBackend {
+    fn dispatch(&mut self, frame: &str) -> io::Result<(Value, bool)> {
+        match self {
+            Self::Local(server) => Ok((serde_json::from_str(&server.dispatch_line(frame))?, false)),
+            Self::Worker(worker) => worker.dispatch(frame),
+        }
+    }
+
+    fn worker_pid(&self) -> Option<u32> {
+        match self {
+            Self::Local(_) => None,
+            Self::Worker(worker) => Some(worker.pid()),
+        }
+    }
+}
+
 struct Entry {
-    server: Server,
+    backend: EntryBackend,
     repo_id: String,
     incarnation: String,
     accessed: u64,
@@ -243,13 +266,38 @@ impl Router {
         }
     }
 
+    fn footprint(&self) -> Option<u64> {
+        let parent = resources::footprint_for(std::process::id())?;
+        Some(
+            self.entries
+                .values()
+                .filter_map(|entry| entry.backend.worker_pid())
+                .fold(parent, |total, pid| {
+                    total.saturating_add(resources::footprint_for(pid).unwrap_or(u64::MAX))
+                }),
+        )
+    }
+
     fn reclaim_over_budget(&mut self) {
-        if resources::footprint().is_none_or(|bytes| bytes <= self.limits.memory_bytes) {
+        if self
+            .footprint()
+            .is_none_or(|bytes| bytes <= self.limits.memory_bytes)
+        {
             return;
         }
         self.model_releases += u64::from(cgrx_store::release_memory_model());
         resources::relieve();
-        while resources::footprint().is_some_and(|bytes| bytes > self.limits.memory_bytes) {
+        // The router can only purge its own allocator. Give an isolated owner
+        // the same pressure relief before deciding to drop its verified graph.
+        for entry in self.entries.values_mut() {
+            if let EntryBackend::Worker(worker) = &mut entry.backend {
+                let _ = worker.relieve();
+            }
+        }
+        while self
+            .footprint()
+            .is_some_and(|bytes| bytes > self.limits.memory_bytes)
+        {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -359,11 +407,12 @@ impl Router {
         {
             let control = json!({"idle_seconds":self.limits.idle.as_secs_f64(),"memory_budget_bytes":self.limits.memory_bytes,
                 "max_active_requests":self.limits.active,"max_repos":self.max_repos,"retained_repos":self.entries.len(),
-                "reclaimed_repos":self.reclaimed,"model_releases":self.model_releases,"process_footprint_bytes":resources::footprint(),
+                "reclaimed_repos":self.reclaimed,"model_releases":self.model_releases,"process_footprint_bytes":self.footprint(),
+                "runtime_worker_repos": self.entries.values().filter(|entry| entry.backend.worker_pid().is_some()).count(),
                 "embedding_lifetime":"request-scoped native worker",
                 "memory_budget_kind":"post-request soft retention; active allocations are not interrupted"});
             if let Some(structured) = result.get_mut("structuredContent") {
-                structured["resource_control"] = control.clone();
+                add_status_resources(structured, &control);
             }
             if let Some(content) = result["content"].as_array_mut() {
                 for item in content {
@@ -371,7 +420,7 @@ impl Router {
                         && let Some(text) = item["text"].as_str()
                         && let Ok(mut compact) = serde_json::from_str::<Value>(text)
                     {
-                        compact["resource_control"] = control.clone();
+                        add_status_resources(&mut compact, &control);
                         item["text"] = json!(compact.to_string());
                     }
                 }
@@ -453,18 +502,35 @@ impl Router {
                     "managed index path unavailable",
                 )
             })?;
-            let runtime = open_managed_runtime(&root, &state).map_err(|detail| {
-                if detail.starts_with("store_busy:") {
-                    return error(
-                        "cgrx.store_busy",
-                        "another process is publishing this index; retry after it finishes",
-                    );
+            let backend =
+                if self.max_repos == 1 && worker::preferred(&state, self.limits.memory_bytes) {
+                    worker::Worker::start(&root, &state, self.toolset, self.response_profile)
+                        .map(EntryBackend::Worker)
+                } else {
+                    open_managed_runtime(&root, &state).map(|runtime| {
+                        let mut server = Server::with_backend(RuntimeMcpBackend::managed(
+                            runtime,
+                            root.clone(),
+                            state,
+                        ))
+                        .with_response_profile(self.response_profile)
+                        .with_toolset(self.toolset);
+                        server.attach_memory_store(&root);
+                        EntryBackend::Local(Box::new(server))
+                    })
                 }
-                error(
-                    "cgrx.repository_unavailable",
-                    "repository indexing failed; check Git HEAD and source readability",
-                )
-            })?;
+                .map_err(|detail| {
+                    if detail.starts_with("store_busy:") {
+                        return error(
+                            "cgrx.store_busy",
+                            "another process is publishing this index; retry after it finishes",
+                        );
+                    }
+                    error(
+                        "cgrx.repository_unavailable",
+                        "repository indexing failed; check Git HEAD and source readability",
+                    )
+                })?;
             if self.entries.len() >= self.max_repos {
                 let oldest = self
                     .entries
@@ -480,17 +546,7 @@ impl Router {
             self.entries.insert(
                 root.clone(),
                 Entry {
-                    server: {
-                        let mut server = Server::with_backend(RuntimeMcpBackend::managed(
-                            runtime,
-                            root.clone(),
-                            state,
-                        ))
-                        .with_response_profile(self.response_profile)
-                        .with_toolset(self.toolset);
-                        server.attach_memory_store(&root);
-                        server
-                    },
+                    backend,
                     repo_id: identity,
                     incarnation: format!("{}-{}", self.nonce, self.clock),
                     accessed: self.clock,
@@ -511,9 +567,20 @@ impl Router {
             args.insert("handle".to_owned(), json!(inner));
         }
         let frame = json!({"jsonrpc":"2.0","id":request.id,"method":"tools/call","params":{"name":name,"arguments":args}});
-        let mut response: Value =
-            serde_json::from_str(&entry.server.dispatch_line(&frame.to_string()))
-                .expect("backend JSON response");
+        let (mut response, released) = match entry.backend.dispatch(&frame.to_string()) {
+            Ok(reply) => reply,
+            Err(_) => {
+                // A request may have reached the worker. Never replay a mutation.
+                self.entries.remove(&root);
+                self.reclaimed += 1;
+                resources::relieve();
+                return Err(error(
+                    "cgrx.repository_unavailable",
+                    "repository backend exited or broke its response",
+                ));
+            }
+        };
+        self.model_releases += u64::from(released);
         if let Some(result) = response.get_mut("result") {
             // Only public continuation fields are rewritten, never sealed RCC/QBEC data.
             if let Some(structured) = result.get_mut("structuredContent") {
@@ -544,6 +611,13 @@ impl Drop for Router {
         self.entries.clear();
         cgrx_store::release_memory_model();
         resources::relieve();
+    }
+}
+
+fn add_status_resources(value: &mut Value, control: &Value) {
+    value["resource_control"] = control.clone();
+    if let Some(server) = value.get_mut("server").and_then(Value::as_object_mut) {
+        server.insert("pid".to_owned(), json!(std::process::id()));
     }
 }
 
