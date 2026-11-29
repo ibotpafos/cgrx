@@ -204,6 +204,12 @@ fn skill_install_creates_user_skill_and_removes_legacy_agent_block() {
     let instructions = fs::read_to_string(&skill).expect("installed SKILL.md");
     assert!(instructions.starts_with("---\nname: cgrx-code-discovery\n"));
     assert!(instructions.contains("check_index_coverage"));
+    let papr = skill.parent().unwrap().join("references/papr.md");
+    let papr_instructions = fs::read_to_string(&papr).expect("bundled Papr reference is installed");
+    assert!(instructions.contains("references/papr.md"));
+    assert!(papr_instructions.contains("v0.1.0-alpha.22"));
+    assert!(papr_instructions.contains("global `cgrx`"));
+    assert!(papr_instructions.contains("matching Papr index"));
     assert!(
         skill
             .parent()
@@ -249,6 +255,17 @@ fn skill_install_creates_user_skill_and_removes_legacy_agent_block() {
     assert_eq!(
         fs::read_to_string(&agents).expect("agent rules remain readable"),
         remaining
+    );
+    fs::remove_file(&papr).expect("simulate an incomplete skill installation");
+    let repair = cli()
+        .args(["skill", "install"])
+        .env("HOME", home.path())
+        .output()
+        .expect("repair skill install executes");
+    assert!(repair.status.success());
+    assert_eq!(
+        fs::read_to_string(&papr).expect("Papr reference is restored"),
+        papr_instructions
     );
 }
 
