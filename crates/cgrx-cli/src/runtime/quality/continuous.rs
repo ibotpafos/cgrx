@@ -2,9 +2,8 @@
 use super::*;
 use std::{
     fs::{File, OpenOptions},
-    path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -21,6 +20,13 @@ pub struct QualityWorker {
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
     join: Option<thread::JoinHandle<()>>,
+    interval: Duration,
+}
+impl QualityWorker {
+    #[must_use]
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
 }
 impl Drop for QualityWorker {
     fn drop(&mut self) {
@@ -63,11 +69,7 @@ impl Runtime {
             }
         }
     }
-    pub(super) fn quality_write_json(
-        &self,
-        path: &Path,
-        value: &Value,
-    ) -> Result<(), RuntimeError> {
+    pub(super) fn quality_write_json(path: &Path, value: &Value) -> Result<(), RuntimeError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|_| error("cgrx.quality_state_io", "cannot serialize quality state"))?;
         if bytes.len() > 16 * 1024 * 1024 {
@@ -92,6 +94,11 @@ impl Runtime {
             .as_ref()
             .is_some_and(|s| s.load(Ordering::Acquire))
             || self.quality_deadline.is_some_and(|d| Instant::now() >= d)
+            || (self.quality_cancel.is_some()
+                && !self
+                    .publication
+                    .pin()
+                    .is_some_and(|pin| Arc::ptr_eq(&pin.stored, &self.stored.0)))
         {
             return Err(error(
                 "cgrx.quality_cancelled",
@@ -100,70 +107,130 @@ impl Runtime {
         }
         Ok(())
     }
-    pub fn start_quality_worker(&self, root: &Path, scip: Option<PathBuf>) -> QualityWorker {
+    pub fn start_quality_worker(&self, root: &Path) -> QualityWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let stopped = stop.clone();
         let signaled = wake.clone();
         let state = self.state_root.clone();
+        let publication = self.graph_publication();
         let root = root.to_path_buf();
-        let interval = std::env::var("CGRX_QUALITY_POLL_MS")
+        let poll_ms = std::env::var("CGRX_QUALITY_POLL_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(2000)
             .clamp(100, 60000);
-        let join=thread::Builder::new().name("cgrx-quality-index".into()).spawn(move || {
-            let mut runtime:Option<Runtime>=None;let mut lease:Option<File>=None;
+        let interval = Duration::from_millis(poll_ms);
+        let join = thread::Builder::new().name("cgrx-quality-index".into()).spawn(move || {
+            let mut lease = None;
+            let mut finished = Weak::new();
+            let status_path = state.join("quality-worker-status.json");
             while !stopped.load(Ordering::Acquire) {
-                if lease.is_none()&& let Ok(f)=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state.join("quality-worker.lease"))&& f.try_lock().is_ok(){lease=Some(f);}
-                if lease.is_some() {
-                    let attempt=(||->Result<Value,RuntimeError>{
-                        if runtime.is_none(){runtime=Some(Runtime::open(&state)?);}
-                        let r=runtime.as_mut().unwrap();r.quality_cancel=Some(stopped.clone());r.quality_deadline=None;
-                        {
-                            let _guard=r.quality_graph_guard()?;
-                            if let Ok(reader)=cgrx_store::GenerationReader::open_current(&state)
-                                && reader.snapshot()!=&r.base_snapshot {
-                                *r=Runtime::open(&state)?;r.quality_cancel=Some(stopped.clone());
-                            }
-
-                            match r.refresh(&root) {
-                                Ok(_)=>{},
-                                Err(e) if e.code()=="revision_changed"=>{
-                                    if let Some(scip)=scip.as_ref(){Runtime::index_committed_head_with_scip(&root,&state,scip)?;}else{Runtime::index_committed_head(&root,&state)?;}
-                                    *r=Runtime::open(&state)?;r.quality_cancel=Some(stopped.clone());r.refresh(&root)?;
-                                },
-                                Err(e)=>return Err(e),
+                if lease.is_none()
+                    && let Ok(file) = OpenOptions::new().create(true).truncate(false)
+                        .read(true).write(true).open(state.join("quality-worker.lease"))
+                    && file.try_lock().is_ok()
+                {
+                    lease = Some(file);
+                }
+                if lease.is_some() && let Some(pin) = publication.pin() {
+                    let identity = Arc::downgrade(&pin.stored);
+                    if !finished.ptr_eq(&identity) {
+                        let view = Runtime::quality_read_view(&state, pin, publication.clone(), stopped.clone());
+                        let result = view.quality_index(&root).and_then(|mut index| {
+                            view.quality_check_cancel()?;
+                            view.quality_attach_states(&mut index)?;
+                            Ok(index)
+                        });
+                        // Do not mark a graph current after the owner publishes a replacement.
+                        // This lock covers only the small status write, never analysis.
+                        let current = publication.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if current.ptr_eq(&identity) && !stopped.load(Ordering::Acquire) {
+                            match result {
+                                Ok(index) => {
+                                    let report = json!({"phase":"ready","snapshot":index["snapshot"],
+                                        "coverage_key":index["coverage_key"],
+                                        "analysis":index["analysis"],
+                                        "candidate_count":index["candidates"].as_array().map(Vec::len),
+                                        "partial":index["partial"],"poll_ms":poll_ms,"updated_at_unix":now(),
+                                        "producer_pid":std::process::id()});
+                                    if Runtime::quality_write_json(&status_path, &report).is_ok() {
+                                        finished = identity;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = Runtime::quality_write_json(&status_path, &json!({
+                                        "phase":"error","code":e.code(),"poll_ms":poll_ms,
+                                        "updated_at_unix":now(),"producer_pid":std::process::id()
+                                    }));
+                                }
                             }
                         }
-                        r.quality_deadline=Some(Instant::now()+Duration::from_secs(10));
-                        let mut index=r.quality_index(&root)?;
-                        r.quality_attach_states(&mut index)?;
-                        Ok(json!({"phase":"ready","snapshot":index["snapshot"],"analysis":index["analysis"],"candidate_count":index["candidates"].as_array().map(Vec::len),"partial":index["partial"],"poll_ms":interval,"updated_at_unix":now(),"producer_pid":std::process::id()}))
-                    })();
-                    let report=match attempt {Ok(v)=>v,Err(e)=>json!({"phase":"error","code":e.code(),"updated_at_unix":now(),"poll_ms":interval,"producer_pid":std::process::id()})};
-                    if let Some(r)=runtime.as_ref(){
-                        let _=r.quality_write_json(&state.join("quality-worker-status.json"),&report);
                     }
                 }
-                let guard=signaled.0.lock().unwrap();let _wait=signaled.1.wait_timeout_while(guard,Duration::from_millis(interval),|_|!stopped.load(Ordering::Acquire));
+                let guard = signaled.0.lock().unwrap();
+                let _wait = signaled.1.wait_timeout_while(guard, interval, |_| !stopped.load(Ordering::Acquire));
             }
-            if lease.is_some()&& let Some(r)=runtime.as_ref(){let _=r.quality_write_json(&state.join("quality-worker-status.json"),&json!({"phase":"stopped","updated_at_unix":now(),"producer_pid":std::process::id()}));}
+            if lease.is_some() {
+                let _ = Runtime::quality_write_json(&status_path, &json!({
+                    "phase":"stopped","updated_at_unix":now(),"producer_pid":std::process::id()
+                }));
+            }
         }).ok();
         if join.is_none() {
-            let _ = self.quality_write_json(
+            let _ = Self::quality_write_json(
                 &self.state_root.join("quality-worker-status.json"),
                 &json!({"phase":"error","code":"worker_spawn_failed"}),
             );
         }
-        QualityWorker { stop, wake, join }
+        QualityWorker {
+            stop,
+            wake,
+            join,
+            interval,
+        }
+    }
+
+    fn quality_read_view(
+        state: &Path,
+        pin: super::super::GraphSnapshot,
+        publication: super::super::GraphPublication,
+        stopped: Arc<AtomicBool>,
+    ) -> Self {
+        use super::super::{RuntimeGraph, refactors::SimilarityBackground};
+        let base_snapshot = pin.snapshot().clone();
+        Self {
+            quality_cancel: Some(stopped),
+            quality_deadline: Some(Instant::now() + Duration::from_secs(10)),
+            state_root: state.to_path_buf(),
+            stored: RuntimeGraph(pin.stored),
+            publication,
+            similarity_background: SimilarityBackground::ready(
+                base_snapshot.clone(),
+                Default::default(),
+            ),
+            architecture_cache: Default::default(),
+            bm25_cache: Default::default(),
+            base_snapshot,
+            base_path_hashes: Default::default(),
+            changed_paths: Default::default(),
+            refresh_input_bytes: 0,
+            source_fingerprints: Default::default(),
+            ts_verified_fingerprints: Default::default(),
+            base_traversal_truncated: false,
+            untracked_scan_cache: None,
+            swift_compiler: Default::default(),
+        }
     }
     pub(super) fn quality_worker_status(&self, root: &Path) -> Result<Value, RuntimeError> {
         let mut status = fs::read(self.state_root.join("quality-worker-status.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or(json!({"phase":"not_started"}));
-        status["fresh"] = json!(status["snapshot"] == json!(self.snapshot()));
+        status["fresh"] = json!(
+            status["snapshot"] == json!(self.snapshot())
+                && status["coverage_key"] == self.quality_coverage_key()
+        );
         status["requested_snapshot"] = json!(self.snapshot());
         if let Some(performance) =
             super::profile_jobs::status(root, &self.state_root, &self.snapshot().repo_revision)
@@ -237,11 +304,12 @@ impl Runtime {
             c["triage"]["still_detected"] = json!(true);
         }
         if changed {
+            self.quality_check_cancel()?;
             db["records"]
                 .as_object_mut()
                 .unwrap()
                 .retain(|_, v| v.is_object());
-            self.quality_write_json(&self.state_root.join("quality-finding-states-v1.json"), &db)?;
+            Self::quality_write_json(&self.state_root.join("quality-finding-states-v1.json"), &db)?;
         }
         Ok(())
     }
@@ -291,7 +359,7 @@ impl Runtime {
         }
         let record = json!({"finding_id":id,"status":status,"reason":reason,"version":version+1,"content_fingerprint":c["content_fingerprint"],"kind":c["kind"],"last_candidate_id":c["id"],"path":c["evidence"].get("path").or_else(||c["evidence"].pointer("/symbol/path")).or_else(||c["evidence"].pointer("/left/path")),"verification":"user_reported","history":history});
         db["records"][id] = record.clone();
-        self.quality_write_json(&self.state_root.join("quality-finding-states-v1.json"), &db)?;
+        Self::quality_write_json(&self.state_root.join("quality-finding-states-v1.json"), &db)?;
         Ok(
             json!({"finding":record,"still_detected":c["inactive"]!=true,"presence":if c["inactive"]==true {"not_in_current_bounded_index"} else {"current_detection"},"snapshot":self.snapshot(),"source_modified":false}),
         )

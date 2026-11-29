@@ -158,8 +158,51 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
     router.limits = limits;
     cgrx_store::configure_memory_model_worker(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    // A bounded reader permits maintenance while the client keeps stdin open.
-    // Only this dispatcher accesses Router: maintenance cannot interrupt a call.
+    let receive = read_stdio_frames();
+    let mut stdout = io::stdout().lock();
+    loop {
+        router.reap_idle();
+        let timeout = router
+            .entries
+            .values()
+            .map(|entry| {
+                let idle = router.limits.idle.saturating_sub(entry.last_used.elapsed());
+                if let EntryBackend::Local(server) = &entry.backend {
+                    idle.min(server.maintenance_wait().unwrap_or(idle))
+                } else {
+                    idle
+                }
+            })
+            .min();
+        let line = match recv_stdio_frame(&receive, timeout) {
+            Ok(line) => line?,
+            Err(RecvTimeoutError::Timeout) => {
+                router.reap_idle();
+                for entry in router.entries.values_mut() {
+                    if let EntryBackend::Local(server) = &mut entry.backend {
+                        server.maintain();
+                    }
+                }
+                router.reclaim_over_budget();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = router.dispatch(&line);
+        if !response.is_empty() {
+            writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            router.complete_response();
+        }
+    }
+    Ok(())
+}
+
+// A bounded reader permits the dispatcher to maintain its own graph while idle.
+pub(super) fn read_stdio_frames() -> mpsc::Receiver<Result<String, String>> {
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let stdin = io::stdin();
@@ -181,34 +224,17 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
             }
         }
     });
-    let mut stdout = io::stdout().lock();
-    loop {
-        router.reap_idle();
-        let timeout = router
-            .entries
-            .values()
-            .map(|entry| router.limits.idle.saturating_sub(entry.last_used.elapsed()))
-            .min();
-        let frame = match timeout {
-            Some(timeout) => receive.recv_timeout(timeout),
-            None => receive.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        let line = match frame {
-            Ok(line) => line?,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response = router.dispatch(&line);
-        if !response.is_empty() {
-            writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
-            stdout.flush().map_err(|e| e.to_string())?;
-            router.complete_response();
-        }
+    receive
+}
+
+pub(super) fn recv_stdio_frame(
+    receive: &mpsc::Receiver<Result<String, String>>,
+    timeout: Option<Duration>,
+) -> Result<Result<String, String>, RecvTimeoutError> {
+    match timeout {
+        Some(timeout) => receive.recv_timeout(timeout),
+        None => receive.recv().map_err(|_| RecvTimeoutError::Disconnected),
     }
-    Ok(())
 }
 
 impl Router {

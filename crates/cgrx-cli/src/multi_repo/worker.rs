@@ -23,19 +23,34 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    fn command(
+        root: &Path,
+        state: &Path,
+        toolset: Toolset,
+        profile: ResponseProfile,
+    ) -> io::Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg(COMMAND)
+            .arg(root)
+            .arg(state)
+            .args([toolset.label(), profile.label()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        // Freed allocator pages can outlive graph refresh and its pressure relief.
+        #[cfg(target_os = "macos")]
+        command.env("MallocSpaceEfficient", "1");
+        Ok(command)
+    }
+
     pub(super) fn start(
         root: &Path,
         state: &Path,
         toolset: Toolset,
         profile: ResponseProfile,
     ) -> Result<Self, String> {
-        let mut child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
-            .arg(COMMAND)
-            .arg(root)
-            .arg(state)
-            .args([toolset.label(), profile.label()])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+        let mut child = Self::command(root, state, toolset, profile)
+            .map_err(|error| error.to_string())?
             .spawn()
             .map_err(|error| error.to_string())?;
         let mut worker = Self {
@@ -193,9 +208,18 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     server.attach_memory_store(root);
     writeln!(stdout, "{READY}").map_err(|e| e.to_string())?;
     stdout.flush().map_err(|e| e.to_string())?;
-    for line in io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line == TRIM {
+    use std::sync::mpsc::RecvTimeoutError;
+    let input = super::read_stdio_frames();
+    loop {
+        let line = match super::recv_stdio_frame(&input, server.maintenance_wait()) {
+            Ok(line) => line?,
+            Err(RecvTimeoutError::Timeout) => {
+                server.maintain();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if line.trim_end() == TRIM {
             server.relieve_backend_memory();
             crate::resources::relieve();
             writeln!(stdout, "{TRIMMED}").map_err(|e| e.to_string())?;
@@ -208,4 +232,23 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
         stdout.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_graph_worker_requests_space_efficient_malloc_at_exec() {
+        let command = Worker::command(
+            Path::new("/repo"),
+            Path::new("/state"),
+            Toolset::Full,
+            ResponseProfile::Full,
+        )
+        .unwrap();
+        assert!(command.get_envs().any(|(key, value)| {
+            key == "MallocSpaceEfficient" && value.is_some_and(|value| value == "1")
+        }));
+    }
 }

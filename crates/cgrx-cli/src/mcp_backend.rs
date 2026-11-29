@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use cgrx_cli::{OrientPreparation, Runtime, RuntimeEvidenceFormat, TestRunRecord};
 use cgrx_core::{
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 pub(super) struct RuntimeMcpBackend {
     quality_worker: Option<cgrx_cli::QualityWorker>,
+    quality_refresh_due: Option<Instant>,
     risk_baseline: Option<cgrx_cli::RiskBaseline>,
     runtime: Runtime,
     watch_root: Option<PathBuf>,
@@ -92,6 +93,7 @@ impl RuntimeMcpBackend {
     pub(super) fn new(runtime: Runtime, watch_root: Option<PathBuf>) -> Self {
         Self {
             quality_worker: None,
+            quality_refresh_due: None,
             runtime,
             watch_root,
             managed_state: None,
@@ -120,6 +122,7 @@ impl RuntimeMcpBackend {
         let imported_scip_hash = runtime.scip_input_hash();
         Self {
             quality_worker: None,
+            quality_refresh_due: None,
             runtime,
             watch_root: Some(root),
             managed_state: Some(state),
@@ -140,6 +143,14 @@ impl RuntimeMcpBackend {
     }
 
     fn refresh_with_timing(&mut self) -> Result<(u64, u64), BackendError> {
+        let result = self.refresh_owned_graph();
+        if let Some(worker) = &self.quality_worker {
+            self.quality_refresh_due = Some(Instant::now() + worker.interval());
+        }
+        result
+    }
+
+    fn refresh_owned_graph(&mut self) -> Result<(u64, u64), BackendError> {
         let started = Instant::now();
         let mut lock_wait_us = 0;
         let mut publication_guard = None;
@@ -157,8 +168,8 @@ impl RuntimeMcpBackend {
         let Some(root) = &self.watch_root else {
             return Ok((0, started.elapsed().as_micros() as u64));
         };
-        // The worktree overlay belongs to this runtime; only changing the
-        // published generation needs to coordinate with the quality producer.
+        // The worktree overlay belongs to this runtime. Shared base publication
+        // still serializes with other processes.
         let mut changed = match self.runtime.refresh(root) {
             Ok(changed) => changed,
             Err(error) if error.code() == "revision_changed" && self.managed_state.is_some() => {
@@ -312,6 +323,18 @@ fn has_budget_exclusions(report: &cgrx_cli::OrientReport) -> bool {
 impl ToolBackend for RuntimeMcpBackend {
     fn relieve_memory(&mut self) {
         self.runtime.cancel_pending_similarity();
+    }
+
+    fn maintenance_wait(&self) -> Option<Duration> {
+        self.quality_refresh_due
+            .map(|due| due.saturating_duration_since(Instant::now()))
+    }
+
+    fn maintain(&mut self) {
+        if self.maintenance_wait().is_some_and(|wait| wait.is_zero()) {
+            // The same owner refreshes on requests and on idle ticks.
+            let _ = self.refresh();
+        }
     }
 
     fn find_examples(&mut self, arguments: Value) -> Result<Value, BackendError> {
@@ -714,10 +737,11 @@ impl ToolBackend for RuntimeMcpBackend {
         let root = self.watch_root.as_ref().ok_or_else(|| {
             BackendError::new("cgrx.quality_unavailable", "managed repository required")
         })?;
-        self.quality_worker.get_or_insert_with(|| {
-            self.runtime
-                .start_quality_worker(root, self.scip_index.clone())
-        });
+        if self.quality_worker.is_none() {
+            let worker = self.runtime.start_quality_worker(root);
+            self.quality_refresh_due = Some(Instant::now() + worker.interval());
+            self.quality_worker = Some(worker);
+        }
         self.runtime
             .quality_tool(root, operation, arguments)
             .map_err(|e| BackendError::new(e.code(), e.to_string()))

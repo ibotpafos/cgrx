@@ -288,11 +288,17 @@ pub(super) fn profile_clean_revision(root: &Path, revision: &str, stop: &AtomicB
         ),
         ("head", vec!["rev-parse", "--verify", "HEAD"], revision),
     ] {
-        let argv = ["git", "--no-replace-objects", "-C", root]
-            .into_iter()
-            .chain(args)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let argv = [
+            "git",
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-C",
+            root,
+        ]
+        .into_iter()
+        .chain(args)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
         let run = run_bounded(&scratch.0, &scratch.0, label, &argv, 1_000, Some(stop));
         if run["status"] != "passed"
             || !fs::read_to_string(scratch.0.join(format!("{label}.out")))
@@ -904,6 +910,29 @@ mod tests {
         );
         let revision = git(&src.0, &["rev-parse", "HEAD"]);
         (src, revision)
+    }
+
+    #[test]
+    fn profile_clean_probe_never_refreshes_the_live_git_index() {
+        let (src, revision) = committed_fixture();
+        let index = src.0.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let file = fs::File::open(src.0.join("bench.py")).unwrap();
+        file.set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(123_456_789)),
+        )
+        .unwrap();
+        assert!(profile_clean_revision(
+            &src.0,
+            &revision,
+            &AtomicBool::new(false)
+        ));
+        assert_eq!(
+            fs::read(index).unwrap(),
+            before,
+            "profile probe wrote the live Git index"
+        );
     }
 
     #[test]

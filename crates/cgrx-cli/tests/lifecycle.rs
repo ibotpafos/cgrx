@@ -800,7 +800,7 @@ fn status_only_defers_quality_worker_until_requested() {
         "status started a background quality worker"
     );
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let initial = loop {
         let response = mcp.request(
             "tools/call",
             json!({
@@ -810,11 +810,30 @@ fn status_only_defers_quality_worker_until_requested() {
         assert!(response.get("error").is_none(), "{response}");
         if response["result"]["structuredContent"]["phase"] == "ready" {
             assert!(lease.exists());
-            break;
+            break response["result"]["structuredContent"]["snapshot"].clone();
         }
         assert!(Instant::now() < deadline, "{response}");
         thread::sleep(Duration::from_millis(25));
-    }
+    };
+    fs::write(repo.path().join("main.rs"), "pub fn updated_target() {}\n").unwrap();
+    let report_path = lease.with_file_name("quality-worker-status.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // No requests until the owning dispatcher has refreshed and quality analyzed it.
+    let updated = loop {
+        if let Ok(bytes) = fs::read(&report_path)
+            && let Ok(report) = serde_json::from_slice::<Value>(&bytes)
+            && report["phase"] == "ready"
+            && report["snapshot"] != initial
+        {
+            break report["snapshot"].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle owner did not publish the edit"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(snapshot(&mcp.status(repo.path())), updated);
 }
 
 #[test]
