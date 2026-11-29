@@ -590,6 +590,146 @@ fn multi_repo_memory_survives_eviction_restart_and_checks_current_sources() {
 }
 
 #[test]
+fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
+    let d = Dir::new();
+    let repo = d.repo("working-recall", "fn parse() {}\n");
+    fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
+    let exact = json!({"repo":repo,"task_id":"parse","include_code":false});
+    let (expected, snapshot) = {
+        let mut m = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+        let saved = m.tool("memory_record", json!({"repo":repo,"memory_kind":"working","task_id":"parse",
+            "fact":"Parser checkpoint for this fixture.","confidence":1000,"source_kind":"tool","source_ref":"fixture"}));
+        let snapshot = saved["result"]["structuredContent"]["snapshot"].clone();
+        assert!(snapshot.is_object(), "{saved}");
+        (m.tool("memory_recall", exact.clone()), snapshot)
+    };
+    assert_eq!(
+        expected["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let log = d.0.join("cold.jsonl");
+    let mut m = Mcp::start(&d.0, "1", &log, "off", None, None, Some("512"));
+    let other = d.repo("other-worktree", "fn unrelated() {}\n");
+    let other_status = m.tool("status", json!({"repo":other}));
+    assert!(other_status.get("result").is_some(), "{other_status}");
+    let fresh = m.tool("memory_recall", exact);
+    assert_eq!(fresh, expected);
+    assert!(
+        m.tool("status", json!({"repo":other}))
+            .get("result")
+            .is_some()
+    );
+    let status = m.tool("status", json!({"repo":repo}));
+    assert_eq!(status["result"]["structuredContent"]["snapshot"], snapshot);
+    let events = fs::read_to_string(log).unwrap();
+    let events: Vec<Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[1]["cache"], "none", "exact recall opened a graph");
+    assert_eq!(
+        events[2]["cache"], "hit",
+        "memory read evicted the other graph"
+    );
+    assert_eq!(
+        events[3]["cache"], "eviction",
+        "the first graph request must load it"
+    );
+}
+
+#[test]
+fn exact_working_recall_preserves_overlay_freshness_and_typed_errors() {
+    let d = Dir::new();
+    let repo = d.repo("overlay", "fn parse() {}\n");
+    fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
+    let exact = json!({"repo":repo,"memory_kind":"working","task_id":"parse"});
+    let mut seed = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+    let saved = seed.tool("memory_record", json!({"repo":repo,"memory_kind":"working","task_id":"parse",
+        "path":"main.rs","fact":"Code checkpoint for this fixture.","confidence":1000,"source_kind":"code"}));
+    assert!(saved.get("result").is_some(), "{saved}");
+    drop(seed);
+
+    let log = d.0.join("projection.jsonl");
+    let mut reader = Mcp::start(&d.0, "1", &log, "off", None, None, Some("512"));
+    let cold = reader.tool("memory_recall", exact.clone());
+    assert_eq!(
+        cold["result"]["structuredContent"]["results"][0]["freshness"],
+        "unchanged"
+    );
+    let mut wrong_task = exact.clone();
+    wrong_task["task_id"] = json!("another-task");
+    assert_eq!(
+        reader.tool("memory_recall", wrong_task)["result"]["structuredContent"]["results"],
+        json!([])
+    );
+    let mut bad_budget = exact.clone();
+    bad_budget["budget"] = json!(1);
+    error(
+        &reader.tool("memory_recall", bad_budget),
+        "cgrx.invalid_arguments",
+    );
+
+    fs::write(repo.join("main.rs"), "fn parse() { let token = 7; }\n").unwrap();
+    let dirty = reader.tool("memory_recall", exact.clone());
+    assert_eq!(dirty["result"]["structuredContent"]["results"], json!([]));
+    let mut include_stale = exact.clone();
+    include_stale["include_stale"] = json!(true);
+    let dirty_stale = reader.tool("memory_recall", include_stale.clone());
+    let mut normal = Mcp::new(&d.0, "1", &d.0.join("normal.jsonl"));
+    normal.tool("status", json!({"repo":repo}));
+    assert_eq!(normal.tool("memory_recall", include_stale), dirty_stale);
+    drop(normal);
+    assert_ne!(
+        dirty["result"]["structuredContent"]["snapshot"],
+        cold["result"]["structuredContent"]["snapshot"]
+    );
+    let events = fs::read_to_string(&log).unwrap();
+    assert!(
+        events
+            .lines()
+            .all(|event| serde_json::from_str::<Value>(event).unwrap()["cache"] == "none"),
+        "{events}"
+    );
+
+    git(&repo, &["add", "main.rs"]);
+    git(&repo, &["commit", "-qm", "new HEAD"]);
+    let advanced = reader.tool("memory_recall", exact.clone());
+    assert_eq!(
+        advanced["result"]["structuredContent"]["snapshot"]["repo_revision"],
+        git_revision(&repo, "HEAD")
+    );
+    drop(reader);
+
+    let state = repo.join(".git/cgrx/managed/.cgrx");
+    let current = fs::read_to_string(state.join("CURRENT")).unwrap();
+    let segment = state
+        .join("generations")
+        .join(current.trim())
+        .join("nodes.seg");
+    let bytes = fs::read(&segment).unwrap();
+    fs::write(&segment, b"broken segment").unwrap();
+    let mut broken = Mcp::new(&d.0, "1", &d.0.join("broken.jsonl"));
+    error(
+        &broken.tool("memory_recall", exact.clone()),
+        "cgrx.repository_unavailable",
+    );
+    drop(broken);
+    fs::write(segment, bytes).unwrap();
+
+    let memory = repo.join(".cgrx/memory");
+    fs::rename(&memory, repo.join(".cgrx/memory-fixture-backup")).unwrap();
+    fs::write(memory, b"not a directory").unwrap();
+    let mut unavailable = Mcp::new(&d.0, "1", &d.0.join("unavailable.jsonl"));
+    error(
+        &unavailable.tool("memory_recall", exact),
+        "cgrx.memory_unavailable",
+    );
+}
+
+#[test]
 fn memory_links_select_exact_code_and_survive_unrelated_revisions() {
     let d = Dir::new();
     let original = "struct A;\nimpl A {\n    fn parse() -> i32 { 11 }\n}\nstruct B;\nimpl B {\n    fn parse() -> i32 { 22 }\n}\n";

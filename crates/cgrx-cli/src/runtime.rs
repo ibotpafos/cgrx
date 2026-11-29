@@ -13,6 +13,8 @@ mod graph_view;
 mod helpers;
 mod index_helpers;
 mod javascript_resolution;
+mod memory_snapshot;
+pub use memory_snapshot::MemorySnapshotReader;
 mod observations;
 mod orient_helpers;
 mod php_resolution;
@@ -471,7 +473,9 @@ struct StoredIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scip_input_hash: Option<Hash32>,
     path_hashes: BTreeMap<String, Hash32>,
+    #[serde(deserialize_with = "memory_snapshot::documents")]
     documents: Vec<StoredDocument>,
+    #[serde(deserialize_with = "memory_snapshot::arcs")]
     arcs: Vec<StoredArc>,
     #[serde(skip)]
     query_index: scan_helpers::QueryIndex,
@@ -841,6 +845,10 @@ impl Runtime {
     }
 
     pub fn refresh(&mut self, root: &Path) -> Result<bool, RuntimeError> {
+        self.refresh_inner(root, true)
+    }
+
+    fn refresh_inner(&mut self, root: &Path, graph: bool) -> Result<bool, RuntimeError> {
         let root = root
             .canonicalize()
             .map_err(|error| RuntimeError::new("root", error.to_string()))?;
@@ -1146,14 +1154,18 @@ impl Runtime {
         self.refresh_input_bytes = refresh_input_bytes;
         requires_normalize |= self.swift_compiler.refresh(&root, &self.stored.path_hashes);
         if !requires_normalize {
-            self.publication.publish(&self.stored);
+            if graph {
+                self.publication.publish(&self.stored);
+            }
             return Ok(false);
         }
-        self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
-        self.swift_compiler.apply(&mut self.stored);
-        normalize_stored(&mut self.stored);
-        self.bm25_cache.clear();
-        self.stored.similarity_index = Default::default();
+        if graph {
+            self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
+            self.swift_compiler.apply(&mut self.stored);
+            normalize_stored(&mut self.stored);
+            self.bm25_cache.clear();
+            self.stored.similarity_index = Default::default();
+        }
         self.changed_paths = changed_paths(&self.base_path_hashes, &self.stored.path_hashes);
         self.stored.snapshot =
             if self.changed_paths.is_empty() && self.swift_compiler.valid_hash.is_none() {
@@ -1174,6 +1186,9 @@ impl Runtime {
             digest.update(&self.stored.snapshot.working_tree_digest.0);
             digest.update(&hash.0);
             self.stored.snapshot.working_tree_digest = Hash32(*digest.finalize().as_bytes());
+        }
+        if !graph {
+            return Ok(self.stored.snapshot != previous_snapshot);
         }
         self.stored.indexed_files = self.stored.path_hashes.len() as u64;
         if let Ok(mut cache) = self.architecture_cache.write() {
@@ -1232,10 +1247,23 @@ impl Runtime {
     }
 
     pub fn open(state: &Path) -> Result<Self, RuntimeError> {
+        let mut stored = Self::read_verified_index(state, false)?;
+        normalize_stored(&mut stored);
+        if !stored.similarity_index.is_current() {
+            refactors::rebuild_similarity_index(&mut stored);
+        }
+        Ok(Self::from_verified_index(state, stored))
+    }
+
+    fn read_verified_index(state: &Path, projection: bool) -> Result<StoredIndex, RuntimeError> {
         let (reader, bytes) = GenerationReader::open_current_with_segment(state, NODES_SEGMENT)
             .map_err(|error| RuntimeError::new("store_open", error.to_string()))?;
-        let mut stored: StoredIndex = stored_text::with_pool(|| serde_json::from_slice(&bytes))
-            .map_err(|error| RuntimeError::new("deserialize", error.to_string()))?;
+        let stored: StoredIndex = if projection {
+            memory_snapshot::decode(&bytes)
+        } else {
+            stored_text::with_pool(|| serde_json::from_slice(&bytes))
+        }
+        .map_err(|error| RuntimeError::new("deserialize", error.to_string()))?;
         drop(bytes);
         if &stored.snapshot != reader.snapshot()
             || reader.read_segment(TERMS_SEGMENT).ok().as_deref() != Some(TERMS_MARKER)
@@ -1257,10 +1285,10 @@ impl Runtime {
                 "stored SCIP policy or input identity is obsolete; reindex source with a current SCIP index",
             ));
         }
-        normalize_stored(&mut stored);
-        if !stored.similarity_index.is_current() {
-            refactors::rebuild_similarity_index(&mut stored);
-        }
+        Ok(stored)
+    }
+
+    fn from_verified_index(state: &Path, mut stored: StoredIndex) -> Self {
         let base_traversal_truncated = stored.coverage.traversal_truncated;
         let similarity_background = refactors::SimilarityBackground::ready(
             stored.snapshot.clone(),
@@ -1269,7 +1297,7 @@ impl Runtime {
         let stored = RuntimeGraph(Arc::new(stored));
         let publication = GraphPublication::default();
         publication.publish(&stored);
-        Ok(Self {
+        Self {
             quality_cancel: None,
             quality_deadline: None,
             state_root: state.to_path_buf(),
@@ -1287,7 +1315,7 @@ impl Runtime {
             base_traversal_truncated,
             untracked_scan_cache: None,
             swift_compiler: Default::default(),
-        })
+        }
     }
 
     pub fn orient(&self, request: QueryRequest) -> Result<OrientReport, RuntimeError> {
