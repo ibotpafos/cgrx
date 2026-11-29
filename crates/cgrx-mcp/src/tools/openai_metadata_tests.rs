@@ -122,6 +122,7 @@ fn openai_tool_contract() {
         ("expand", "Expand context"),
         ("status", "Check index status"),
         ("memory_record", "Record agent memory"),
+        ("memory_record_batch", "Record agent memories in a batch"),
         ("memory_recall", "Recall agent memory"),
         ("memory_update", "Update agent memory"),
         ("memory_forget", "Forget agent memory"),
@@ -1019,6 +1020,7 @@ fn memory_profiles_advertise_only_callable_tools() {
         .collect();
     for name in [
         "memory_record",
+        "memory_record_batch",
         "memory_recall",
         "memory_update",
         "memory_forget",
@@ -1039,6 +1041,150 @@ fn memory_profiles_advertise_only_callable_tools() {
             .is_some()
     );
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn batch_uncertain_acknowledgement_keeps_only_reconciliation_fields() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let err = memory_error(std::io::Error::other(MemoryWriteUncertain {
+        id: id.to_owned(),
+        operation: "record",
+        expected_version: Some(1),
+        cause: std::io::Error::other("private user fact"),
+    }));
+    let row = memory_batch_error(&err);
+    assert_eq!(row["status"], "error");
+    assert_eq!(row["code"], "cgrx.memory_write_uncertain");
+    assert_eq!(row["id"], id);
+    assert_eq!(row["expected_version"], 1);
+    assert_eq!(row["operation"], "record");
+    assert!(!row.to_string().contains("private user fact"));
+}
+
+#[test]
+fn memory_batch_preserves_order_and_reuses_single_record_identities() {
+    for profile in [ResponseProfile::Full, ResponseProfile::TokenEfficient] {
+        let (server, root) = memory_server("rev-batch");
+        let mut server = server.with_response_profile(profile);
+        let note = |fact, event| {
+            json!({"fact":fact,"confidence":900,"source_kind":"user",
+            "source_ref":"fixture","memory_kind":"episodic","event_id":event})
+        };
+        let first = note("Batch atlas note", "episode-one");
+        let different_episode = note("Batch atlas note", "episode-two");
+        let second = note("Batch zebra note", "episode-one");
+        let mut invalid = second.clone();
+        invalid["confidence"] = json!("Private malformed value");
+        let mut foreign = note("Foreign nested note", "nested");
+        foreign["repo"] = json!(root);
+        let rejected = note("No-write batch sentinel", "rejected");
+        for args in [
+            json!({"repo": root, "records":[]}),
+            json!({"repo": root, "records":vec![rejected.clone(); 17]}),
+            json!({"repo": root, "records":[rejected.clone()], "extra":true}),
+            json!({"repo": root.join("src"), "records":[rejected.clone()]}),
+            json!({"records":[rejected.clone()]}),
+        ] {
+            assert!(
+                memory_rpc(&mut server, "memory_record_batch", args)["error"]["data"]["code"]
+                    .is_string()
+            );
+        }
+        let records = json!([
+            first,
+            invalid,
+            second,
+            first,
+            foreign,
+            different_episode,
+            null
+        ]);
+        let input = json!({"repo":root,"records":records});
+        let read = |result: &Value| result["result"]["structuredContent"]["results"].clone();
+        let first_result = memory_rpc(&mut server, "memory_record_batch", input.clone());
+        let rows = read(&first_result);
+        assert_eq!(rows.as_array().map(Vec::len), Some(7), "{first_result}");
+        assert_eq!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["status"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "created",
+                "error",
+                "created",
+                "duplicate",
+                "error",
+                "created",
+                "error"
+            ]
+        );
+        assert_eq!(rows[0]["id"], rows[3]["id"]);
+        assert_ne!(rows[0]["id"], rows[5]["id"]);
+        for pos in [0, 2, 3, 5] {
+            assert!(rows[pos]["id"].is_string());
+            assert_eq!(rows[pos]["version"], 1);
+        }
+        for pos in [1, 4, 6] {
+            assert_eq!(
+                rows[pos],
+                json!({"status":"error","code":"cgrx.invalid_arguments"})
+            );
+        }
+        let serialized = first_result.to_string();
+        for private in [
+            "Private malformed value",
+            "Foreign nested note",
+            "Batch atlas note",
+            "Batch zebra note",
+        ] {
+            assert!(!serialized.contains(private), "{serialized}");
+        }
+        let second_rows = read(&memory_rpc(&mut server, "memory_record_batch", input));
+        for pos in [0, 2, 3, 5] {
+            assert_eq!(second_rows[pos]["status"], "duplicate");
+            assert_eq!(second_rows[pos]["id"], rows[pos]["id"]);
+            assert_eq!(second_rows[pos]["version"], 1);
+        }
+        for pos in [0, 2, 5] {
+            let response = memory_rpc(
+                &mut server,
+                "memory_recall",
+                json!({"repo":root,"id":rows[pos]["id"]}),
+            );
+            assert!(
+                response["result"]["structuredContent"]
+                    .to_string()
+                    .contains(rows[pos]["id"].as_str().unwrap()),
+                "{response}"
+            );
+        }
+        let records = server
+            .memory_store()
+            .unwrap()
+            .agent_recall(&AgentMemoryQuery {
+                recall: MemoryRecallQuery {
+                    query: None,
+                    min_confidence: 0,
+                    privacy_tag: None,
+                    revision: None,
+                    limit: 20,
+                    now_unix_nanos: now_unix_nanos(),
+                },
+                memory_kind: None,
+                task_id: None,
+                path: None,
+                symbol: None,
+                include_stale: true,
+                id: None,
+                include_history: false,
+            })
+            .unwrap()
+            .results;
+        assert_eq!(records.len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

@@ -30,6 +30,13 @@ pub(super) fn model_visible_schema() -> Value {
     let bounded_scope = bounded_scope_schema();
     let path_or_scope = path_or_scope_schema(&bounded_scope);
     let memory_record_schema = memory_record_schema();
+    let mut batch_item = memory_record_schema.clone();
+    batch_item["properties"]
+        .as_object_mut()
+        .expect("memory schema properties")
+        .remove("repo");
+    let max_batch = super::memory_validation::MAX_MEMORY_BATCH;
+
     let test_runs = json!({"type":"array","description":"Test claims; incomplete summaries stay unverified.","items":{
         "type":"object","additionalProperties":false,"required":["runner_command"],
         "properties":{
@@ -67,6 +74,13 @@ pub(super) fn model_visible_schema() -> Value {
             {"name":"expand","description":"Expand","inputSchema":{"type":"object","required":["handle","budget"],"properties":{"handle":{"type":"string"},"budget":{"type":"integer","minimum":1}}}},
             {"name":"status","description":"Check repository revision, index freshness and gaps; paths_or_scope defaults to the full repository.","inputSchema":{"type":"object","properties":{"paths_or_scope":{}}}},
             {"name":"memory_record","inputSchema":memory_record_schema.clone()},
+            {"name":"memory_record_batch","inputSchema":{"type":"object","additionalProperties":false,
+                "required":["repo","records"],"properties":{"repo":{"type":"string","description":"Absolute Git worktree root."},
+                "records":{"type":"array","minItems":1,"maxItems":max_batch,"items":{
+                    "description":"Use memory_record fields except repo. Invalid items receive an individual error.",
+                    "anyOf":[batch_item,{}]
+                }}}}},
+
             {"name":"memory_recall","inputSchema":{"type":"object","additionalProperties":false,"properties":{"repo":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":4000},"min_confidence":{"type":"integer","minimum":0,"maximum":1000,"default":0},"privacy_tag":{"type":"string"},"revision":{"type":"string"},"memory_kind":{"enum":["semantic","episodic","procedural","working"]},"task_id":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"include_history":{"type":"boolean","default":false},"include_stale":{"type":"boolean","default":false},"budget":{"type":"integer","minimum":256,"maximum":16000,"default":2048},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
             {"name":"memory_update","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version","reason","record"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1},"reason":{"type":"string","minLength":1,"maxLength":1024},"record":memory_record_schema.clone()}}},
             {"name":"memory_forget","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1}}}},
@@ -245,6 +259,10 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         "memory_record" => (
             "Record agent memory",
             "Store facts <=4000 chars; details in source_ref. confidence:0..1000. Code:path/symbol; non-code:source_ref, no code fields. Working:task_id; episodes:event_id. Reconcile cgrx.memory_write_uncertain before retrying.",
+        ),
+        "memory_record_batch" => (
+            "Record agent memories in a batch",
+            "Save separate memory_record items for one worktree. Returns created/duplicate/error in input order without echoing note text. Invalid items do not stop the batch. Reconcile cgrx.memory_write_uncertain before retrying.",
         ),
         "memory_recall" => (
             "Recall agent memory",

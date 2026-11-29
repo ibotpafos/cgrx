@@ -23,6 +23,7 @@ use cgrx_store::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -630,6 +631,9 @@ impl Server {
             ));
         }
         validate_memory_arguments(&call.name, &call.arguments)?;
+        if call.name == "memory_record_batch" {
+            validate_memory_repo(self.memory_store()?, call.arguments["repo"].as_str())?;
+        }
         if call.name.starts_with("memory_")
             && let Some(backend) = &mut self.backend
         {
@@ -862,6 +866,7 @@ impl Server {
             "expand" => self.expand(from_value(call.arguments)?)?,
             "status" => self.status(from_value(call.arguments)?)?,
             "memory_record" => self.memory_record(from_value(call.arguments)?)?,
+            "memory_record_batch" => self.memory_record_batch(call.arguments)?,
             "memory_recall" => self.memory_recall(from_value(call.arguments)?)?,
             "memory_update" => self.memory_update(from_value(call.arguments)?)?,
             "memory_forget" => self.memory_forget(from_value(call.arguments)?)?,
@@ -1513,6 +1518,56 @@ impl Server {
         )
     }
 
+    fn memory_record_batch(&mut self, mut arguments: Value) -> Result<Value, JsonRpcError> {
+        let records = std::mem::take(
+            arguments["records"]
+                .as_array_mut()
+                .expect("validated batch"),
+        );
+        let mut uncertain: BTreeMap<String, Value> = BTreeMap::new();
+        let mut results = Vec::with_capacity(records.len());
+        for record in records {
+            let result = (|| {
+                if record.get("repo").is_some() {
+                    return Err(JsonRpcError::typed(
+                        -32602,
+                        "cgrx.invalid_arguments",
+                        "set repo only on the batch",
+                    ));
+                }
+                let args = from_value(record)?;
+                memory_validation::validate_record(&args, "")?;
+                let input = self.memory_input(args)?;
+                let mut skipped = None;
+                let published = self
+                    .memory_store()?
+                    .agent_record_if(&input, now_unix_nanos(), |id| {
+                        skipped = uncertain.get(id).cloned();
+                        skipped.is_none()
+                    })
+                    .map_err(memory_error)?;
+                Ok(match published {
+                    Some(item) => {
+                        json!({"status":if item.duplicate { "duplicate" } else { "created" },
+                        "id":item.record.decision.id,"version":item.record.version})
+                    }
+                    None => skipped.expect("guard only rejects uncertain items"),
+                })
+            })();
+            match result {
+                Ok(row) => results.push(row),
+                Err(error) => {
+                    let row = memory_batch_error(&error);
+                    if let Some(id) = row["id"].as_str() {
+                        uncertain.insert(id.to_owned(), row.clone());
+                    }
+                    results.push(row);
+                }
+            }
+        }
+        Ok(json!({"snapshot":self.snapshot,"results":results,"backend":"memvid","llm_used":false}))
+    }
+
     fn memory_update(&mut self, arguments: MemoryUpdateArguments) -> Result<Value, JsonRpcError> {
         validate_memory_repo(self.memory_store()?, arguments.repo.as_deref())?;
         let input = self.memory_input(arguments.record)?;
@@ -1644,6 +1699,30 @@ fn backend_error(error: BackendError) -> JsonRpcError {
         _ => -32020,
     };
     JsonRpcError::typed(rpc_code, &error.code, error.detail)
+}
+
+fn memory_batch_error(error: &JsonRpcError) -> Value {
+    let data = error.data.as_ref();
+    let code = data
+        .and_then(|data| data["code"].as_str())
+        .unwrap_or("cgrx.internal");
+    let mut row = json!({"status":"error","code":code});
+    if code == "cgrx.memory_write_uncertain"
+        && let Some(data) = data
+    {
+        for field in [
+            "id",
+            "operation",
+            "expected_version",
+            "backend_class",
+            "io_kind",
+        ] {
+            if let Some(value) = data.get(field) {
+                row[field] = value.clone();
+            }
+        }
+    }
+    row
 }
 
 fn memory_error(error: std::io::Error) -> JsonRpcError {
