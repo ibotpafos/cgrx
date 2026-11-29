@@ -196,6 +196,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         if line == TRIM {
+            server.relieve_backend_memory();
             crate::resources::relieve();
             writeln!(stdout, "{TRIMMED}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
