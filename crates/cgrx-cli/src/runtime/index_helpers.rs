@@ -89,6 +89,11 @@ pub(super) fn index_source(
         graph_generation,
     };
     let check_input = || {
+        // The strict CLI index still reads the worktree (including TypeScript
+        // inventory). Only managed construction is based on immutable Git blobs.
+        if !committed_head {
+            return Ok(());
+        }
         if let Some(path) = scip_index {
             let bytes = super::scip_resolution::read_index(path)?;
             if Some(Hash32(*blake3::hash(&bytes).as_bytes())) != scip_input_hash {
@@ -98,16 +103,10 @@ pub(super) fn index_source(
                 ));
             }
         }
-        let dirty = !committed_head
-            && !git_bytes(
-                &root,
-                &["status", "--porcelain=v1", "--untracked-files=all"],
-            )?
-            .is_empty();
-        if dirty || managed_base_revision(&root)? != snapshot.repo_revision {
+        if managed_base_revision(&root)? != snapshot.repo_revision {
             return Err(RuntimeError::new(
                 "index_input_changed",
-                "HEAD or worktree changed during index construction; retry",
+                "HEAD changed during index construction; retry",
             ));
         }
         Ok(())
