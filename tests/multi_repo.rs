@@ -2667,8 +2667,8 @@ fn single_repo_presets_match_the_wire_schema_and_reject_unadvertised_tools() {
     let schema: Vec<Value> = serde_json::from_str(&cgrx_mcp::model_visible_schema_json()).unwrap();
     for (preset, count) in [
         (Toolset::Minimal, 10),
-        (Toolset::Standard, 18),
-        (Toolset::Full, 30),
+        (Toolset::Standard, 19),
+        (Toolset::Full, 31),
     ] {
         let mut server = Server::new(RepoSnapshot {
             repo_revision: String::new(),

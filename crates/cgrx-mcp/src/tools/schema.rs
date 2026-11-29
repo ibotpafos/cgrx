@@ -54,6 +54,7 @@ pub(super) fn model_visible_schema() -> Value {
             {"name":"get_outline","description":"File symbols and proven named imports","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
             {"name":"get_architecture","description":"Paginated packages, proven boundaries, communities and graph futures","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0,"maximum":1000000}}}},
             {"name":"trace_path","description":"Calls","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"direction":{"enum":["callers","callees","both"]},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
+            {"name":"papr_search_calls","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":768}}}},
             {"name":"find_usages","description":"Proven usages","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":500},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
             {"name":"get_quality_index_status","description":"Inspect the background quality producer, its snapshot freshness and incremental parse/reuse counters without forcing a quality scan.","inputSchema":{"type":"object","properties":{}}},
             {"name":"update_quality_candidate_status","description":"Persist a user-reported finding status with compare-and-swap versioning and bounded history. Dismissed/fixed require a reason; source is never modified.","inputSchema":{"type":"object","required":["status","expected_version"],"properties":{"finding_id":{"type":"string","maxLength":64},"candidate_id":{"type":"string"},"status":{"enum":["new","confirmed","dismissed","fixed"]},"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":1000}}}},
@@ -185,6 +186,10 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         "trace_path" => (
             "Trace relations",
             "Trace selected relations; path or symbol_ref selects definitions.",
+        ),
+        "papr_search_calls" => (
+            "Find calls with local Papr",
+            "On an opt-in repo with a local Papr 0.6B index, search five code fragments and verify up to eight functions' direct static calls. Candidates alone are not evidence; absence does not prove no call.",
         ),
         "find_usages" => (
             "Find usages",

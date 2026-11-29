@@ -125,6 +125,7 @@ impl Toolset {
                 "get_code_snippet",
                 "check_index_coverage",
                 "orient",
+                "papr_search_calls",
                 "memory_record",
                 "memory_record_batch",
                 "memory_update",
@@ -146,6 +147,7 @@ impl Toolset {
                 "get_code_snippet",
                 "check_index_coverage",
                 "orient",
+                "papr_search_calls",
                 "memory_record",
                 "memory_record_batch",
                 "memory_update",
@@ -287,7 +289,7 @@ mod tests {
         ] {
             assert!(names.contains(&memory));
         }
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
     }
 
     #[test]
@@ -302,7 +304,7 @@ mod tests {
         assert!(names.contains(&"ingest_runtime_evidence"));
         assert!(!names.contains(&"find_similar"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 30);
+        assert_eq!(names.len(), 31);
     }
 
     #[test]

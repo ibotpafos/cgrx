@@ -12,7 +12,7 @@ try {
   fs.appendFileSync(path.join(repo,'service.ts'),Array.from({length:30},(_,i)=>`function caller${i}() { return alpha(${i}); }\n`).join(''));
   execFileSync('git',['init','-q',repo]);execFileSync('git',['-C',repo,'add','.']);execFileSync('git',['-C',repo,'-c','user.name=Contract','-c','user.email=contract@example.invalid','commit','-qm','fixture']);
   const client=new Client({name:'cgrx-ci-contract',version:'1'},{});
-  await client.connect(new StdioClientTransport({command:binary,args:['serve','--multi-repo','--response-profile',profile],env:{...process.env,CGRX_TOOLSET:'full',CGRX_MEMORY_EMBEDDINGS:'off',CGRX_QUALITY_POLL_MS:'200',CGRX_INSTALL_PROBE:'1',CGRX_GITHUB_MCP_BRIDGE:''}}));
+  await client.connect(new StdioClientTransport({command:binary,args:['serve','--multi-repo','--response-profile',profile],env:{...process.env,CGRX_TOOLSET:'full',CGRX_MEMORY_EMBEDDINGS:'off',CGRX_QUALITY_POLL_MS:'200',CGRX_INSTALL_PROBE:'1',CGRX_GITHUB_MCP_BRIDGE:'',CGRX_PAPR_SOCKET:''}}));
   const covered=new Set();let tools;let expectedErrors=0;
   const invoke=async(name,args={},allowError=null)=>{
    assert.ok(tools.some(t=>t.name===name),`tool ${name} absent`);covered.add(name);
@@ -69,6 +69,7 @@ try {
    await invoke('memory_forget',{id,expected_version:2});
    if(tools.some(t=>t.name==='find_similar'))await invoke('find_similar',{symbol:'alpha',path:'service.ts',scope:'**',limit:10});
    if(tools.some(t=>t.name==='find_examples'))await invoke('find_examples',{task:'Contract fixture search',queries:['language:TypeScript configuration'],limit:3},e=>[-32602,-32020].includes(e.code)&&e.data?.code==='cgrx.github_mcp_unconfigured');
+   await invoke('papr_search_calls',{query:'Find alpha callers'},e=>e.data?.code==='cgrx.papr_unavailable');
    fs.writeFileSync(path.join(repo,'service.ts'),before.replace('https://example.invalid/api','configured-at-runtime'));
    await invoke('list_quality_candidates',{include_inactive:true});
    const resolved=await invoke('update_quality_candidate_status',{finding_id:c.finding_id,status:'fixed',expected_version:1,reason:'fixture endpoint removed after review'});assert.equal(resolved.raw.still_detected,false);

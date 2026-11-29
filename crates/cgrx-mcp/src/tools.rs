@@ -55,6 +55,13 @@ struct MetricsLog {
 }
 
 pub trait ToolBackend: Send + Sync {
+    fn papr_search_calls(&mut self, _query: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.papr_unavailable",
+            "local Papr provider not configured",
+        ))
+    }
+
     fn relieve_memory(&mut self) {}
 
     fn maintenance_wait(&self) -> Option<Duration> {
@@ -863,6 +870,30 @@ impl Server {
             "get_outline" => self.get_outline(from_value(call.arguments)?)?,
             "get_architecture" => self.get_architecture(from_value(call.arguments)?)?,
             "trace_path" => self.trace_path(from_value(call.arguments)?)?,
+            "papr_search_calls" => {
+                let query = call.arguments["query"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|query| !query.is_empty() && query.len() <= 768)
+                    .ok_or_else(|| {
+                        JsonRpcError::typed(
+                            -32602,
+                            "cgrx.invalid_arguments",
+                            "query must contain 1..768 UTF-8 bytes",
+                        )
+                    })?;
+                self.backend
+                    .as_mut()
+                    .ok_or_else(|| {
+                        JsonRpcError::typed(
+                            -32020,
+                            "cgrx.papr_unavailable",
+                            "indexed local runtime required",
+                        )
+                    })?
+                    .papr_search_calls(query)
+                    .map_err(backend_error)?
+            }
             "find_usages" => self.find_usages(from_value(call.arguments)?)?,
             "list_quality_candidates"
             | "get_candidate_details"
