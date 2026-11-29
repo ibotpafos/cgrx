@@ -393,11 +393,10 @@ impl UntrackedScanCache {
 /// Any unreadable, mismatched or stale segment falls through to a full
 /// rebuild, never to reused wrong data.
 fn open_current_report(state: &Path, snapshot: &RepoSnapshot) -> Option<IndexReport> {
-    let reader = GenerationReader::open_current(state).ok()?;
+    let (reader, bytes) = GenerationReader::open_current_with_segment(state, NODES_SEGMENT).ok()?;
     if reader.snapshot() != snapshot {
         return None;
     }
-    let bytes = reader.read_segment(NODES_SEGMENT).ok()?;
     let stored: StoredIndex = serde_json::from_slice(&bytes).ok()?;
     if stored.snapshot != *snapshot
         || stored.extraction_revision != EXTRACTION_REVISION
@@ -932,14 +931,11 @@ impl Runtime {
     }
 
     pub fn open(state: &Path) -> Result<Self, RuntimeError> {
-        let reader = GenerationReader::open_current(state)
+        let (reader, bytes) = GenerationReader::open_current_with_segment(state, NODES_SEGMENT)
             .map_err(|error| RuntimeError::new("store_open", error.to_string()))?;
-        let mut stored: StoredIndex = serde_json::from_slice(
-            &reader
-                .read_segment(NODES_SEGMENT)
-                .map_err(|error| RuntimeError::new("store_read", error.to_string()))?,
-        )
-        .map_err(|error| RuntimeError::new("deserialize", error.to_string()))?;
+        let mut stored: StoredIndex = serde_json::from_slice(&bytes)
+            .map_err(|error| RuntimeError::new("deserialize", error.to_string()))?;
+        drop(bytes);
         if &stored.snapshot != reader.snapshot()
             || reader.read_segment(TERMS_SEGMENT).ok().as_deref() != Some(TERMS_MARKER)
         {

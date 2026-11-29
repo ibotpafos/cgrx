@@ -4569,6 +4569,28 @@ fn reindex_with_unchanged_snapshot_reuses_published_generation() {
 }
 
 #[test]
+fn opening_rejects_a_stored_snapshot_that_disagrees_with_the_valid_manifest() {
+    let repository = fixture_repository();
+    let state = TestDirectory::new("open-snapshot-mismatch-state");
+    let report = Runtime::index(repository.path(), state.path()).unwrap();
+    let manifest = state.path().join(format!(
+        ".cgrx/generations/{:016}/manifest.json",
+        report.snapshot.graph_generation
+    ));
+    let mut contents: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    contents["snapshot"]["repo_revision"] = "other-revision".into();
+    fs::write(&manifest, serde_json::to_vec(&contents).unwrap()).unwrap();
+
+    let reader = GenerationReader::open_current(state.path()).unwrap();
+    assert_eq!(reader.snapshot().repo_revision, "other-revision");
+    let error = Runtime::open(state.path())
+        .err()
+        .expect("snapshot mismatch");
+    assert_eq!(error.code(), "store_mismatch");
+}
+
+#[test]
 fn reindex_after_new_commit_rebuilds_for_the_new_snapshot() {
     let repository = fixture_repository();
     let state = TestDirectory::new("reindex-rebuild-state");

@@ -188,7 +188,7 @@ impl GenerationWriter {
         };
         let bytes = serde_json::to_vec(&manifest).map_err(invalid_data)?;
         segment::write_synced(&self.temporary.join("manifest.json"), &bytes)?;
-        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation))?;
+        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation), None)?;
         self.validated = true;
         Ok(())
     }
@@ -221,7 +221,7 @@ impl GenerationWriter {
         self.crash_at(CrashSite::ManifestFsynced, None);
         segment::sync_dir(&self.temporary)?;
         self.crash_at(CrashSite::GenerationTempDirectoryFsynced, None);
-        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation))?;
+        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation), None)?;
         self.crash_at(CrashSite::GenerationValidated, None);
 
         fs::rename(&self.temporary, &self.final_path)?;
@@ -261,7 +261,7 @@ impl GenerationWriter {
         let path = root
             .join(".cgrx/generations")
             .join(format!("{:016}", snapshot.graph_generation));
-        let manifest = validate_generation_dir(&path, Some(snapshot.graph_generation))?;
+        let (manifest, _) = validate_generation_dir(&path, Some(snapshot.graph_generation), None)?;
         if &manifest.snapshot != snapshot || expected.len() != REQUIRED_SEGMENTS.len() {
             return Err(invalid_data(
                 "existing generation snapshot or segment set differs",
@@ -394,7 +394,28 @@ pub struct GenerationReader {
 
 impl GenerationReader {
     pub fn open_current(root: impl AsRef<Path>) -> io::Result<Self> {
-        let root = root.as_ref();
+        Self::open_current_inner(root.as_ref(), None).map(|(reader, _)| reader)
+    }
+
+    /// Validate the entire generation and return the exact checked bytes of one segment.
+    pub fn open_current_with_segment(
+        root: impl AsRef<Path>,
+        name: &str,
+    ) -> io::Result<(Self, Vec<u8>)> {
+        if !segment::valid_name(name) {
+            return Err(invalid_input("invalid segment"));
+        }
+        let (reader, bytes) = Self::open_current_inner(root.as_ref(), Some(name))?;
+        Ok((
+            reader,
+            bytes.ok_or_else(|| invalid_data("missing segment"))?,
+        ))
+    }
+
+    fn open_current_inner(
+        root: &Path,
+        retain: Option<&str>,
+    ) -> io::Result<(Self, Option<Vec<u8>>)> {
         let pointer = fs::read_to_string(root.join(".cgrx/CURRENT"))?;
         let name = pointer
             .strip_suffix('\n')
@@ -407,8 +428,8 @@ impl GenerationReader {
         }
         let generation = name.parse::<u64>().map_err(invalid_data)?;
         let path = root.join(".cgrx/generations").join(name);
-        let manifest = validate_generation_dir(&path, Some(generation))?;
-        Ok(Self { path, manifest })
+        let (manifest, bytes) = validate_generation_dir(&path, Some(generation), retain)?;
+        Ok((Self { path, manifest }, bytes))
     }
 
     #[must_use]
@@ -435,7 +456,8 @@ impl GenerationReader {
 fn validate_generation_dir(
     path: &Path,
     expected_generation: Option<u64>,
-) -> io::Result<GenerationManifest> {
+    retain: Option<&str>,
+) -> io::Result<(GenerationManifest, Option<Vec<u8>>)> {
     let bytes = fs::read(path.join("manifest.json"))?;
     let manifest: GenerationManifest = serde_json::from_slice(&bytes).map_err(invalid_data)?;
     if manifest.schema_version != SCHEMA_VERSION
@@ -448,15 +470,19 @@ fn validate_generation_dir(
             "invalid generation manifest",
         ));
     }
+    let mut retained = None;
     for name in REQUIRED_SEGMENTS {
         let entry = manifest
             .segments
             .iter()
             .find(|entry| entry.name == name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing segment"))?;
-        segment::verify(&path.join(name), entry)?;
+        let bytes = segment::read_verified(&path.join(name), entry)?;
+        if retain == Some(name) {
+            retained = Some(bytes);
+        }
     }
-    Ok(manifest)
+    Ok((manifest, retained))
 }
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {

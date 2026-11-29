@@ -27,10 +27,12 @@ fn snapshot(id: u64) -> RepoSnapshot {
 }
 
 fn publish(root: &Path, id: u64) {
+    publish_nodes(root, id, format!("nodes-{id}").as_bytes());
+}
+
+fn publish_nodes(root: &Path, id: u64, nodes: &[u8]) {
     let mut writer = GenerationWriter::begin(root, snapshot(id)).unwrap();
-    writer
-        .write_segment("nodes.seg", format!("nodes-{id}").as_bytes())
-        .unwrap();
+    writer.write_segment("nodes.seg", nodes).unwrap();
     writer
         .write_segment("edges.seg", format!("edges-{id}").as_bytes())
         .unwrap();
@@ -57,6 +59,56 @@ fn publication_uses_immutable_generation_layout_and_current_pointer() {
     assert_eq!(reader.id(), 42);
     assert_eq!(reader.snapshot(), &snapshot(42));
     assert_eq!(reader.read_segment("nodes.seg").unwrap(), b"nodes-42");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opening_with_segment_returns_verified_plain_and_compressed_bytes() {
+    for (nodes, compressed) in [(b"nodes-42".to_vec(), false), (vec![b'a'; 8192], true)] {
+        let root = fixture();
+        publish_nodes(&root, 42, &nodes);
+        let path = root.join(".cgrx/generations/0000000000000042/nodes.seg");
+        assert_eq!(fs::read(&path).unwrap().starts_with(b"CZST"), compressed);
+        let (reader, verified) =
+            GenerationReader::open_current_with_segment(&root, "nodes.seg").unwrap();
+        assert_eq!(reader.snapshot(), &snapshot(42));
+        // The returned buffer is independent of subsequent reads from the path.
+        fs::remove_file(path).unwrap();
+        assert_eq!(verified, nodes);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn opening_with_segment_rejects_tampered_generation() {
+    let root = fixture();
+    let nodes = vec![b'a'; 8192];
+    publish_nodes(&root, 42, &nodes);
+    let generation = root.join(".cgrx/generations/0000000000000042");
+    let read = || GenerationReader::open_current_with_segment(&root, "nodes.seg").unwrap_err();
+    let path = generation.join("nodes.seg");
+    let original = fs::read(&path).unwrap();
+    assert!(original.starts_with(b"CZST"));
+    fs::write(&path, b"CZSTtruncated").unwrap();
+    assert_eq!(read().kind(), std::io::ErrorKind::InvalidData);
+    // Same decoded length and a valid zstd frame, but not the bytes named by the manifest.
+    let mut tampered = b"CZST".to_vec();
+    tampered.extend(zstd::encode_all(&vec![b'b'; nodes.len()][..], 3).unwrap());
+    fs::write(&path, tampered).unwrap();
+    assert_eq!(read().to_string(), "segment validation failed: nodes.seg");
+    fs::write(&path, original).unwrap();
+
+    let other = generation.join("edges.seg");
+    let original = fs::read(&other).unwrap();
+    fs::write(&other, b"edges-43").unwrap();
+    assert_eq!(read().to_string(), "segment validation failed: edges.seg");
+    fs::write(&other, original).unwrap();
+
+    let manifest = generation.join("manifest.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    doc["snapshot"]["graph_generation"] = 43.into();
+    fs::write(&manifest, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(read().to_string(), "invalid generation manifest");
     fs::remove_dir_all(root).unwrap();
 }
 
