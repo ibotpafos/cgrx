@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::scan_helpers::syntax_document;
+use super::stored_text::StoredText;
 use super::{
     Runtime, RuntimeError, StoredArc, StoredDocument, StoredIndex, coverage_for_scope,
     coverage_gap_count, coverage_gap_page, definitive_stored_arcs, pack_for_path, path_in_scope,
@@ -80,11 +81,24 @@ pub(super) struct SimilarityIndex {
 #[derive(Clone)]
 struct SimilaritySourceDocument {
     node_id: u64,
-    path: String,
-    search_text: String,
+    path: StoredText,
+    search_text: StoredText,
     semantic_fingerprint: Option<String>,
     span_start: usize,
     span_end: usize,
+}
+
+impl From<&StoredDocument> for SimilaritySourceDocument {
+    fn from(document: &StoredDocument) -> Self {
+        Self {
+            node_id: document.node_id,
+            path: document.path.clone(),
+            search_text: document.search_text.clone(),
+            semantic_fingerprint: document.semantic_fingerprint.clone(),
+            span_start: document.span_start,
+            span_end: document.span_end,
+        }
+    }
 }
 
 struct SimilarityBuildInput {
@@ -99,14 +113,7 @@ impl SimilarityBuildInput {
             .documents
             .iter()
             .filter(|document| document.provenance == "SYNTAX")
-            .map(|document| SimilaritySourceDocument {
-                node_id: document.node_id,
-                path: document.path.to_string(),
-                search_text: document.search_text.to_string(),
-                semantic_fingerprint: document.semantic_fingerprint.clone(),
-                span_start: document.span_start,
-                span_end: document.span_end,
-            })
+            .map(SimilaritySourceDocument::from)
             .collect::<Vec<_>>();
         let arcs = stored
             .arcs
@@ -571,7 +578,7 @@ fn build_similarity_index_cancellable(
         .documents
         .iter()
         .filter_map(|document| {
-            let language = pack_for_path(Path::new(&document.path))?.id();
+            let language = pack_for_path(Path::new(document.path.as_str()))?.id();
             is_callable_candidate(language, &document.search_text).then_some((document, language))
         })
         .collect::<Vec<_>>();
@@ -1790,12 +1797,31 @@ mod tests {
     };
 
     #[test]
+    fn similarity_source_shares_retained_document_text() {
+        let extracted = super::super::extraction::extract_path(
+            "sample.rs",
+            b"pub fn example(a: i32) -> i32 { a + 1 }",
+        )
+        .unwrap();
+        let document = extracted
+            .documents
+            .iter()
+            .find(|doc| !doc.search_text.is_empty())
+            .unwrap();
+        let source = super::SimilaritySourceDocument::from(document);
+        assert_eq!(source.path.as_str(), document.path.as_str());
+        assert_eq!(source.search_text.as_str(), document.search_text.as_str());
+        assert_eq!(source.path.as_ptr(), document.path.as_ptr());
+        assert_eq!(source.search_text.as_ptr(), document.search_text.as_ptr());
+    }
+
+    #[test]
     fn cancellation_interrupts_fingerprints_and_pair_batches_without_changing_scores() {
         let input = super::SimilarityBuildInput {
             documents: (0..100)
                 .map(|id| super::SimilaritySourceDocument {
                     node_id: id,
-                    path: format!("f{id}.rs"),
+                    path: format!("f{id}.rs").into(),
                     search_text: "fn example(x: i32) { let y = x + 1; save(y); return y; }".into(),
                     semantic_fingerprint: None,
                     span_start: 0,
