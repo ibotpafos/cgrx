@@ -10,10 +10,10 @@ mod runtime;
 
 pub use runtime::security::SecurityAuditConfig;
 pub use runtime::{
-    GraphDirection, GraphViewRequest, ImportRuntimeEvidenceReport, IndexReport, OrientPreparation,
-    OrientReport, RiskBaseline, Runtime, RuntimeConfig, RuntimeError, RuntimeEvidenceFormat,
-    RuntimeInsight, RuntimeInsightsReport, SemanticRerankReport, TestCaseResult, TestOutcome,
-    TestRunRecord,
+    GraphDirection, GraphPublication, GraphSnapshot, GraphViewRequest, ImportRuntimeEvidenceReport,
+    IndexReport, OrientPreparation, OrientReport, RiskBaseline, Runtime, RuntimeConfig,
+    RuntimeError, RuntimeEvidenceFormat, RuntimeInsight, RuntimeInsightsReport,
+    SemanticRerankReport, TestCaseResult, TestOutcome, TestRunRecord,
 };
 
 /// Git executable used by all runtime subprocesses.

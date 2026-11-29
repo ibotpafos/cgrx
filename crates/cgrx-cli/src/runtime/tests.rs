@@ -463,6 +463,61 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn published_graph_survives_failed_and_successful_refreshes() {
+        let (repo, state, mut runtime, _) = refresh_fixture("shared-graph");
+        runtime.refresh(repo.path()).unwrap();
+        let pin = runtime.pin_graph();
+        let reader = runtime.graph_publication();
+        assert!(pin.same_publication(&reader.pin().unwrap()));
+        assert!(!runtime.refresh(repo.path()).unwrap());
+        assert!(pin.same_publication(&runtime.pin_graph()));
+        assert!(pin.same_publication(&reader.pin().unwrap()));
+        let path = repo.path().join("calls.rs");
+        let blocked = repo.path().join("impl.rs");
+        fs::write(&path, "fn replacement() {}\n").unwrap();
+        fs::remove_file(&blocked).unwrap();
+        std::os::unix::fs::symlink(state.path(), &blocked).unwrap();
+        assert_eq!(
+            runtime.refresh(repo.path()).unwrap_err().code(),
+            "source_read"
+        );
+        assert!(pin.same_publication(&runtime.pin_graph()));
+        fs::remove_file(&blocked).unwrap();
+        fs::write(&blocked, "fn implementation() {}\nfn contract() {}\n").unwrap();
+        assert!(runtime.refresh(repo.path()).unwrap());
+        let updated = runtime.pin_graph();
+        assert!(updated.same_publication(&reader.pin().unwrap()));
+        assert!(!pin.same_publication(&updated));
+        assert_ne!(pin.snapshot(), updated.snapshot());
+        assert!(
+            pin.stored
+                .documents
+                .iter()
+                .any(|d| d.path == "calls.rs" && d.text.contains("caller"))
+        );
+        assert!(
+            updated
+                .stored
+                .documents
+                .iter()
+                .any(|d| d.path == "calls.rs" && d.text.contains("replacement"))
+        );
+        assert!(!runtime.refresh(repo.path()).unwrap());
+        assert!(updated.same_publication(&runtime.pin_graph()));
+        git(repo.path(), &["add", "calls.rs"]);
+        git(repo.path(), &["commit", "-qm", "replacement"]);
+        Runtime::index_committed_head(repo.path(), state.path()).unwrap();
+        let mut next = Runtime::open(state.path()).unwrap();
+        next.refresh(repo.path()).unwrap();
+        runtime.install_refreshed(next);
+        assert!(runtime.pin_graph().same_publication(&reader.pin().unwrap()));
+        assert_ne!(
+            updated.snapshot().repo_revision,
+            runtime.snapshot().repo_revision
+        );
+    }
+
+    #[test]
     fn cached_orientation_matches_streaming_after_edits_deletes_and_restore() {
         let (repo, _state, mut runtime, _) = refresh_fixture("cached-orientation");
         let path = repo.path().join("calls.rs");

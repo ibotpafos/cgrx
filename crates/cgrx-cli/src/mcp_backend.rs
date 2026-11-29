@@ -168,8 +168,9 @@ impl RuntimeMcpBackend {
                 // snapshot. Rebuild native evidence until new SCIP arrives.
                 Runtime::index_committed_head(root, state).map_err(runtime_backend_error)?;
                 self.risk_baseline = None;
-                self.runtime = Runtime::open(state).map_err(runtime_backend_error)?;
-                self.runtime.refresh(root).map_err(runtime_backend_error)?;
+                let mut next = Runtime::open(state).map_err(runtime_backend_error)?;
+                next.refresh(root).map_err(runtime_backend_error)?;
+                self.runtime.install_refreshed(next);
                 true
             }
             Err(error) => return Err(BackendError::new(error.code(), error.to_string())),
@@ -190,8 +191,9 @@ impl RuntimeMcpBackend {
                 current_scip_hash.expect("changed SCIP input has a hash"),
             )
             .map_err(runtime_backend_error)?;
-            self.runtime = Runtime::open(state).map_err(runtime_backend_error)?;
-            self.runtime.refresh(root).map_err(runtime_backend_error)?;
+            let mut next = Runtime::open(state).map_err(runtime_backend_error)?;
+            next.refresh(root).map_err(runtime_backend_error)?;
+            self.runtime.install_refreshed(next);
             self.imported_scip_hash = self.runtime.scip_input_hash();
             changed = true;
             self.risk_baseline = None;

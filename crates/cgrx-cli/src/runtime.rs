@@ -62,19 +62,19 @@ use target_types::{
 };
 use ts_config::TsResolutionConfig;
 use ts_helpers::{
-    is_ts_inventory_path, is_ts_resolution_config, remove_path, scan_ts_inventory_cached,
+    is_ts_inventory_path, is_ts_resolution_config, plan_ts_inventory_cached, remove_path,
     source_fingerprint, ts_config_modules, ts_config_supported_for, ts_path_is_plain,
     ts_paths_portable_for, ts_resolution_config_supported,
 };
 #[cfg(test)]
-use ts_helpers::{scan_ts_inventory, store_ts_presence_blocker};
+use ts_helpers::{scan_ts_inventory, scan_ts_inventory_cached, store_ts_presence_blocker};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock, Weak};
 
 use cgrx_capsule::{EvidencePacker, EvidenceRecord, PackInput, Tokenizer};
 #[cfg(test)]
@@ -513,11 +513,70 @@ struct StoredPythonFileFacts {
     facts: cgrx_languages::PythonFileFacts,
 }
 
+struct RuntimeGraph(Arc<StoredIndex>);
+
+impl std::ops::Deref for RuntimeGraph {
+    type Target = StoredIndex;
+
+    fn deref(&self) -> &StoredIndex {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RuntimeGraph {
+    fn deref_mut(&mut self) -> &mut StoredIndex {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// A complete, immutable graph publication; pinning it does not verify live files.
+#[derive(Clone)]
+pub struct GraphSnapshot {
+    stored: Arc<StoredIndex>,
+}
+
+impl GraphSnapshot {
+    #[must_use]
+    pub fn snapshot(&self) -> &RepoSnapshot {
+        &self.stored.snapshot
+    }
+
+    #[must_use]
+    pub fn same_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.stored, &other.stored)
+    }
+}
+
+/// A worktree's graph publication slot. Only an active reader retains a graph.
+#[derive(Clone, Default)]
+pub struct GraphPublication(Arc<RwLock<Weak<StoredIndex>>>);
+
+impl GraphPublication {
+    #[must_use]
+    pub fn pin(&self) -> Option<GraphSnapshot> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+            .map(|stored| GraphSnapshot { stored })
+    }
+
+    fn publish(&self, graph: &RuntimeGraph) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&graph.0);
+    }
+}
+
+type OverlayEdit = Box<dyn FnOnce(&mut StoredIndex)>;
+
 pub struct Runtime {
     quality_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality_deadline: Option<std::time::Instant>,
     state_root: PathBuf,
-    stored: StoredIndex,
+    stored: RuntimeGraph,
+    publication: GraphPublication,
     similarity_background: refactors::SimilarityBackground,
     architecture_cache: RwLock<BTreeMap<String, Value>>,
     bm25_cache: Bm25Cache,
@@ -589,7 +648,7 @@ fn open_current_report(state: &Path, snapshot: &RepoSnapshot) -> Option<IndexRep
 impl Runtime {
     /// The exact SCIP input accepted by this base snapshot, when supplied.
     #[must_use]
-    pub const fn scip_input_hash(&self) -> Option<Hash32> {
+    pub fn scip_input_hash(&self) -> Option<Hash32> {
         self.stored.scip_input_hash
     }
 
@@ -599,7 +658,7 @@ impl Runtime {
     }
 
     #[must_use]
-    pub const fn snapshot(&self) -> &RepoSnapshot {
+    pub fn snapshot(&self) -> &RepoSnapshot {
         &self.stored.snapshot
     }
 
@@ -753,13 +812,32 @@ impl Runtime {
     }
 
     #[must_use]
-    pub const fn coverage(&self) -> &CoverageMetadata {
+    pub fn coverage(&self) -> &CoverageMetadata {
         &self.stored.coverage
     }
 
     #[must_use]
     pub fn changed_paths(&self) -> Vec<String> {
         self.changed_paths.iter().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn pin_graph(&self) -> GraphSnapshot {
+        GraphSnapshot {
+            stored: Arc::clone(&self.stored.0),
+        }
+    }
+
+    #[must_use]
+    pub fn graph_publication(&self) -> GraphPublication {
+        self.publication.clone()
+    }
+
+    /// Replace the managed base after a successful strict refresh, keeping readers attached.
+    pub fn install_refreshed(&mut self, mut next: Self) {
+        next.publication = self.publication.clone();
+        next.publication.publish(&next.stored);
+        *self = next;
     }
 
     pub fn refresh(&mut self, root: &Path) -> Result<bool, RuntimeError> {
@@ -799,26 +877,33 @@ impl Runtime {
                 result
             }
         };
-        self.stored.coverage.traversal_truncated =
-            self.base_traversal_truncated || untracked_truncated;
+        let traversal_truncated = self.base_traversal_truncated || untracked_truncated;
         let mut candidates = self.changed_paths.clone();
         candidates.extend(discovered);
         let previous_snapshot = self.stored.snapshot.clone();
         let mut refresh_input_bytes = 0_u64;
         let mut nested_boundary_cache = BTreeMap::new();
         let mut requires_normalize = false;
+        // Do not mutate a publication until the fallible source reads have succeeded.
+        let mut edits: Vec<OverlayEdit> = Vec::new();
+        let mut source_proofs = Vec::new();
         for relative in candidates {
             let relative_path = PathBuf::from(&relative);
             if crosses_nested_git_boundary(&root, &relative_path, &mut nested_boundary_cache) {
                 self.source_fingerprints.remove(&relative);
-                if self.stored.path_hashes.contains_key(&relative) {
-                    remove_path(&mut self.stored, &relative);
-                    requires_normalize = true;
+                let remove = self.stored.path_hashes.contains_key(&relative);
+                if remove || self.stored.coverage.excluded_paths.contains(&relative) {
+                    edits.push(Box::new(move |stored| {
+                        if remove {
+                            remove_path(stored, &relative);
+                        }
+                        stored
+                            .coverage
+                            .excluded_paths
+                            .retain(|path| path != &relative);
+                    }));
+                    requires_normalize |= remove;
                 }
-                self.stored
-                    .coverage
-                    .excluded_paths
-                    .retain(|path| path != &relative);
                 continue;
             }
             if relative_path
@@ -836,14 +921,19 @@ impl Runtime {
                         .map_err(|e| RuntimeError::new("source_read", e.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
                     if self.stored.path_hashes.get(&relative) != Some(&hash) {
-                        self.stored.path_hashes.insert(relative.clone(), hash);
-                        self.stored
-                            .cargo_manifests
-                            .insert(directory, String::from_utf8(source).unwrap_or_default());
+                        edits.push(Box::new(move |stored| {
+                            stored.path_hashes.insert(relative, hash);
+                            stored
+                                .cargo_manifests
+                                .insert(directory, String::from_utf8(source).unwrap_or_default());
+                        }));
                         requires_normalize = true;
                     }
-                } else if self.stored.path_hashes.remove(&relative).is_some() {
-                    self.stored.cargo_manifests.remove(&directory);
+                } else if self.stored.path_hashes.contains_key(&relative) {
+                    edits.push(Box::new(move |stored| {
+                        stored.path_hashes.remove(&relative);
+                        stored.cargo_manifests.remove(&directory);
+                    }));
                     requires_normalize = true;
                 }
                 continue;
@@ -863,14 +953,19 @@ impl Runtime {
                         .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
                     if self.stored.path_hashes.get(&relative) != Some(&hash) {
-                        self.stored.path_hashes.insert(relative.clone(), hash);
-                        self.stored
-                            .go_modules
-                            .insert(directory, go_module_name(&source).unwrap_or_default());
+                        edits.push(Box::new(move |stored| {
+                            stored.path_hashes.insert(relative, hash);
+                            stored
+                                .go_modules
+                                .insert(directory, go_module_name(&source).unwrap_or_default());
+                        }));
                         requires_normalize = true;
                     }
-                } else if self.stored.path_hashes.remove(&relative).is_some() {
-                    self.stored.go_modules.remove(&directory);
+                } else if self.stored.path_hashes.contains_key(&relative) {
+                    edits.push(Box::new(move |stored| {
+                        stored.path_hashes.remove(&relative);
+                        stored.go_modules.remove(&directory);
+                    }));
                     requires_normalize = true;
                 }
                 continue;
@@ -889,31 +984,40 @@ impl Runtime {
                             .map(|facts| facts.source_hash)
                             != Some(hash)
                     {
-                        self.stored.path_hashes.insert(relative.clone(), hash);
-                        self.stored.ts_files.insert(
-                            relative.clone(),
-                            StoredTsFileFacts {
-                                source_hash: hash,
-                                facts: ts_helpers::inventory_facts(&relative, &source),
-                                inventory_only: true,
-                            },
-                        );
+                        edits.push(Box::new(move |stored| {
+                            stored.path_hashes.insert(relative.clone(), hash);
+                            let facts = ts_helpers::inventory_facts(&relative, &source);
+                            stored.ts_files.insert(
+                                relative,
+                                StoredTsFileFacts {
+                                    source_hash: hash,
+                                    facts,
+                                    inventory_only: true,
+                                },
+                            );
+                        }));
                         requires_normalize = true;
                     }
                 } else if self.stored.path_hashes.contains_key(&relative) {
-                    remove_path(&mut self.stored, &relative);
+                    edits.push(Box::new(move |stored| remove_path(stored, &relative)));
                     requires_normalize = true;
                 }
                 continue;
             }
             if pack_for_path(&relative_path).is_none() {
                 self.source_fingerprints.remove(&relative);
-                self.stored
-                    .coverage
-                    .excluded_paths
-                    .retain(|path| path != &relative);
-                if root.join(&relative_path).exists() {
-                    self.stored.coverage.excluded_paths.push(relative);
+                let exists = root.join(&relative_path).exists();
+                if exists != self.stored.coverage.excluded_paths.contains(&relative) {
+                    edits.push(Box::new(move |stored| {
+                        if exists {
+                            stored.coverage.excluded_paths.push(relative);
+                        } else {
+                            stored
+                                .coverage
+                                .excluded_paths
+                                .retain(|path| path != &relative);
+                        }
+                    }));
                 }
                 continue;
             }
@@ -921,7 +1025,7 @@ impl Runtime {
             if !absolute.exists() {
                 self.source_fingerprints.remove(&relative);
                 if self.stored.path_hashes.contains_key(&relative) {
-                    remove_path(&mut self.stored, &relative);
+                    edits.push(Box::new(move |stored| remove_path(stored, &relative)));
                     requires_normalize = true;
                 }
                 continue;
@@ -947,8 +1051,7 @@ impl Runtime {
             }
             let source = fs::read(&absolute)
                 .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
-            self.source_fingerprints
-                .insert(relative.clone(), fingerprint);
+            source_proofs.push((relative.clone(), fingerprint));
             refresh_input_bytes = refresh_input_bytes
                 .checked_add(source.len() as u64)
                 .ok_or_else(|| RuntimeError::new("overflow", "refresh byte counter overflow"))?;
@@ -958,48 +1061,72 @@ impl Runtime {
                 continue;
             }
             let extracted = extract_path(&relative, &source)?;
-            remove_path(&mut self.stored, &relative);
             requires_normalize = true;
-            self.stored
-                .path_hashes
-                .insert(relative.clone(), source_hash);
-            if let Some(facts) = extracted.rust_file {
-                self.stored.rust_files.insert(relative.clone(), facts);
-            }
-            if let Some(facts) = extracted.python_file {
-                self.stored.python_files.insert(
-                    relative.clone(),
-                    StoredPythonFileFacts { source_hash, facts },
-                );
-            }
-            if let Some(facts) = extracted.ts_file {
-                self.stored.ts_files.insert(
-                    relative.clone(),
-                    StoredTsFileFacts {
-                        source_hash,
-                        facts,
-                        inventory_only: false,
-                    },
-                );
-            }
-            self.stored.documents.extend(extracted.documents);
-            self.stored
-                .coverage
-                .parser_error_ranges
-                .extend(extracted.parser_error_ranges);
-            self.stored
-                .coverage
-                .dynamic_dispatch
-                .extend(extracted.dynamic_dispatch);
+            edits.push(Box::new(move |stored| {
+                remove_path(stored, &relative);
+                stored.path_hashes.insert(relative.clone(), source_hash);
+                if let Some(facts) = extracted.rust_file {
+                    stored.rust_files.insert(relative.clone(), facts);
+                }
+                if let Some(facts) = extracted.python_file {
+                    stored.python_files.insert(
+                        relative.clone(),
+                        StoredPythonFileFacts { source_hash, facts },
+                    );
+                }
+                if let Some(facts) = extracted.ts_file {
+                    stored.ts_files.insert(
+                        relative,
+                        StoredTsFileFacts {
+                            source_hash,
+                            facts,
+                            inventory_only: false,
+                        },
+                    );
+                }
+                stored.documents.extend(extracted.documents);
+                stored
+                    .coverage
+                    .parser_error_ranges
+                    .extend(extracted.parser_error_ranges);
+                stored
+                    .coverage
+                    .dynamic_dispatch
+                    .extend(extracted.dynamic_dispatch);
+            }));
         }
-        let (inventory_changed, invalid_ts_sources) = scan_ts_inventory_cached(
+        if !edits.is_empty() && git_helpers::managed_base_revision(&root)? != revision {
+            return Err(RuntimeError::new(
+                "revision_changed",
+                "watched HEAD changed during refresh",
+            ));
+        }
+        for edit in edits {
+            edit(&mut self.stored);
+        }
+        self.source_fingerprints.extend(source_proofs);
+        if self.stored.coverage.traversal_truncated != traversal_truncated {
+            self.stored.coverage.traversal_truncated = traversal_truncated;
+        }
+        let inventory = plan_ts_inventory_cached(
             &root,
-            &mut self.stored.path_hashes,
-            &mut self.stored.ts_files,
-            &mut self.stored.ts_resolution_configs,
+            &self.stored.path_hashes,
+            &self.stored.ts_files,
+            &self.stored.ts_resolution_configs,
             &mut self.ts_verified_fingerprints,
-        )?;
-        requires_normalize |= inventory_changed;
+        );
+        let invalid_ts_sources = if inventory.changed {
+            let stored = &mut *self.stored;
+            let (_, invalid) = inventory.apply(
+                &mut stored.path_hashes,
+                &mut stored.ts_files,
+                &mut stored.ts_resolution_configs,
+            );
+            requires_normalize = true;
+            invalid
+        } else {
+            inventory.invalid_sources
+        };
         for (relative, marker_hash) in invalid_ts_sources {
             remove_path(&mut self.stored, &relative);
             self.stored
@@ -1019,6 +1146,7 @@ impl Runtime {
         self.refresh_input_bytes = refresh_input_bytes;
         requires_normalize |= self.swift_compiler.refresh(&root, &self.stored.path_hashes);
         if !requires_normalize {
+            self.publication.publish(&self.stored);
             return Ok(false);
         }
         self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
@@ -1056,6 +1184,7 @@ impl Runtime {
         if self.quality_cancel.is_none() {
             self.schedule_similarity_index_rebuild();
         }
+        self.publication.publish(&self.stored);
         Ok(self.stored.snapshot != previous_snapshot)
     }
 
@@ -1137,6 +1266,9 @@ impl Runtime {
             stored.snapshot.clone(),
             std::mem::take(&mut stored.similarity_index),
         );
+        let stored = RuntimeGraph(Arc::new(stored));
+        let publication = GraphPublication::default();
+        publication.publish(&stored);
         Ok(Self {
             quality_cancel: None,
             quality_deadline: None,
@@ -1144,6 +1276,7 @@ impl Runtime {
             base_snapshot: stored.snapshot.clone(),
             base_path_hashes: stored.path_hashes.clone(),
             stored,
+            publication,
             similarity_background,
             architecture_cache: RwLock::new(BTreeMap::new()),
             bm25_cache: Bm25Cache::default(),
