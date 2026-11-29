@@ -206,6 +206,7 @@ mod proof_edge_tests {
                     .clone();
                 docs.push(target);
             } else {
+                let call_start = call.span_start;
                 let proof = call.go_field_target.as_mut().unwrap();
                 match case {
                     "binding_missing" => proof.indexed_binding = None,
@@ -217,7 +218,7 @@ mod proof_edge_tests {
                         let binding = proof.indexed_binding.as_mut().unwrap();
                         match case {
                             "collection" => binding.collection.start = 0,
-                            "statement" => binding.statement.end = call.span_start,
+                            "statement" => binding.statement.end = call_start,
                             "binding" => binding.binding.start += 1,
                             "initializer" => binding.initializer.start = binding.statement.start,
                             "receiver" => binding.receiver.start += 1,
@@ -621,7 +622,7 @@ mod proof_edge_tests {
     }
 
     fn syntax(node_id: u64, name: &str, path: &str, start: usize, end: usize) -> StoredDocument {
-        StoredDocument {
+        StoredDocumentWire {
             php_function_target: None,
             php_type_target: None,
             rust_module_target: None,
@@ -638,17 +639,18 @@ mod proof_edge_tests {
             go_receiver_target: None,
             semantic_fingerprint: None,
             node_id,
-            qualified_name: name.to_owned(),
-            path: path.to_owned(),
-            text: name.to_owned(),
-            search_text: name.to_owned(),
+            qualified_name: name.into(),
+            path: path.into(),
+            text: name.into(),
+            search_text: name.into(),
             span_start: start,
             span_end: end,
             body_start: start,
             body_end: end,
-            provenance: "SYNTAX".to_owned(),
-            semantic_tags: Vec::new(),
+            provenance: "SYNTAX".into(),
+            semantic_tags: Vec::new().into(),
         }
+        .into()
     }
 
     fn containment_syntax(
@@ -809,7 +811,7 @@ mod proof_edge_tests {
                 "zero_hash" => {
                     hashes.insert("main.rs".to_owned(), Hash32([0; 32]));
                 }
-                "cross_file" => documents[1].path = "other.rs".to_owned(),
+                "cross_file" => documents[1].path = "other.rs".into(),
                 "empty_body" => documents[1].body_end = documents[1].body_start,
                 "inverted_body" => documents[1].body_end = documents[1].body_start - 1,
                 "empty_name" => documents[1].span_end = documents[1].span_start,
@@ -833,11 +835,11 @@ mod proof_edge_tests {
                     documents[1].body_start = documents[0].body_start;
                     documents[1].body_end = documents[0].body_end;
                 }
-                "non_syntax" => documents[1].provenance = "CALLS".to_owned(),
+                "non_syntax" => documents[1].provenance = "CALLS".into(),
                 "same_node" => documents[1].node_id = documents[0].node_id,
                 "duplicate_node_other_path" => {
                     let mut duplicate = child.clone();
-                    duplicate.path = "other.rs".to_owned();
+                    duplicate.path = "other.rs".into();
                     documents.push(duplicate);
                 }
                 "duplicate_node_malformed" => {
@@ -1030,7 +1032,7 @@ mod proof_edge_tests {
     }
 
     fn call(node_id: u64, name: &str, path: &str, start: usize, end: usize) -> StoredDocument {
-        StoredDocument {
+        StoredDocumentWire {
             php_function_target: None,
             php_type_target: None,
             rust_module_target: None,
@@ -1047,17 +1049,18 @@ mod proof_edge_tests {
             go_receiver_target: None,
             semantic_fingerprint: None,
             node_id,
-            qualified_name: name.to_owned(),
-            path: path.to_owned(),
-            text: name.to_owned(),
-            search_text: name.to_owned(),
+            qualified_name: name.into(),
+            path: path.into(),
+            text: name.into(),
+            search_text: name.into(),
             span_start: start,
             span_end: end,
             body_start: start,
             body_end: end,
-            provenance: "CALLS".to_owned(),
-            semantic_tags: vec!["EXACT_CALL".to_owned()],
+            provenance: "CALLS".into(),
+            semantic_tags: vec!["EXACT_CALL".to_owned()].into(),
         }
+        .into()
     }
 
     #[test]
@@ -2201,6 +2204,19 @@ mod compact_storage_tests {
     }
 
     #[test]
+    fn sparse_details_have_no_allocation_for_plain_document() {
+        let plain = document();
+        assert!(plain.details.is_none());
+        let mut touched = plain.clone();
+        touched.go_import_path = None;
+        assert_eq!(plain, touched);
+        assert_eq!(
+            serde_json::to_vec(&plain).unwrap(),
+            serde_json::to_vec(&touched).unwrap()
+        );
+    }
+
+    #[test]
     fn sparse_go_field_proof_uses_one_pointer_per_document() {
         let mut doc = document();
         assert_eq!(
@@ -2295,10 +2311,10 @@ mod compact_storage_tests {
         doc.go_import_path = Some("example.test/foo".to_owned());
         doc.go_import_explicit_alias = true;
         doc.go_package = Some("actual".to_owned());
-        doc.search_text = "func Target() {}".to_owned();
+        doc.search_text = "func Target() {}".into();
         doc.body_start = 3;
         doc.body_end = 42;
-        doc.semantic_tags = vec!["EXACT_CALL".to_owned()];
+        doc.semantic_tags = vec!["EXACT_CALL".to_owned()].into();
         let value = serde_json::to_value(&doc).unwrap();
         assert_eq!(value["go_import_explicit_alias"], true);
         assert_eq!(value["go_package"], "actual");

@@ -105,7 +105,7 @@ impl Runtime {
                 }
                 let mut value = node_value(
                     document,
-                    &self.stored.path_hashes[&document.path],
+                    &self.stored.path_hashes[document.path.as_str()],
                     "entrypoints",
                     0,
                 );
@@ -299,7 +299,7 @@ impl Runtime {
                 let document = documents[node_id];
                 node_value(
                     document,
-                    &self.stored.path_hashes[&document.path],
+                    &self.stored.path_hashes[document.path.as_str()],
                     lane,
                     *hop,
                 )
@@ -341,7 +341,7 @@ impl Runtime {
 
         Ok(json!({
             "snapshot":self.snapshot(),
-            "root":node_value(root, &self.stored.path_hashes[&root.path], "entrypoints", 0),
+            "root":node_value(root, &self.stored.path_hashes[root.path.as_str()], "entrypoints", 0),
             "direction":direction_name(request.direction),
             "depth":request.depth,
             "nodes":nodes,
@@ -504,7 +504,7 @@ impl Runtime {
                 let document = documents[node];
                 node_value(
                     document,
-                    &self.stored.path_hashes[&document.path],
+                    &self.stored.path_hashes[document.path.as_str()],
                     lane,
                     *hop,
                 )
@@ -526,7 +526,7 @@ impl Runtime {
         let truncated = total_nodes > request.node_limit || total_edges > request.edge_limit;
         Ok(json!({
             "snapshot":self.snapshot(),
-            "root":node_value(root, &self.stored.path_hashes[&root.path], "entrypoints", 0),
+            "root":node_value(root, &self.stored.path_hashes[root.path.as_str()], "entrypoints", 0),
             "direction":direction_name(request.direction), "depth":request.depth,
             "evidence":evidence, "environment_filter":environments,
             "nodes":nodes, "edges":edge_values, "containers":containers,

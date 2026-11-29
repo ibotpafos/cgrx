@@ -1,0 +1,210 @@
+//! Private stdio owner for a large single-slot graph. The router still owns
+//! admission, repository identity and public handles.
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use cgrx_mcp::{ResponseProfile, Server, Toolset};
+use serde_json::Value;
+
+use crate::{mcp_backend::RuntimeMcpBackend, open_managed_runtime};
+
+pub(crate) const COMMAND: &str = "__repo-runtime";
+const READY: &str = "ready";
+const BUSY: &str = "busy";
+const TRIM: &str = "trim";
+const TRIMMED: &str = "trimmed";
+
+pub(super) struct Worker {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Worker {
+    pub(super) fn start(
+        root: &Path,
+        state: &Path,
+        toolset: Toolset,
+        profile: ResponseProfile,
+    ) -> Result<Self, String> {
+        let mut child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+            .arg(COMMAND)
+            .arg(root)
+            .arg(state)
+            .args([toolset.label(), profile.label()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let mut worker = Self {
+            input: child.stdin.take(),
+            output: BufReader::new(child.stdout.take().expect("piped child output")),
+            child,
+        };
+        let ready = worker.read_line().map_err(|error| error.to_string())?;
+        match ready.trim_end() {
+            READY => Ok(worker),
+            BUSY => Err("store_busy: index publication in progress".to_owned()),
+            _ => Err("repository worker did not open a graph".to_owned()),
+        }
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(super) fn dispatch(&mut self, frame: &str) -> io::Result<(Value, bool)> {
+        let input = self.input.as_mut().expect("live worker input");
+        writeln!(input, "{frame}")?;
+        input.flush()?;
+        let line = self.read_line()?;
+        let (released, response) = line
+            .split_once('\t')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid worker reply"))?;
+        let released = match released {
+            "0" => false,
+            "1" => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid worker release flag",
+                ));
+            }
+        };
+        Ok((serde_json::from_str(response)?, released))
+    }
+
+    pub(super) fn relieve(&mut self) -> io::Result<()> {
+        let input = self.input.as_mut().expect("live worker input");
+        writeln!(input, "{TRIM}")?;
+        input.flush()?;
+        if self.read_line()?.trim_end() != TRIMMED {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid worker trim reply",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> io::Result<String> {
+        let mut line = String::new();
+        if self.output.read_line(&mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "repository worker exited",
+            ));
+        }
+        Ok(line)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.child.wait();
+    }
+}
+
+pub(super) fn preferred(state: &Path, memory_budget: u64) -> bool {
+    // This hint only selects the allocation strategy. The owner always opens
+    // and verifies the complete generation through the ordinary runtime.
+    // The configured profiler queue intentionally outlives graph-cache entries.
+    if !cfg!(any(target_os = "macos", target_os = "linux"))
+        || std::env::var_os("CGRX_FAST_ANYTHING_CONFIG").is_some()
+    {
+        return false;
+    }
+    let store = state.join(".cgrx");
+    let Some(pointer) = read_hint(&store.join("CURRENT"), 17) else {
+        return false;
+    };
+    let Some(name) = std::str::from_utf8(&pointer)
+        .ok()
+        .and_then(|pointer| pointer.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    if name.len() != 16 || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some(bytes) = read_hint(
+        &store.join("generations").join(name).join("manifest.json"),
+        64 * 1024,
+    ) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    manifest["segments"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["name"] == "nodes.seg"
+                && entry["size"]
+                    .as_u64()
+                    .is_some_and(|size| size >= memory_budget / 2)
+        })
+    })
+}
+
+fn read_hint(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= limit).then_some(data)
+}
+
+pub(crate) fn serve(args: &[String]) -> Result<(), String> {
+    let [root, state, toolset, profile] = args else {
+        return Err("invalid repository worker arguments".to_owned());
+    };
+    let root = Path::new(root);
+    let state = Path::new(state);
+    let toolset: Toolset = toolset.parse()?;
+    let profile: ResponseProfile = profile.parse()?;
+    cgrx_store::configure_memory_model_worker(std::env::current_exe().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let mut stdout = io::stdout().lock();
+    let runtime = match open_managed_runtime(root, state) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let reply = if error.starts_with("store_busy:") {
+                BUSY
+            } else {
+                "unavailable"
+            };
+            writeln!(stdout, "{reply}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    };
+    let mut server = Server::with_backend(RuntimeMcpBackend::managed(
+        runtime,
+        root.to_path_buf(),
+        state.to_path_buf(),
+    ))
+    .with_toolset(toolset)
+    .with_response_profile(profile);
+    server.attach_memory_store(root);
+    writeln!(stdout, "{READY}").map_err(|e| e.to_string())?;
+    stdout.flush().map_err(|e| e.to_string())?;
+    for line in io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line == TRIM {
+            crate::resources::relieve();
+            writeln!(stdout, "{TRIMMED}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
+        let response = server.dispatch_line(&line);
+        let released = u8::from(cgrx_store::release_memory_model());
+        writeln!(stdout, "{released}\t{response}").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

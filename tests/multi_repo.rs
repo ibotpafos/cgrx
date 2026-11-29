@@ -83,7 +83,7 @@ impl Mcp {
         mode: &str,
         cache: Option<&Path>,
     ) -> Self {
-        Self::start(cwd, cap, log, mode, cache, None)
+        Self::start(cwd, cap, log, mode, cache, None, None)
     }
     fn start(
         cwd: &Path,
@@ -92,6 +92,7 @@ impl Mcp {
         mode: &str,
         cache: Option<&Path>,
         profile: Option<(&Path, &str)>,
+        budget: Option<&str>,
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command
@@ -113,6 +114,9 @@ impl Mcp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(budget) = budget {
+            command.args(["--memory-budget-mib", budget]);
+        }
         if let Some(cache) = cache {
             command.env("CGRX_MEMORY_MODEL_CACHE", cache);
         }
@@ -973,6 +977,119 @@ fn multi_repo_handles_eviction_failed_load_and_restart() {
         "cgrx.handle_not_found",
     );
 }
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn isolated_generations_keep_previous_handles_on_failed_switch() {
+    let dir = Dir::new();
+    let a = dir.repo("a", "fn Same() -> u32 { 111 }\n");
+    let b = dir.repo("b", "fn Same() -> u32 { 222 }\n");
+    {
+        let mut seed = Mcp::new(&dir.0, "1", &dir.0.join("seed.log"));
+        for root in [&a, &b] {
+            assert!(seed.tool("status", json!({"repo":root}))["result"].is_object());
+        }
+    }
+
+    // Pad a valid small index above half the budget without changing query results.
+    let pad = |root: &Path| {
+        let store = root.join(".git/cgrx/managed/.cgrx");
+        let generation = fs::read_to_string(store.join("CURRENT")).unwrap();
+        let generation = store.join("generations").join(generation.trim());
+        let nodes = generation.join("nodes.seg");
+        let mut bytes = fs::read(&nodes).unwrap();
+        assert!(bytes.starts_with(b"{"));
+        bytes.resize(65 * 1024 * 1024, b' ');
+        fs::write(nodes, &bytes).unwrap();
+        let manifest = generation.join("manifest.json");
+        let mut json: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let entry = json["segments"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == "nodes.seg")
+            .unwrap();
+        entry["size"] = json!(bytes.len());
+        entry["hash"] = json!(cgrx_core::Hash32(*blake3::hash(&bytes).as_bytes()));
+        fs::write(&manifest, serde_json::to_vec(&json).unwrap()).unwrap();
+        (manifest, json)
+    };
+    let _ = pad(&a);
+    let (manifest, valid) = pad(&b);
+    let mut corrupt = valid.clone();
+    corrupt["segments"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["name"] == "nodes.seg")
+        .unwrap()["hash"] = json!(cgrx_core::Hash32([0; 32]));
+    fs::write(&manifest, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+
+    let mut m = Mcp::start(
+        &dir.0,
+        "1",
+        &dir.0.join("log"),
+        "off",
+        None,
+        None,
+        Some("128"),
+    );
+    let status = m.tool("status", json!({"repo":a}));
+    let sc = &status["result"]["structuredContent"];
+    assert_eq!(
+        sc["resource_control"]["runtime_worker_repos"], 1,
+        "{status}"
+    );
+    assert_eq!(sc["resource_control"]["retained_repos"], 1, "{status}");
+    assert_eq!(sc["server"]["pid"], m.child.id(), "{status}");
+    let previous = handle(&orient(&mut m, &a));
+    error(
+        &m.tool("status", json!({"repo":b})),
+        "cgrx.repository_unavailable",
+    );
+    assert!(
+        m.tool("expand", json!({"repo":a,"handle":previous,"budget":800}))["result"].is_object()
+    );
+
+    let prior = handle(&orient(&mut m, &a));
+    fs::write(manifest, serde_json::to_vec(&valid).unwrap()).unwrap();
+    let response = snippet(&mut m, &b);
+    assert!(
+        response["result"]["structuredContent"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("222")
+    );
+    let response = m.tool("status", json!({"repo":b}));
+    assert_eq!(
+        response["result"]["structuredContent"]["resource_control"]["runtime_worker_repos"],
+        1
+    );
+    fs::write(b.join("main.rs"), "fn Same() -> u32 { 333 }\n").unwrap();
+    let changed = m.tool("status", json!({"repo":b}));
+    let status = &changed["result"]["structuredContent"];
+    assert_eq!(status["freshness"], "WATCHED");
+    assert_eq!(status["changed_paths"], json!(["main.rs"]));
+    let result = snippet(&mut m, &b);
+    let result = &result["result"]["structuredContent"];
+    assert_eq!(result["snapshot"], status["snapshot"]);
+    assert!(result["source"].as_str().unwrap().contains("333"));
+
+    git(&b, &["add", "main.rs"]);
+    git(&b, &["commit", "-qm", "new revision"]);
+    let refreshed = m.tool("status", json!({"repo":b}));
+    let head = &refreshed["result"]["structuredContent"];
+    assert_eq!(head["snapshot"]["repo_revision"], git_revision(&b, "HEAD"));
+    assert_eq!(head["changed_paths"], json!([]));
+    assert_eq!(
+        snippet(&mut m, &b)["result"]["structuredContent"]["snapshot"],
+        head["snapshot"]
+    );
+    error(
+        &m.tool("expand", json!({"repo":a,"handle":prior,"budget":800})),
+        "cgrx.handle_not_found",
+    );
+}
+
 #[test]
 fn multi_repo_alias_worktree_and_log_failure() {
     let d = Dir::new();
@@ -2119,6 +2236,7 @@ END
             "off",
             None,
             Some((&config, memory_mib)),
+            None,
         )
     };
     let mut m = spawn("2048");

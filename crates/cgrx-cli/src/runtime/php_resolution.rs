@@ -74,7 +74,7 @@ pub(super) fn rebuild(
                 return None;
             }
             let proof = call.php_function_target.as_ref()?;
-            if path_hashes.get(&call.path) != Some(&proof.source_hash) {
+            if path_hashes.get(call.path.as_str()) != Some(&proof.source_hash) {
                 return None;
             }
             let caller =
@@ -120,7 +120,7 @@ pub(super) fn rebuild(
                 target: target.node_id,
                 kind: RelationKind::Calls,
                 evidence: Some(EdgeEvidence {
-                    path: call.path.clone(),
+                    path: call.path.to_string(),
                     span: ByteRange::new(call.span_start, call.span_end),
                     source_hash: proof.source_hash,
                     resolver: ResolverClass::SyntaxExact,
@@ -275,7 +275,7 @@ fn rebuild_types(
                 return None;
             }
             let proof = site.php_type_target.as_ref()?;
-            if path_hashes.get(&site.path) != Some(&proof.source_hash)
+            if path_hashes.get(site.path.as_str()) != Some(&proof.source_hash)
                 || proof.binding_hash
                     != proof.checksum(
                         &site.path,
@@ -341,7 +341,7 @@ fn rebuild_types(
                 target,
                 kind,
                 evidence: Some(EdgeEvidence {
-                    path: site.path.clone(),
+                    path: site.path.to_string(),
                     span,
                     source_hash: proof.source_hash,
                     resolver: ResolverClass::SyntaxExact,

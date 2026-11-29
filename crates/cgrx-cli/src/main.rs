@@ -50,6 +50,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "observe" => observe(&args[1..])?,
         "examples" => examples(&args[1..])?,
         "serve" => serve(&args[1..])?,
+        multi_repo::WORKER_COMMAND => multi_repo::serve_worker(&args[1..])?,
         "__memory-embed" if args.len() == 1 => {
             cgrx_store::serve_memory_model_worker().map_err(|_| "embedding worker failed")?;
         }

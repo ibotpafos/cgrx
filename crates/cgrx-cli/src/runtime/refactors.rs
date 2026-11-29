@@ -101,8 +101,8 @@ impl SimilarityBuildInput {
             .filter(|document| document.provenance == "SYNTAX")
             .map(|document| SimilaritySourceDocument {
                 node_id: document.node_id,
-                path: document.path.clone(),
-                search_text: document.search_text.clone(),
+                path: document.path.to_string(),
+                search_text: document.search_text.to_string(),
                 semantic_fingerprint: document.semantic_fingerprint.clone(),
                 span_start: document.span_start,
                 span_end: document.span_end,

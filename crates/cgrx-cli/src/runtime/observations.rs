@@ -344,8 +344,8 @@ impl Runtime {
             };
             rows.push(RuntimeInsight {
                 node_id,
-                symbol: document.qualified_name.clone(),
-                path: document.path.clone(),
+                symbol: document.qualified_name.to_string(),
+                path: document.path.to_string(),
                 observed_count,
                 observed_callers: incoming.len(),
                 observed_callees: outgoing.len(),

@@ -75,7 +75,7 @@ pub(super) fn rebuild(
         let Some(proof) = &dependency.ts_lexical_target else {
             continue;
         };
-        let Some(source_hash) = path_hashes.get(&dependency.path).copied() else {
+        let Some(source_hash) = path_hashes.get(dependency.path.as_str()).copied() else {
             continue;
         };
         if source_hash == Hash32([0; 32]) || dependency.span_start >= dependency.span_end {
@@ -122,7 +122,7 @@ pub(super) fn rebuild(
             target: target.node_id,
             kind,
             evidence: Some(EdgeEvidence {
-                path: dependency.path.clone(),
+                path: dependency.path.to_string(),
                 span: ByteRange::new(dependency.span_start, dependency.span_end),
                 source_hash,
                 resolver: ResolverClass::SyntaxExact,

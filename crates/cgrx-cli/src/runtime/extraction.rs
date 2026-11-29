@@ -23,7 +23,8 @@ use super::helpers::{
 };
 use super::{
     GoFieldTarget, GoLocalConstructorTarget, GoReceiverTarget, JavaConstructorTarget,
-    RustParameterTarget, RustSelfTarget, StoredArc, StoredDocument, TsLexicalTarget,
+    RustParameterTarget, RustSelfTarget, StoredArc, StoredDocument, StoredDocumentWire,
+    TsLexicalTarget,
 };
 
 use cgrx_cgcr::SourceRange;
@@ -101,7 +102,11 @@ struct DocumentSeed {
 }
 
 fn plain_document(relative: &str, seed: DocumentSeed) -> StoredDocument {
-    StoredDocument {
+    plain_document_wire(relative, seed).into()
+}
+
+fn plain_document_wire(relative: &str, seed: DocumentSeed) -> StoredDocumentWire {
+    StoredDocumentWire {
         php_function_target: None,
         php_type_target: None,
         rust_module_target: None,
@@ -114,16 +119,16 @@ fn plain_document(relative: &str, seed: DocumentSeed) -> StoredDocument {
         java_constructor_target: None,
         semantic_fingerprint: None,
         node_id: seed.node_id,
-        qualified_name: seed.qualified_name,
-        path: relative.to_owned(),
-        text: seed.text,
-        search_text: seed.search_text,
+        qualified_name: seed.qualified_name.into(),
+        path: relative.into(),
+        text: seed.text.into(),
+        search_text: seed.search_text.into(),
         span_start: seed.span.start,
         span_end: seed.span.end,
         body_start: seed.span.start,
         body_end: seed.span.end,
-        provenance: seed.provenance.to_owned(),
-        semantic_tags: seed.semantic_tags,
+        provenance: seed.provenance.into(),
+        semantic_tags: seed.semantic_tags.into(),
         go_receiver_target: None,
         go_import_path: None,
         go_import_explicit_alias: false,
@@ -422,7 +427,7 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
         .filter(|candidate| candidate.kind == UnresolvedKind::Overload)
         .filter_map(|candidate| declaration_name(&candidate.text))
         .collect();
-    let mut documents = Vec::new();
+    let mut documents: Vec<StoredDocument> = Vec::new();
     for symbol in &symbols {
         let text = source
             .get(symbol.span.start..symbol.span.end)
@@ -454,12 +459,12 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
         } else {
             Vec::new()
         };
-        documents.push(StoredDocument {
+        let document = StoredDocumentWire {
             go_package: go_package.clone(),
             semantic_fingerprint,
             body_start: symbol.search_span.start,
             body_end: symbol.search_span.end,
-            ..plain_document(
+            ..plain_document_wire(
                 relative,
                 DocumentSeed {
                     node_id: stable_node_id(relative, symbol.span, &symbol.name),
@@ -471,7 +476,8 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                     semantic_tags,
                 },
             )
-        });
+        };
+        documents.push(document.into());
     }
     for edge in edges
         .iter()
@@ -526,16 +532,18 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
             vec!["REFERENCES".to_owned()]
         };
         let identity = format!("reference:{text}");
-        documents.push(StoredDocument {
+        let document = StoredDocumentWire {
             php_type_target,
             ts_lexical_target: match edge.provenance {
-                LanguageProvenance::SwiftExact { owner, target } => Some(TsLexicalTarget {
-                    caller: ByteRange::new(owner.start, owner.end),
-                    target: ByteRange::new(target.start, target.end),
-                }),
+                LanguageProvenance::SwiftExact { owner, target } => {
+                    Some(Box::new(TsLexicalTarget {
+                        caller: ByteRange::new(owner.start, owner.end),
+                        target: ByteRange::new(target.start, target.end),
+                    }))
+                }
                 _ => None,
             },
-            ..plain_document(
+            ..plain_document_wire(
                 relative,
                 DocumentSeed {
                     node_id: stable_node_id(relative, edge.span, &identity),
@@ -547,7 +555,8 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                     semantic_tags,
                 },
             )
-        });
+        };
+        documents.push(document.into());
     }
     for edge in edges {
         if edge.relation != LanguageRelation::Calls {
@@ -563,14 +572,14 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                 let source_text = |span: Span| {
                     String::from_utf8_lossy(&source[span.start..span.end]).into_owned()
                 };
-                Some(GoReceiverTarget {
+                Some(Box::new(GoReceiverTarget {
                     package: source_text(package),
                     receiver_type: source_text(receiver_type),
                     path: relative.to_owned(),
                     symbol: source_text(target),
                     span_start: target.start,
                     span_end: target.end,
-                })
+                }))
             }
             LanguageProvenance::Syntax
             | LanguageProvenance::PhpFunction { .. }
@@ -610,7 +619,7 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
         } else {
             String::from_utf8_lossy(&slice.bytes).into_owned()
         };
-        documents.push(StoredDocument {
+        let document = StoredDocumentWire {
             php_type_target: None,
             php_function_target: match edge.provenance {
                 LanguageProvenance::PhpFunction { caller, target } => {
@@ -683,13 +692,13 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                     let source_text = |span: Span| {
                         String::from_utf8_lossy(&source[span.start..span.end]).into_owned()
                     };
-                    Some(GoLocalConstructorTarget {
+                    Some(Box::new(GoLocalConstructorTarget {
                         package: source_text(package),
                         caller: ByteRange::new(caller.start, caller.end),
                         binding: source_text(binding),
                         constructor: source_text(constructor),
                         target: source_text(target),
-                    })
+                    }))
                 }
                 _ => None,
             },
@@ -703,22 +712,28 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                 _ => None,
             },
             rust_module_target: match edge.provenance {
-                LanguageProvenance::RustModule { caller, target } => Some(TsLexicalTarget {
-                    caller: ByteRange::new(caller.start, caller.end),
-                    target: ByteRange::new(target.start, target.end),
-                }),
+                LanguageProvenance::RustModule { caller, target } => {
+                    Some(Box::new(TsLexicalTarget {
+                        caller: ByteRange::new(caller.start, caller.end),
+                        target: ByteRange::new(target.start, target.end),
+                    }))
+                }
                 _ => None,
             },
             ts_lexical_target: match edge.provenance {
-                LanguageProvenance::SwiftExact { owner, target } => Some(TsLexicalTarget {
-                    caller: ByteRange::new(owner.start, owner.end),
-                    target: ByteRange::new(target.start, target.end),
-                }),
+                LanguageProvenance::SwiftExact { owner, target } => {
+                    Some(Box::new(TsLexicalTarget {
+                        caller: ByteRange::new(owner.start, owner.end),
+                        target: ByteRange::new(target.start, target.end),
+                    }))
+                }
                 LanguageProvenance::SwiftDirect { caller, target }
-                | LanguageProvenance::TsLexical { target, caller } => Some(TsLexicalTarget {
-                    target: ByteRange::new(target.start, target.end),
-                    caller: ByteRange::new(caller.start, caller.end),
-                }),
+                | LanguageProvenance::TsLexical { target, caller } => {
+                    Some(Box::new(TsLexicalTarget {
+                        target: ByteRange::new(target.start, target.end),
+                        caller: ByteRange::new(caller.start, caller.end),
+                    }))
+                }
                 _ => None,
             },
             rust_self_target: match edge.provenance {
@@ -767,10 +782,12 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                 _ => None,
             },
             ts_constructor_target: match edge.provenance {
-                LanguageProvenance::TsConstructor { target, caller } => Some(TsLexicalTarget {
-                    target: ByteRange::new(target.start, target.end),
-                    caller: ByteRange::new(caller.start, caller.end),
-                }),
+                LanguageProvenance::TsConstructor { target, caller } => {
+                    Some(Box::new(TsLexicalTarget {
+                        target: ByteRange::new(target.start, target.end),
+                        caller: ByteRange::new(caller.start, caller.end),
+                    }))
+                }
                 _ => None,
             },
             go_import_path,
@@ -784,16 +801,16 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
             go_package: None,
             go_receiver_target,
             node_id: stable_node_id(relative, edge.span, &format!("call:{target}")),
-            qualified_name: target.clone(),
-            path: relative.to_owned(),
-            text: call_text.clone(),
-            search_text: call_text,
+            qualified_name: target.clone().into(),
+            path: relative.into(),
+            text: call_text.as_str().into(),
+            search_text: call_text.into(),
             span_start: edge.span.start,
             span_end: edge.span.end,
             body_start: edge.span.start,
             body_end: edge.span.end,
-            provenance: "CALLS".to_owned(),
-            semantic_tags: if matches!(edge.provenance, LanguageProvenance::PhpFunction { .. }) {
+            provenance: "CALLS".into(),
+            semantic_tags: (if matches!(edge.provenance, LanguageProvenance::PhpFunction { .. }) {
                 vec!["EXACT_CALL".to_owned(), "PHP_FUNCTION_CALL".to_owned()]
             } else if matches!(edge.provenance, LanguageProvenance::RustModule { .. }) {
                 vec!["EXACT_CALL".to_owned(), "RUST_MODULE_CALL".to_owned()]
@@ -838,8 +855,10 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                 vec!["EXACT_CALL".to_owned(), "OVERLOAD_CALL".to_owned()]
             } else {
                 vec!["EXACT_CALL".to_owned()]
-            },
-        });
+            })
+            .into(),
+        };
+        documents.push(document.into());
         if edge.context_span != edge.span {
             let context = slice_source(
                 source,
@@ -909,10 +928,10 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                 let search_text =
                     String::from_utf8_lossy(&source[declaration.body[0]..declaration.body[1]])
                         .into_owned();
-                documents.push(StoredDocument {
+                let document = StoredDocumentWire {
                     body_start: declaration.body[0],
                     body_end: declaration.body[1],
-                    ..plain_document(
+                    ..plain_document_wire(
                         relative,
                         DocumentSeed {
                             node_id: stable_node_id(relative, span, name),
@@ -924,7 +943,8 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
                             semantic_tags: vec!["TS_DEPENDENCY_DECLARATION".to_owned()],
                         },
                     )
-                });
+                };
+                documents.push(document.into());
             }
         }
         for import in &facts.imports {
@@ -1033,7 +1053,7 @@ mod tests {
     #[test]
     fn plain_document_preserves_identity_span_and_empty_proof_targets() {
         let span = Span { start: 4, end: 12 };
-        let document = plain_document(
+        let document: StoredDocument = plain_document(
             "src/example.ts",
             DocumentSeed {
                 node_id: stable_node_id("src/example.ts", span, "call:demo"),
@@ -1053,7 +1073,7 @@ mod tests {
         assert_eq!((document.span_start, document.span_end), (4, 12));
         assert_eq!((document.body_start, document.body_end), (4, 12));
         assert_eq!(document.provenance, "CALLS");
-        assert_eq!(document.semantic_tags, vec!["EXACT_CALL"]);
+        assert_eq!(document.semantic_tags.as_slice(), ["EXACT_CALL"]);
         assert!(document.php_function_target.is_none());
         assert!(document.php_type_target.is_none());
         assert!(document.rust_module_target.is_none());

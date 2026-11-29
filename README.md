@@ -230,6 +230,13 @@ reports these limits, retention and reclaim counters. Automatic resource control
 applies to multi-repository STDIO mode; standalone `--root`/`--state` servers retain
 their explicit lifetime behavior. New options require `--multi-repo`.
 
+On macOS and Linux, a single-slot server can keep a large published graph in a
+private local worker. The post-request budget includes both the router and its
+retained worker. A failed open leaves the previous worktree and its handles
+usable. The worker is not a daemon or another MCP connection. Servers with a
+configured Fast Anything profiler keep the in-process graph path so pending
+profiling jobs can still outlive graph eviction.
+
 Run `CGRX_TEST_BINARY=target/release/cgrx python3 -m unittest discover -s scripts
 -p test_mcp_resources.py` for lifecycle, persistence, admission and 24-session
 regressions. The real semantic-model reload case additionally needs

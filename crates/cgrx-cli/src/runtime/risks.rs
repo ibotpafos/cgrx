@@ -98,8 +98,8 @@ impl RiskBaseline {
                     (
                         d.node_id,
                         RiskSymbol {
-                            path: d.path.clone(),
-                            symbol: d.qualified_name.clone(),
+                            path: d.path.to_string(),
+                            symbol: d.qualified_name.to_string(),
                             span: ByteRange::new(d.span_start, d.span_end),
                             body_hash: body_hash(d),
                         },
@@ -434,7 +434,7 @@ impl Runtime {
                 }
                 if !dedup.insert((
                     "removed",
-                    call.path.clone(),
+                    call.path.to_string(),
                     call.span_start.to_string(),
                     target.symbol.clone(),
                 )) {
@@ -445,10 +445,13 @@ impl Runtime {
                     if partial_reason.is_none() {
                         partial_reason = Some("SOURCE_UNVERIFIED_OR_BUDGET".to_owned());
                     }
-                    gaps.insert((call.path.clone(), "SOURCE_UNVERIFIED_OR_BUDGET".to_owned()));
+                    gaps.insert((
+                        call.path.to_string(),
+                        "SOURCE_UNVERIFIED_OR_BUDGET".to_owned(),
+                    ));
                     continue;
                 };
-                findings.push(json!({"rule":"REMOVED_TARGET_RETAINED_CALL","severity":"warning","confidence":"candidate","path":call.path,"line":line,"span":{"start":call.span_start,"end":call.span_end},"caller":caller.symbol,"removed_target":{"path":target.path,"symbol":target.symbol,"base_span":target.span},"base_edge":edge.evidence,"current_source_hash":self.stored.path_hashes.get(&call.path),"verification":"Check whether the call now resolves through an import or dynamic binding; otherwise update/remove it and run the compiler or tests."}));
+                findings.push(json!({"rule":"REMOVED_TARGET_RETAINED_CALL","severity":"warning","confidence":"candidate","path":call.path,"line":line,"span":{"start":call.span_start,"end":call.span_end},"caller":caller.symbol,"removed_target":{"path":target.path,"symbol":target.symbol,"base_span":target.span},"base_edge":edge.evidence,"current_source_hash":self.stored.path_hashes.get(call.path.as_str()),"verification":"Check whether the call now resolves through an import or dynamic binding; otherwise update/remove it and run the compiler or tests."}));
                 if findings.len() > limit {
                     partial = true;
                     gaps.insert((".".to_owned(), "RESULT_LIMIT".to_owned()));
