@@ -818,16 +818,43 @@ fn status_only_defers_quality_worker_until_requested() {
 }
 
 #[test]
-fn held_quality_graph_lock_returns_busy_and_next_request_succeeds() {
+fn only_shared_generation_changes_wait_on_quality_graph_lock() {
     let repo = Fixture::new();
     let mut mcp = Mcp::start(repo.path());
     assert!(mcp.status(repo.path()).get("result").is_some());
     let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(repo.path().join(".git/cgrx/managed/quality-runtime.lock"))
         .unwrap();
     lock.lock().unwrap();
+
+    fs::write(repo.path().join("main.rs"), "pub fn dirty_target() {}\n").unwrap();
+    let dirty = mcp.status(repo.path());
+    assert_eq!(
+        dirty["result"]["structuredContent"]["changed_paths"],
+        json!(["main.rs"]),
+        "{dirty}",
+    );
+    let search = mcp.request(
+        "tools/call",
+        json!({"name":"search_graph","arguments":{"repo":repo.path(),"query":"dirty_target"}}),
+    );
+    assert!(
+        search["result"]["structuredContent"]
+            .to_string()
+            .contains("dirty_target"),
+        "{search}",
+    );
+    assert_eq!(
+        search["result"]["structuredContent"]["snapshot"],
+        dirty["result"]["structuredContent"]["snapshot"],
+    );
+
+    git(repo.path(), &["add", "main.rs"]);
+    git(repo.path(), &["commit", "-qm", "dirty becomes committed"]);
     let response = mcp
         .try_request(
             "tools/call",
@@ -842,5 +869,10 @@ fn held_quality_graph_lock_returns_busy_and_next_request_succeeds() {
         "{response}"
     );
     drop(lock);
-    assert!(mcp.status(repo.path()).get("result").is_some());
+    let current = mcp.status(repo.path());
+    assert_eq!(
+        snapshot(&current)["repo_revision"],
+        git_output(repo.path(), &["rev-parse", "HEAD"]).trim(),
+        "{current}",
+    );
 }
