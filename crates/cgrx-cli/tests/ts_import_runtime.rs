@@ -1,4 +1,4 @@
-use cgrx_cli::Runtime;
+use cgrx_cli::{GraphDirection, GraphViewRequest, Runtime};
 use cgrx_core::{RelationKind, Scope};
 use cgrx_store::GenerationReader;
 use std::{
@@ -855,6 +855,73 @@ fn unrelated_case_collision_does_not_block_exact_import() {
         ("other/foo.ts", "export function lower() {}"),
     ]);
     assert_eq!(f.targets(), ["worker.ts"]);
+}
+
+#[test]
+fn refreshed_import_call_evidence_matches_fresh_index_after_path_changes() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './worker'; function caller(){ target(); }",
+        ),
+        ("worker.ts", "export function target() {}"),
+    ]);
+    let view = |runtime: &Runtime| {
+        runtime
+            .graph_view(GraphViewRequest {
+                symbol: "caller".into(),
+                path: Some("main.ts".into()),
+                direction: GraphDirection::Callees,
+                depth: 1,
+                scope: Scope {
+                    include: vec![],
+                    exclude: vec![],
+                    relation_kinds: vec![RelationKind::Calls],
+                    max_depth: 1,
+                },
+                node_limit: 20,
+                edge_limit: 20,
+            })
+            .unwrap()
+    };
+    let worker = f.root.join("worker.ts");
+    let renamed = f.root.join("other.ts");
+    let competing = f.root.join("worker.tsx");
+    let definition = "export function target() {}";
+    assert_eq!(f.targets(), ["worker.ts"]);
+    for (step, expected) in [
+        ("edit", 1),
+        ("add", 0),
+        ("delete", 1),
+        ("rename", 0),
+        ("restore", 1),
+    ] {
+        match step {
+            "edit" => fs::write(&worker, format!("// moved span\n{definition}")).unwrap(),
+            "add" => fs::write(&competing, definition).unwrap(),
+            "delete" => fs::remove_file(&competing).unwrap(),
+            "rename" => fs::rename(&worker, &renamed).unwrap(),
+            "restore" => fs::write(&worker, definition).unwrap(),
+            _ => unreachable!(),
+        }
+        f.refresh();
+        let files: Vec<_> = ["main.ts", "worker.ts", "worker.tsx", "other.ts"]
+            .into_iter()
+            .filter_map(|path| {
+                fs::read_to_string(f.root.join(path))
+                    .ok()
+                    .map(|s| (path, s))
+            })
+            .collect();
+        let files: Vec<_> = files.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        let full = Fixture::new(&files);
+        let actual = view(&f.runtime);
+        let expected_full = view(&full.runtime);
+        assert_eq!(actual["total_edges"], expected, "{step}: {actual}");
+        for field in ["edges", "coverage_gaps", "coverage_gap_count"] {
+            assert_eq!(actual[field], expected_full[field], "{step}: {field}");
+        }
+    }
 }
 
 #[test]

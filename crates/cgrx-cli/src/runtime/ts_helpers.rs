@@ -235,6 +235,21 @@ pub(super) fn ts_paths_portable_for(
     ts_files: &BTreeMap<String, StoredTsFileFacts>,
     configs: &BTreeMap<String, TsResolutionConfig>,
 ) -> bool {
+    let Some(expected) = ts_portability_candidates(dependencies, ts_files, configs) else {
+        return false;
+    };
+    ts_files.keys().all(|actual| {
+        expected
+            .get(&actual.to_ascii_lowercase())
+            .is_none_or(|path| path == actual)
+    })
+}
+
+fn ts_portability_candidates(
+    dependencies: &[String],
+    ts_files: &BTreeMap<String, StoredTsFileFacts>,
+    configs: &BTreeMap<String, TsResolutionConfig>,
+) -> Option<BTreeMap<String, String>> {
     let dependency_files: BTreeMap<_, _> = dependencies
         .iter()
         .filter_map(|path| ts_files.get(path).map(|facts| (path.clone(), facts)))
@@ -245,18 +260,85 @@ pub(super) fn ts_paths_portable_for(
             &from, &mapped,
         ));
     }
-    let mut folded = BTreeMap::<String, &str>::new();
-    for path in &expected {
-        let key = path.to_ascii_lowercase();
-        if folded.insert(key, path).is_some_and(|prior| prior != path) {
-            return false;
+    let mut folded = BTreeMap::new();
+    for path in expected {
+        if folded.insert(path.to_ascii_lowercase(), path).is_some() {
+            return None;
         }
     }
-    ts_files.keys().all(|actual| {
-        folded
-            .get(&actual.to_ascii_lowercase())
-            .is_none_or(|expected| *expected == actual)
-    })
+    Some(folded)
+}
+
+// All inventory entries count, even presence-only or invalid facts. Rebuild
+// from the current snapshot so additions and removals can change a proof.
+pub(super) struct TsCaseInventory<'a> {
+    files: &'a BTreeMap<String, StoredTsFileFacts>,
+    folded: BTreeMap<String, Option<&'a str>>,
+}
+
+impl<'a> TsCaseInventory<'a> {
+    pub(super) fn new(files: &'a BTreeMap<String, StoredTsFileFacts>) -> Self {
+        let mut actual = BTreeMap::new();
+        for path in files.keys() {
+            actual
+                .entry(path.to_ascii_lowercase())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(path.as_str()));
+        }
+        Self {
+            files,
+            folded: actual,
+        }
+    }
+
+    pub(super) fn portable_for(
+        &self,
+        dependencies: &[String],
+        configs: &BTreeMap<String, TsResolutionConfig>,
+    ) -> bool {
+        ts_portability_candidates(dependencies, self.files, configs).is_some_and(|expected| {
+            expected.iter().all(|(key, path)| {
+                self.folded
+                    .get(key)
+                    .is_none_or(|actual| *actual == Some(path.as_str()))
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_ts_case_inventory_matches_full_scan_for_presence_blockers() {
+    let mut files = BTreeMap::new();
+    let mut hashes = BTreeMap::new();
+    let mut configs = BTreeMap::new();
+    let dependencies = ["src/worker.ts".to_owned()];
+    let path = &dependencies[0];
+    let paths = [
+        ("src/worker.ts", true),
+        ("unrelated.ts", true),
+        ("src/Worker.ts", false),
+        ("src/Worker.TS", false),
+    ];
+    for (added, expected) in paths {
+        store_ts_presence_blocker(
+            added,
+            Hash32([0; 32]),
+            &mut hashes,
+            &mut files,
+            &mut configs,
+        );
+        assert_eq!(
+            ts_paths_portable_for(&dependencies, &files, &configs),
+            expected
+        );
+        assert_eq!(
+            TsCaseInventory::new(&files).portable_for(&dependencies, &configs),
+            expected
+        );
+    }
+    files.retain(|key, _| key == path);
+    assert!(TsCaseInventory::new(&files).portable_for(&dependencies, &configs));
 }
 
 #[cfg(test)]
