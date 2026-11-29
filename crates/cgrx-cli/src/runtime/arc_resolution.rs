@@ -4,6 +4,7 @@
 //! function) and related helper functions for Go module resolution,
 //! call target splitting, and qualifier matching.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -13,8 +14,9 @@ use cgrx_languages::{RelationKind as LanguageRelation, pack_for_path};
 
 use super::php_resolution;
 use super::ts_config::{self, TsResolutionConfig};
+use super::ts_helpers::TsCaseInventory;
 use super::{StoredArc, StoredDocument, StoredTsFileFacts};
-use super::{ts_config_modules, ts_config_supported_for, ts_paths_portable_for};
+use super::{ts_config_modules, ts_config_supported_for};
 
 fn javascript_path(path: &str) -> bool {
     matches!(
@@ -225,6 +227,12 @@ pub(super) fn rebuild_arcs_with_cargo(
     let cargo = crate::cargo_roots::CargoRoots::new(cargo_manifests, rust_files);
     let ts_inventory = super::ts_helpers::ts_current_inventory(ts_files, path_hashes);
     let modules = ts_config_modules(ts_files, ts_resolution_configs);
+    let case_inventory = OnceCell::new();
+    let portable = |dependencies: &[String]| {
+        case_inventory
+            .get_or_init(|| TsCaseInventory::new(ts_files))
+            .portable_for(dependencies, ts_resolution_configs)
+    };
     let mut by_name = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     let mut syntax_by_path = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     // Only exact-proof files need this auxiliary identity lookup. Do not
@@ -413,11 +421,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                                         .any(|(path, hash)| path_hashes.get(path) != Some(hash))
                                 })
                             })
-                            || !ts_paths_portable_for(
-                                &resolved.dependencies,
-                                ts_files,
-                                ts_resolution_configs,
-                            )
+                            || !portable(&resolved.dependencies)
                             || resolved
                                 .dependencies
                                 .iter()
@@ -471,11 +475,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                                         .any(|(p, h)| path_hashes.get(p) != Some(h))
                                 })
                             })
-                            || !ts_paths_portable_for(
-                                &resolved.dependencies,
-                                ts_files,
-                                ts_resolution_configs,
-                            )
+                            || !portable(&resolved.dependencies)
                             || resolved
                                 .dependencies
                                 .iter()
