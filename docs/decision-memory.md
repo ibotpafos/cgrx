@@ -116,6 +116,13 @@ Call `memory_recall`:
 
 Optional filters: `memory_kind`, `task_id`, `min_confidence`, `privacy_tag`, exact `revision`, `path`, `symbol`, and `include_stale`. `path` is an exact, case-sensitive repository-relative source path without traversal or globs; it may refer to a missing file when recalling stale context. `symbol` is the exact linked name returned by code discovery. Combine them for repeated names. Filters apply before ranking and the final limit, including to ID/history reads. `limit` is 1–50, default 20. Omit `query` to browse; use `id` to read a specific record and `include_history: true` for its versions. History requires `id`. All recall modes exclude expired records.
 
+In multi-repo mode, recall a checkpoint with `memory_kind: "working"` and its
+exact `task_id`, without `query` or `include_code`. If the graph is not loaded,
+CGRX can verify the published index and refresh the snapshot without building
+graph query tables. The response and source freshness checks are unchanged.
+Missing, incompatible, or damaged generations and HEAD changes needing a new
+index use the ordinary managed path.
+
 `budget` (256–16000 tokens, default 2048) bounds both full and compact recall payloads before multi-repo routing metadata and the JSON-RPC wrapper. Optional code context is reduced first; complete rows are then removed if their facts and provenance still cannot fit. Facts and provenance are never shortened. `truncated: true` means more rows exist or the budget clipped code context or prevented inclusion. A large record can still yield no rows within a small budget. Top-level `budget_omitted` counts rows removed for this reason; `minimum_budget` fits the first complete assertion without optional code. Retry within the supported 16000-token maximum rather than treating this as empty memory. Compact responses retain version, kind, source, provenance, freshness, timestamps, expiry and correction reason, including `privacy_tag` and `source_hash`. These fields are appended to compact recall columns; decode by column name. Compact record/update acknowledgements retain the same tag and hash. Non-code sources have a null hash. Metadata is counted in the recall budget and is never shortened to keep a row.
 
 ### Correct or forget

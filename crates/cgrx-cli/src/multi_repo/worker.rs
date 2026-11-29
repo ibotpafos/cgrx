@@ -49,7 +49,25 @@ impl Worker {
         toolset: Toolset,
         profile: ResponseProfile,
     ) -> Result<Self, String> {
-        let mut child = Self::command(root, state, toolset, profile)
+        Self::spawn(Self::command(root, state, toolset, profile))
+    }
+
+    pub(super) fn start_snapshot(
+        root: &Path,
+        state: &Path,
+        toolset: Toolset,
+        profile: ResponseProfile,
+    ) -> Result<Self, String> {
+        Self::spawn(
+            Self::command(root, state, toolset, profile).map(|mut command| {
+                command.arg("memory-snapshot");
+                command
+            }),
+        )
+    }
+
+    fn spawn(command: io::Result<Command>) -> Result<Self, String> {
+        let mut child = command
             .map_err(|error| error.to_string())?
             .spawn()
             .map_err(|error| error.to_string())?;
@@ -175,6 +193,16 @@ fn read_hint(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn serve(args: &[String]) -> Result<(), String> {
+    if let [root, state, toolset, profile, mode] = args
+        && mode == "memory-snapshot"
+    {
+        return serve_snapshot(
+            Path::new(root),
+            Path::new(state),
+            toolset.parse()?,
+            profile.parse()?,
+        );
+    }
     let [root, state, toolset, profile] = args else {
         return Err("invalid repository worker arguments".to_owned());
     };
@@ -230,6 +258,44 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
         let released = u8::from(cgrx_store::release_memory_model());
         writeln!(stdout, "{released}\t{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn serve_snapshot(
+    root: &Path,
+    state: &Path,
+    toolset: Toolset,
+    profile: ResponseProfile,
+) -> Result<(), String> {
+    let mut snapshots = cgrx_cli::MemorySnapshotReader::open(state).map_err(|e| e.to_string())?;
+    let mut stdout = io::stdout().lock();
+    let mut send = |line: &str| {
+        writeln!(stdout, "{line}")
+            .and_then(|()| stdout.flush())
+            .map_err(|e| e.to_string())
+    };
+    send(READY)?;
+    crate::resources::relieve();
+    for line in io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let frame: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if frame["method"] != "tools/call"
+            || frame["params"]["name"] != "memory_recall"
+            || !frame["params"]["arguments"]
+                .as_object()
+                .is_some_and(super::exact_working_recall)
+        {
+            return Err("snapshot mode only serves exact working recall".to_owned());
+        }
+        // Errors in this read-only mode fall back to the normal managed path,
+        // including automatic reindex on a moved HEAD, with its normal errors.
+        let snapshot = snapshots.refresh(root).map_err(|e| e.to_string())?;
+        let mut server = Server::new(snapshot)
+            .with_toolset(toolset)
+            .with_response_profile(profile);
+        server.attach_memory_store(root);
+        send(&format!("0\t{}", server.dispatch_line(&line)))?;
     }
     Ok(())
 }

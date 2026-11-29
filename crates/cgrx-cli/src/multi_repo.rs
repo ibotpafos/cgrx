@@ -62,6 +62,7 @@ struct Entry {
 struct Router {
     transport: Server,
     entries: BTreeMap<PathBuf, Entry>,
+    recall_reader: Option<(PathBuf, worker::Worker, Instant)>,
     max_repos: usize,
     response_profile: ResponseProfile,
     toolset: Toolset,
@@ -248,6 +249,7 @@ impl Router {
             .with_response_profile(response_profile)
             .with_toolset(toolset),
             entries: BTreeMap::new(),
+            recall_reader: None,
             max_repos,
             response_profile,
             toolset,
@@ -280,6 +282,13 @@ impl Router {
     }
 
     fn reap_idle(&mut self) {
+        if self
+            .recall_reader
+            .as_ref()
+            .is_some_and(|(_, _, last_used)| last_used.elapsed() >= self.limits.idle)
+        {
+            self.recall_reader = None;
+        }
         let before = self.entries.len();
         self.entries
             .retain(|_, entry| entry.last_used.elapsed() < self.limits.idle);
@@ -298,6 +307,11 @@ impl Router {
             self.entries
                 .values()
                 .filter_map(|entry| entry.backend.worker_pid())
+                .chain(
+                    self.recall_reader
+                        .as_ref()
+                        .map(|(_, worker, _)| worker.pid()),
+                )
                 .fold(parent, |total, pid| {
                     total.saturating_add(resources::footprint_for(pid).unwrap_or(u64::MAX))
                 }),
@@ -311,6 +325,7 @@ impl Router {
         {
             return;
         }
+        self.recall_reader = None;
         self.model_releases += u64::from(cgrx_store::release_memory_model());
         resources::relieve();
         // Reclaim speculative work before dropping a verified graph.
@@ -523,7 +538,6 @@ impl Router {
         }
         if !self.entries.contains_key(&root) {
             validate_root(&root)?;
-            *cache = "miss";
             // Open before eviction: a failed load must not destroy usable entries.
             let state = managed_state_path(&root).map_err(|_| {
                 error(
@@ -531,6 +545,21 @@ impl Router {
                     "managed index path unavailable",
                 )
             })?;
+            if name == "memory_recall"
+                && exact_working_recall(&args)
+                && std::env::var_os("CGRX_FAST_ANYTHING_CONFIG").is_none()
+            {
+                let frame = json!({"jsonrpc":"2.0","id":request.id,
+                    "method":"tools/call","params":{"name":name,"arguments":args}});
+                if let Some(mut reply) =
+                    self.recall_without_graph(&root, &state, &frame.to_string())
+                {
+                    decorate_response(&mut reply, &root, &identity, None);
+                    return Ok(reply);
+                }
+            }
+            self.recall_reader = None;
+            *cache = "miss";
             let backend =
                 if self.max_repos == 1 && worker::preferred(&state, self.limits.memory_bytes) {
                     worker::Worker::start(&root, &state, self.toolset, self.response_profile)
@@ -613,28 +642,29 @@ impl Router {
             }
         };
         self.model_releases += u64::from(released);
-        if let Some(result) = response.get_mut("result") {
-            // Only public continuation fields are rewritten, never sealed RCC/QBEC data.
-            if let Some(structured) = result.get_mut("structuredContent") {
-                decorate(structured, &root, entry);
-                if structured.get("payload_tokens").is_some() {
-                    refresh_payload_tokens(structured);
-                }
-            }
-            if let Some(content) = result["content"].as_array_mut() {
-                for item in content {
-                    if item["type"] == "text"
-                        && let Some(text) = item["text"].as_str()
-                        && let Ok(mut compact) = serde_json::from_str::<Value>(text)
-                    {
-                        decorate(&mut compact, &root, entry);
-                        refresh_payload_tokens(&mut compact);
-                        item["text"] = json!(compact.to_string());
-                    }
-                }
-            }
-        }
+        decorate_response(&mut response, &root, &entry.repo_id, Some(entry));
         Ok(response)
+    }
+
+    fn recall_without_graph(&mut self, root: &Path, state: &Path, frame: &str) -> Option<Value> {
+        if self
+            .recall_reader
+            .as_ref()
+            .is_none_or(|(path, _, _)| path != root)
+        {
+            self.recall_reader = None;
+            if !state.join(".cgrx/CURRENT").is_file() {
+                return None;
+            }
+            let worker =
+                worker::Worker::start_snapshot(root, state, self.toolset, self.response_profile)
+                    .ok()?;
+            self.recall_reader = Some((root.to_path_buf(), worker, Instant::now()));
+        }
+        let (_, worker, last_used) = self.recall_reader.as_mut()?;
+        let (reply, _) = worker.dispatch(frame).ok()?;
+        *last_used = Instant::now();
+        Some(reply)
     }
 }
 
@@ -688,12 +718,51 @@ impl Entry {
     }
 }
 
-fn decorate(value: &mut Value, root: &Path, entry: &Entry) {
+fn exact_working_recall(args: &serde_json::Map<String, Value>) -> bool {
+    args.get("memory_kind").and_then(Value::as_str) == Some("working")
+        && args.get("task_id").is_some_and(Value::is_string)
+        && args
+            .get("include_code")
+            .is_none_or(|v| v == &Value::Bool(false))
+        && ["query", "id", "path", "symbol"]
+            .iter()
+            .all(|key| args.get(*key).is_none_or(Value::is_null))
+        && args
+            .get("include_history")
+            .is_none_or(|v| v == &Value::Bool(false))
+}
+
+fn decorate_response(response: &mut Value, root: &Path, identity: &str, entry: Option<&Entry>) {
+    // Only public continuation fields are rewritten, never sealed RCC/QBEC data.
+    if let Some(result) = response.get_mut("result") {
+        if let Some(structured) = result.get_mut("structuredContent") {
+            decorate(structured, root, identity, entry);
+            if structured.get("payload_tokens").is_some() {
+                refresh_payload_tokens(structured);
+            }
+        }
+        if let Some(content) = result["content"].as_array_mut() {
+            for item in content {
+                if item["type"] == "text"
+                    && let Some(text) = item["text"].as_str()
+                    && let Ok(mut compact) = serde_json::from_str::<Value>(text)
+                {
+                    decorate(&mut compact, root, identity, entry);
+                    refresh_payload_tokens(&mut compact);
+                    item["text"] = json!(compact.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn decorate(value: &mut Value, root: &Path, identity: &str, entry: Option<&Entry>) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
     obj.insert("repo".to_owned(), json!(root));
-    obj.insert("repo_id".to_owned(), json!(entry.repo_id));
+    obj.insert("repo_id".to_owned(), json!(identity));
+    let Some(entry) = entry else { return };
     for field in ["next_handles", "next"] {
         if let Some(handles) = obj.get_mut(field).and_then(Value::as_array_mut) {
             for handle in handles {
