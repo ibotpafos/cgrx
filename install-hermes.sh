@@ -1,6 +1,6 @@
 #!/bin/bash
 # CGRX installer for Hermes Agent
-# Usage: curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.22/install-hermes.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.23/install-hermes.sh | bash
 # Or locally: ./install-hermes.sh [--source]
 set -euo pipefail
 
@@ -11,7 +11,7 @@ for arg in "$@"; do
     fi
 done
 
-export CGRX_VERSION="${CGRX_VERSION:-v0.1.0-alpha.22}"
+export CGRX_VERSION="${CGRX_VERSION:-v0.1.0-alpha.23}"
 export CGRX_INSTALL_DIR="${CGRX_INSTALL_DIR:-$HOME/.local/bin}"
 
 if ! command -v hermes &> /dev/null; then
