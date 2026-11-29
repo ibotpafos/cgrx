@@ -17,6 +17,7 @@ mod memory_snapshot;
 pub use memory_snapshot::MemorySnapshotReader;
 mod observations;
 mod orient_helpers;
+mod papr;
 mod php_resolution;
 mod python_import_resolution;
 pub mod quality;

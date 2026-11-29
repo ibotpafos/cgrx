@@ -475,6 +475,30 @@ impl ToolBackend for RuntimeMcpBackend {
         self.runtime.snapshot()
     }
 
+    fn papr_search_calls(&mut self, query: &str) -> Result<Value, BackendError> {
+        let local_root = env::var_os("CGRX_PAPR_ROOT").map(PathBuf::from);
+        let root = self
+            .watch_root
+            .as_deref()
+            .or(local_root.as_deref())
+            .ok_or_else(|| {
+                BackendError::new(
+                    "cgrx.papr_unavailable",
+                    "local Papr repository not configured",
+                )
+            })?;
+        let root = root.to_path_buf();
+        match self.runtime.papr_search_calls(&root, query) {
+            Err(error) if error.code() == "cgrx.papr_graph_stale" && self.watch_root.is_some() => {
+                self.refresh()?;
+                self.runtime
+                    .papr_search_calls(&root, query)
+                    .map_err(runtime_backend_error)
+            }
+            result => result.map_err(runtime_backend_error),
+        }
+    }
+
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError> {
         self.refresh()?;
         let budget = query.token_budget;
