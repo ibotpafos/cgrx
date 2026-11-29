@@ -30,11 +30,6 @@ pub(super) fn model_visible_schema() -> Value {
     let bounded_scope = bounded_scope_schema();
     let path_or_scope = path_or_scope_schema(&bounded_scope);
     let memory_record_schema = memory_record_schema();
-    let mut batch_item = memory_record_schema.clone();
-    batch_item["properties"]
-        .as_object_mut()
-        .expect("memory schema properties")
-        .remove("repo");
     let max_batch = super::memory_validation::MAX_MEMORY_BATCH;
 
     let test_runs = json!({"type":"array","description":"Test claims; incomplete summaries stay unverified.","items":{
@@ -77,8 +72,7 @@ pub(super) fn model_visible_schema() -> Value {
             {"name":"memory_record_batch","inputSchema":{"type":"object","additionalProperties":false,
                 "required":["repo","records"],"properties":{"repo":{"type":"string","description":"Absolute Git worktree root."},
                 "records":{"type":"array","minItems":1,"maxItems":max_batch,"items":{
-                    "description":"Use memory_record fields except repo. Invalid items receive an individual error.",
-                    "anyOf":[batch_item,{}]
+                    "description":"Use memory_record fields except repo. Invalid items receive an individual error."
                 }}}}},
 
             {"name":"memory_recall","inputSchema":{"type":"object","additionalProperties":false,"properties":{"repo":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":4000},"min_confidence":{"type":"integer","minimum":0,"maximum":1000,"default":0},"privacy_tag":{"type":"string"},"revision":{"type":"string"},"memory_kind":{"enum":["semantic","episodic","procedural","working"]},"task_id":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"include_history":{"type":"boolean","default":false},"include_stale":{"type":"boolean","default":false},"budget":{"type":"integer","minimum":256,"maximum":16000,"default":2048},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
