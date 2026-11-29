@@ -68,15 +68,15 @@ pub(crate) fn inspect(path: &Path, name: &str) -> io::Result<SegmentManifest> {
     })
 }
 
-pub(crate) fn verify(path: &Path, expected: &SegmentManifest) -> io::Result<()> {
-    let actual = inspect(path, &expected.name)?;
-    if &actual != expected {
+pub(crate) fn read_verified(path: &Path, expected: &SegmentManifest) -> io::Result<Vec<u8>> {
+    let bytes = read_decompressed(path)?;
+    if bytes.len() as u64 != expected.size || blake3::hash(&bytes).as_bytes() != &expected.hash.0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("segment validation failed: {}", expected.name),
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
