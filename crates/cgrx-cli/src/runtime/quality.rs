@@ -65,11 +65,19 @@ fn read_source(root: &Path, path: &str) -> Result<String, RuntimeError> {
     })
 }
 impl Runtime {
+    fn quality_coverage_key(&self) -> String {
+        hash(&serde_json::to_vec(self.coverage()).expect("coverage serializes"))
+    }
+
     fn quality_index(&self, root: &Path) -> Result<Value, RuntimeError> {
         let _index_guard = self.quality_file_lock("quality-index.lock")?;
         self.quality_check_cancel()?;
         let snapshot = json!(self.snapshot());
-        let key = format!("{VERSION}:{}", hash(snapshot.to_string().as_bytes()));
+        let coverage_key = self.quality_coverage_key();
+        let key = format!(
+            "{VERSION}:{}:{coverage_key}",
+            hash(snapshot.to_string().as_bytes())
+        );
         // Reuse the runtime's snapshot-keyed cache; persist only IDs, spans and evidence, never literals.
         if let Some(value) = self.architecture_cache.read().unwrap().get(&key) {
             return Ok(value.clone());
@@ -80,6 +88,7 @@ impl Runtime {
             && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
             && value["version"] == VERSION
             && value["snapshot"] == snapshot
+            && value["coverage_key"] == coverage_key
             && value["candidates"].as_array().is_some_and(|cs| {
                 cs.iter().all(|c| {
                     c["id"].is_string()
@@ -507,15 +516,14 @@ impl Runtime {
                 .cmp(&a["score"].as_u64())
                 .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
         });
-        if let Err(e) = self.quality_write_json(&memo_path, &memo) {
+        self.quality_check_cancel()?;
+        if let Err(e) = Self::quality_write_json(&memo_path, &memo) {
             partial = true;
             scan_gaps.push(json!({"code":e.code(),"component":"incremental_cache"}));
         }
-        let value = json!({"version":VERSION,"snapshot":snapshot,"candidates":candidates,"partial":partial||gaps>0,"coverage_gap_count":gaps,"scan_gaps":scan_gaps,"duplicates_partial":duplicates["partial"],"inspected_documents":inspected_documents,"inspected_files":file_count,"analysis":{"parsed_files":parsed_files,"reused_files":reused_files,"graph_context_recomputed":true},"llm_used":false});
+        let value = json!({"version":VERSION,"snapshot":snapshot,"coverage_key":coverage_key,"candidates":candidates,"partial":partial||gaps>0,"coverage_gap_count":gaps,"scan_gaps":scan_gaps,"duplicates_partial":duplicates["partial"],"inspected_documents":inspected_documents,"inspected_files":file_count,"analysis":{"parsed_files":parsed_files,"reused_files":reused_files,"graph_context_recomputed":true},"llm_used":false});
         self.quality_check_cancel()?;
-
-        self.quality_check_cancel()?;
-        self.quality_write_json(&cache_path, &value)?;
+        Self::quality_write_json(&cache_path, &value)?;
         let mut cache = self.architecture_cache.write().unwrap();
         cache.retain(|k, _| !k.starts_with(VERSION));
         cache.insert(key, value.clone());

@@ -7,7 +7,7 @@ mod visualize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -884,10 +884,18 @@ fn serve(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|_| format!("{}-{}", client, std::process::id()));
         server.enable_usage_log(path, client, session);
     }
-    let stdin = io::stdin();
+    use std::sync::mpsc::RecvTimeoutError;
+    let input = multi_repo::read_stdio_frames();
     let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|error| error.to_string())?;
+    loop {
+        let line = match multi_repo::recv_stdio_frame(&input, server.maintenance_wait()) {
+            Ok(line) => line?,
+            Err(RecvTimeoutError::Timeout) => {
+                server.maintain();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if line.trim().is_empty() {
             continue;
         }

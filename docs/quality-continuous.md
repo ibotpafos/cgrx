@@ -6,12 +6,22 @@
 
 ## Producer and incremental work
 
-The first quality call starts a cancellable graph worker. Ordinary graph
-requests may schedule a configured Fast Anything profile, but do not start a
-second graph runtime for it. Graph and quality locks wait at most two seconds;
-`cgrx.quality_busy` means the request can be retried. Set
-`CGRX_STATUS_TIMINGS=1` for diagnostic `status.refresh_timing` (graph lock
-wait and refresh under the lock). A cross-process file lease elects one producer per managed state; standbys take over on a later poll. Default polling is 2 seconds; CGRX_QUALITY_POLL_MS accepts 100..60000 ms. Runtime refresh uses existing source fingerprints and graph extraction. The producer memoizes AST hardcode sites and declaration visibility by indexed file hash, and removes deleted paths from its memo. Unchanged supported files reuse their facts without AST reparsing. Candidate graph context and bounded duplicate search are recomputed globally on a changed snapshot to avoid invalid reverse dependencies; this is file-fact incremental, not a fully incremental graph/pair algorithm.
+The first quality call starts a cancellable reader of the owning runtime's
+published graph. The dispatcher refreshes that same graph on requests and
+during idle ticks; the analysis thread neither opens nor refreshes a graph.
+It pins one publication for the analysis and reports it as current only while
+both snapshot and coverage still match. Ordinary graph requests may schedule
+a configured Fast Anything profile without starting the quality producer.
+
+Shared base publication and quality state locks wait at most two seconds;
+`cgrx.quality_busy` means the request can be retried. With
+`CGRX_STATUS_TIMINGS=1`, `status.refresh_timing` separates publication lock
+wait from refresh. A cross-process lease elects one producer per managed state;
+standbys take over on a later poll. Default polling is 2 seconds;
+`CGRX_QUALITY_POLL_MS` accepts 100..60000 ms. The producer reuses AST facts by
+indexed file hash and removes deleted paths from the memo. It recomputes graph
+context and bounded duplicate search on a changed publication; this is
+file-fact incremental, not a fully incremental graph/pair algorithm.
 
 Bounds retain the MVP's 500 files, 2,000 definitions, 20,000 duplicate pair budget, per-kind 300 candidates and 100 hardcode sites/file. Worker analysis has a 10-second deadline and cancellation checks between bounded units. Repo refresh/reindex has the existing runtime bounds; the analysis deadline does not interrupt native parser calls or Git refresh. Drop signals cancellation, wakes the worker and joins it. Snapshots prevent stale caches being served; publication is atomic. Source/triage/index locks serialize processes. Status/health errors are explicit.
 

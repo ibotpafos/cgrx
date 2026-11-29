@@ -423,13 +423,19 @@ fn quality_statuses_survive_edits_reopen_and_use_compare_and_swap() {
     );
 }
 #[test]
-fn quality_background_updates_without_requests_and_stops_on_drop() {
+fn quality_background_reads_only_the_published_graph_and_stops_on_drop() {
     use std::time::{Duration, Instant};
-    let (repository, state, runtime) = quality_runtime();
-    let worker = runtime.start_quality_worker(repository.path(), None);
+    let (repository, state, mut runtime) = quality_runtime();
+    let _publication_lock = runtime.quality_graph_guard().unwrap();
+    let worker = runtime.start_quality_worker(repository.path());
     let wait = |predicate: &dyn Fn(&serde_json::Value) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
+            if let Ok(bytes) = fs::read(state.path().join("quality-worker-status.json"))
+                && let Ok(status) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                assert_ne!(status["code"], "cgrx.quality_busy", "{status}");
+            }
             if let Ok(bytes) = fs::read(state.path().join("quality-candidates-v1.json"))
                 && let Ok(v) = serde_json::from_slice(&bytes)
                 && predicate(&v)
@@ -445,6 +451,7 @@ fn quality_background_updates_without_requests_and_stops_on_drop() {
     let mut source = fs::read_to_string(&file).unwrap();
     source.push_str("\nconst workerEndpoint = 'https://worker.example.invalid';\n");
     fs::write(file, source).unwrap();
+    runtime.refresh(repository.path()).unwrap();
     let result = wait(&|v| {
         v["candidates"].as_array().is_some_and(|cs| {
             cs.iter()

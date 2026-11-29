@@ -193,9 +193,18 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     server.attach_memory_store(root);
     writeln!(stdout, "{READY}").map_err(|e| e.to_string())?;
     stdout.flush().map_err(|e| e.to_string())?;
-    for line in io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line == TRIM {
+    use std::sync::mpsc::RecvTimeoutError;
+    let input = super::read_stdio_frames();
+    loop {
+        let line = match super::recv_stdio_frame(&input, server.maintenance_wait()) {
+            Ok(line) => line?,
+            Err(RecvTimeoutError::Timeout) => {
+                server.maintain();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if line.trim_end() == TRIM {
             crate::resources::relieve();
             writeln!(stdout, "{TRIMMED}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;

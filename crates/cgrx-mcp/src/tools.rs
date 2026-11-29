@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResponseProfile, Toolset};
 
@@ -55,6 +55,12 @@ struct MetricsLog {
 }
 
 pub trait ToolBackend: Send + Sync {
+    fn maintenance_wait(&self) -> Option<Duration> {
+        None
+    }
+
+    fn maintain(&mut self) {}
+
     fn find_examples(&mut self, _arguments: Value) -> Result<Value, BackendError> {
         Err(BackendError::new(
             "cgrx.github_examples_unavailable",
@@ -457,6 +463,16 @@ impl Server {
     }
 
     #[must_use]
+    pub fn maintenance_wait(&self) -> Option<Duration> {
+        self.backend.as_ref()?.maintenance_wait()
+    }
+
+    pub fn maintain(&mut self) {
+        if let Some(backend) = &mut self.backend {
+            backend.maintain();
+        }
+    }
+
     pub fn dispatch_line(&mut self, frame: &str) -> String {
         let started = Instant::now();
         let parsed = serde_json::from_str::<JsonRpcRequest>(frame);
