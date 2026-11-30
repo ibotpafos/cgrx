@@ -6,7 +6,7 @@
 ## Одной командой
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.23/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.24/install.sh | sh
 ~~~
 
 Путь: `$HOME/.local/bin/cgrx`. Установщик не использует sudo и не меняет
@@ -19,7 +19,7 @@ SHA-256 проверяет соответствие опубликованном
 Свой каталог или принудительная сборка:
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.23/install.sh | CGRX_INSTALL_DIR="$HOME/tools/bin" sh -s -- --source
+curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.24/install.sh | CGRX_INSTALL_DIR="$HOME/tools/bin" sh -s -- --source
 ~~~
 
 Повтор команды обновляет бинарник; прежняя версия сохраняется рядом в
@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.23/inst
 ~~~sh
 git clone https://github.com/ibotpafos/cgrx.git
 cd cgrx
-git checkout v0.1.0-alpha.23
+git checkout v0.1.0-alpha.24
 cargo install --locked --path crates/cgrx-cli
 ~~~
 
@@ -71,13 +71,13 @@ Cargo скачивает зависимости при установке; са�
 
 ## Готовый бинарник: macOS Apple Silicon
 
-Из [релиза](https://github.com/ibotpafos/cgrx/releases/tag/v0.1.0-alpha.23)
-скачайте cgrx-v0.1.0-alpha.23-aarch64-apple-darwin.tar.gz и SHA256SUMS.
+Из [релиза](https://github.com/ibotpafos/cgrx/releases/tag/v0.1.0-alpha.24)
+скачайте cgrx-v0.1.0-alpha.24-aarch64-apple-darwin.tar.gz и SHA256SUMS.
 В каталоге со скачанными файлами:
 
 ~~~sh
 shasum -a 256 -c SHA256SUMS
-tar -xzf cgrx-v0.1.0-alpha.23-aarch64-apple-darwin.tar.gz
+tar -xzf cgrx-v0.1.0-alpha.24-aarch64-apple-darwin.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 cgrx "$HOME/.local/bin/cgrx"
 ~~~
@@ -108,10 +108,19 @@ args = ["serve", "--multi-repo", "--response-profile", "token-efficient"]
 тильды или shell-переменных внутри TOML. Перезапустите MCP-соединение/клиент.
 Для hosted ChatGPT web этой локальной настройки недостаточно.
 
-По умолчанию CGRX подключает набор `standard`. Для проверки изменений,
-разбора кандидатов качества и поиска примеров GitHub добавьте
-`"--toolset", "full"` в аргументы сервера после `"--multi-repo"` и
-перезапустите MCP-соединение. [Состав наборов](tool-presets.md).
+По умолчанию CGRX подключает набор `standard`. Для проверок изменений и
+разбора кандидатов качества добавьте `"--toolset", "full"` и переподключите MCP.
+[Состав наборов](tool-presets.md).
+
+Клиентам, которые передают модели `structuredContent`, можно задать
+`--response-profile structured-only` в той же записи и переподключить MCP.
+В этом режиме компактный JSON приходит один раз в `structuredContent`,
+а массив `content` пуст. Проверьте на запросе `status` и одном графовом
+вызове, что клиент показывает результат. Для клиентов, читающих текст,
+используйте `token-efficient`.
+При сравнении расхода считайте кэшированный и некэшированный вход отдельно:
+уменьшение размера MCP-ответа само по себе не показывает, сколько токенов
+провайдер обработал без кэша.
 
 [Официальная документация Codex MCP](https://developers.openai.com/codex/mcp/).
 

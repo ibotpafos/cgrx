@@ -103,7 +103,9 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
                 i += 1;
                 response_profile_arg = Some(
                     args.get(i)
-                        .ok_or("--response-profile requires full or token-efficient")?
+                        .ok_or(
+                            "--response-profile requires full, token-efficient or structured-only",
+                        )?
                         .as_str(),
                 );
             }
@@ -396,6 +398,7 @@ impl Router {
             return self.transport.dispatch_line(line);
         }
         let name = request.params["name"].as_str().unwrap_or("").to_owned();
+        let brief_status = name == "status" && request.params["arguments"]["brief"] == true;
         let mut repo_id = None;
         let mut cache = "none";
         let id = request.id.clone().unwrap();
@@ -446,14 +449,14 @@ impl Router {
         if name == "status"
             && let Some(result) = value.get_mut("result")
         {
-            let control = json!({"idle_seconds":self.limits.idle.as_secs_f64(),"memory_budget_bytes":self.limits.memory_bytes,
+            let control = (!brief_status || self.response_profile == ResponseProfile::Full).then(|| json!({"idle_seconds":self.limits.idle.as_secs_f64(),"memory_budget_bytes":self.limits.memory_bytes,
                 "max_active_requests":self.limits.active,"max_repos":self.max_repos,"retained_repos":self.entries.len(),
                 "reclaimed_repos":self.reclaimed,"model_releases":self.model_releases,"process_footprint_bytes":self.footprint(),
                 "runtime_worker_repos": self.entries.values().filter(|entry| entry.backend.worker_pid().is_some()).count(),
                 "embedding_lifetime":"request-scoped native worker",
-                "memory_budget_kind":"post-request soft retention; active allocations are not interrupted"});
+                "memory_budget_kind":"post-request soft retention; active allocations are not interrupted"}));
             if let Some(structured) = result.get_mut("structuredContent") {
-                add_status_resources(structured, &control);
+                add_status_resources(structured, control.as_ref());
             }
             if let Some(content) = result["content"].as_array_mut() {
                 for item in content {
@@ -461,7 +464,10 @@ impl Router {
                         && let Some(text) = item["text"].as_str()
                         && let Ok(mut compact) = serde_json::from_str::<Value>(text)
                     {
-                        add_status_resources(&mut compact, &control);
+                        add_status_resources(
+                            &mut compact,
+                            control.as_ref().filter(|_| !brief_status),
+                        );
                         item["text"] = json!(compact.to_string());
                     }
                 }
@@ -661,8 +667,10 @@ impl Drop for Router {
     }
 }
 
-fn add_status_resources(value: &mut Value, control: &Value) {
-    value["resource_control"] = control.clone();
+fn add_status_resources(value: &mut Value, control: Option<&Value>) {
+    if let Some(control) = control {
+        value["resource_control"] = control.clone();
+    }
     if let Some(server) = value.get_mut("server").and_then(Value::as_object_mut) {
         server.insert("pid".to_owned(), json!(std::process::id()));
     }

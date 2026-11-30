@@ -625,6 +625,16 @@ impl Server {
             ));
         }
         validate_memory_arguments(&call.name, &call.arguments)?;
+        let brief = matches!(
+            call.name.as_str(),
+            "status" | "search_graph" | "explain_symbol"
+        ) && call
+            .arguments
+            .get("brief")
+            .cloned()
+            .map(from_value::<bool>)
+            .transpose()?
+            .unwrap_or(false);
         if call.name == "memory_record_batch" {
             validate_memory_repo(self.memory_store()?, call.arguments["repo"].as_str())?;
         }
@@ -882,13 +892,21 @@ impl Server {
                 ));
             }
         };
-        let visible = model_visible_result(&call.name, &structured);
+        let mut visible = model_visible_result(&call.name, &structured);
+        if brief {
+            shorten_navigation_result(&call.name, &mut visible);
+        }
+        let content = if self.response_profile == ResponseProfile::StructuredOnly {
+            json!([])
+        } else {
+            json!([{"type": "text", "text": serde_json::to_string(&visible).expect("tool result serializes")}])
+        };
         let mut result = json!({
-            "content": [{"type": "text", "text": serde_json::to_string(&visible).expect("tool result serializes")}],
+            "content": content,
             "isError": false
         });
         // outputSchema is advertised in every profile. Strict MCP clients require
-        // structuredContent on successful calls; compact is a shape, not text-only transport.
+        // structuredContent on successful calls.
         result["structuredContent"] = if self.response_profile == ResponseProfile::Full {
             structured
         } else {

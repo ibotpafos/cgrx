@@ -26,6 +26,49 @@ pub(super) fn model_visible_result(tool: &str, structured: &Value) -> Value {
     }
 }
 
+pub(super) fn shorten_navigation_result(tool: &str, result: &mut Value) {
+    match tool {
+        "status" => {
+            if let Some(status) = result.as_object_mut() {
+                status.remove("refresh_timing");
+            }
+        }
+        "explain_symbol" => {
+            if let Some(definition) = result["definition"].as_object_mut() {
+                definition.remove("source");
+            }
+        }
+        "search_graph" => {
+            let Some(column) = result["cols"]
+                .as_array()
+                .and_then(|columns| columns.iter().position(|col| col == "path"))
+            else {
+                return;
+            };
+            let mut packed = result.clone();
+            let mut paths = Vec::<String>::new();
+            for row in packed["rows"].as_array_mut().into_iter().flatten() {
+                if let Some(path) = row[column].as_str() {
+                    let id = paths
+                        .iter()
+                        .position(|known| known == path)
+                        .unwrap_or_else(|| {
+                            paths.push(path.to_owned());
+                            paths.len() - 1
+                        });
+                    row[column] = json!(id);
+                }
+            }
+            packed["cols"][column] = json!("path_id");
+            packed["paths"] = json!(paths);
+            if packed.to_string().len() < result.to_string().len() {
+                *result = packed;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn evaluate_change_gates(scan: &Value, fail_on: &str, thresholds: [usize; 4]) -> Value {
     let finding_count = scan
         .get("findings")
