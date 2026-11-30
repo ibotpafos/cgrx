@@ -44,43 +44,39 @@ pub(super) fn model_visible_schema() -> Value {
         }
     }});
     let mut tools = json!([
-            {"name":"find_examples","inputSchema":{"type":"object","additionalProperties":false,"required":["task","queries"],"properties":{"task":{"type":"string","minLength":1,"maxLength":4000},"queries":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","minLength":1,"maxLength":512}},"limit":{"type":"integer","minimum":3,"maximum":5,"default":4},"language":{"type":"string"},"budget":{"type":"integer","minimum":2000,"maximum":12000,"default":6000}}}},
-            {"name":"scan_risks","inputSchema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["changes"],"default":"changes"},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"runs":test_runs.clone()}}},
-            {"name":"check_change_gates","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_warning_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_blocked_missions":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_unverified_impacts":{"type":"integer","minimum":0,"maximum":10000,"default":0},"runs":test_runs}}},
-            {"name":"check_repository_gates","description":"Snapshot-bound architecture gate over package cycles, graph coupling, unresolved local dependencies and coverage; no LLM executed.","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4,"default":2},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_package_cycles":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_package_fan_out":{"type":"integer","minimum":0,"maximum":1000000,"default":20},"max_symbol_fan_in":{"type":"integer","minimum":0,"maximum":1000000,"default":50},"max_unresolved_local_dependencies":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
-            {"name":"ingest_runtime_evidence","description":"Import revision-pinned runtime call evidence from a local file.","inputSchema":{"type":"object","required":["input_path"],"properties":{"input_path":{"type":"string"},"format":{"enum":["auto","ndjson","otlp-json"],"default":"auto"},"revision":{"type":"string"},"environment":{"type":"string"}}}},
-            {"name":"orient","inputSchema":{"type":"object","required":["task"],"properties":{"task":{"type":"string","minLength":1},"budget":{"type":"integer","minimum":1,"description":"Explicit token budget; takes precedence over budget_preset."},"budget_preset":{"enum":["quick","standard","deep"]},"mode":{"enum":["FAST","PRECISE","BOUNDED"],"default":"BOUNDED"},"scope":path_or_scope.clone()}}},
-            {"name":"search_graph","description":"Paginated symbol and body discovery with identifier tokens","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"include_body":{"type":"boolean"},"match_mode":{"enum":["lexical","ast"]},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"expected_snapshot":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"First page.snapshot_id; rejects changed snapshots."}}}},
-            {"name":"get_outline","description":"File symbols and proven named imports","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
-            {"name":"get_architecture","description":"Paginated packages, proven boundaries, communities and graph futures","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0,"maximum":1000000}}}},
-            {"name":"trace_path","description":"Calls","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"direction":{"enum":["callers","callees","both"]},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
-            {"name":"papr_search_calls","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":768}}}},
-            {"name":"find_usages","description":"Proven usages","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":500},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
-            {"name":"get_quality_index_status","description":"Inspect the background quality producer, its snapshot freshness and incremental parse/reuse counters without forcing a quality scan.","inputSchema":{"type":"object","properties":{}}},
-            {"name":"update_quality_candidate_status","description":"Persist a user-reported finding status with compare-and-swap versioning and bounded history. Dismissed/fixed require a reason; source is never modified.","inputSchema":{"type":"object","required":["status","expected_version"],"properties":{"finding_id":{"type":"string","maxLength":64},"candidate_id":{"type":"string"},"status":{"enum":["new","confirmed","dismissed","fixed"]},"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":1000}}}},
-            {"name":"list_quality_candidates","description":"Snapshot-bound inventory of duplicate, possible dead-code and hardcoded literal candidates with global graph usage evidence and bounded reverse impact. Values are redacted; partial coverage never proves safety.","inputSchema":{"type":"object","properties":{"kind":{"enum":["duplicate","dead_code","hardcode"]},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0},"expected_snapshot":{"type":"object"}}}},
-            {"name":"get_candidate_details","description":"Resolve a quality candidate ID against the current snapshot; stale IDs are rejected.","inputSchema":{"type":"object","required":["candidate_id"],"properties":{"candidate_id":{"type":"string","maxLength":64}}}},
-            {"name":"prepare_candidate_patch","description":"Return a review-only TypeScript literal-extraction diff, apply it in an isolated temporary copy and compare baseline/modified Node syntax checks. Opt in with run_project_checks to trusted format/typecheck/tests from .cgrx/quality-checks.json (copies, not a security sandbox).","inputSchema":{"type":"object","required":["candidate_id"],"properties":{"candidate_id":{"type":"string","maxLength":64},"run_project_checks":{"type":"boolean","default":false}}}},
-            {"name":"suggest_refactors","description":"Similar code and hypothetical graph delta","inputSchema":{"type":"object","properties":{"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"min_score":{"type":"integer","minimum":0,"maximum":1000},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"max_documents":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_pairs":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
-            {"name":"get_code_snippet","description":"Source","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"}}}},
-            {"name":"explain_symbol","description":"Explain symbol with definition, callers, callees, and usages","inputSchema":{"type":"object","required":["symbol","scope"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"scope":path_or_scope.clone(),"depth":{"type":"integer","minimum":1,"maximum":4,"default":2},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
-    {"name":"detect_dead_code","description":"Detect symbols with zero incoming calls — candidates for dead code removal. Returns SYNTAX definitions never referenced by any CALLS arc in the scope.","inputSchema":{"type":"object","required":["scope"],"properties":{"scope":path_or_scope.clone(),"language":{"type":"string","description":"Filter by language pack id (e.g. rust, typescript, python)"},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}}}},
-            {"name":"check_index_coverage","description":"Coverage","inputSchema":{"type":"object","additionalProperties":false,"properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
-            {"name":"check_framework_gates","description":"Framework-aware detection gate for Django/FastAPI/Express with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_framework_confidence":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_false_positive_matches":{"type":"integer","minimum":0,"maximum":10000,"default":0}}}},
-            {"name":"expand","description":"Expand","inputSchema":{"type":"object","required":["handle","budget"],"properties":{"handle":{"type":"string"},"budget":{"type":"integer","minimum":1}}}},
-            {"name":"status","description":"Check repository revision, index freshness and gaps; paths_or_scope defaults to the full repository.","inputSchema":{"type":"object","properties":{"paths_or_scope":{}}}},
-            {"name":"memory_record","inputSchema":memory_record_schema.clone()},
-            {"name":"memory_record_batch","inputSchema":{"type":"object","additionalProperties":false,
-                "required":["repo","records"],"properties":{"repo":{"type":"string","description":"Absolute Git worktree root."},
-                "records":{"type":"array","minItems":1,"maxItems":max_batch,"items":{
-                    "description":"Use memory_record fields except repo. Invalid items receive an individual error."
-                }}}}},
+        {"name":"scan_risks","inputSchema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["changes"],"default":"changes"},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"runs":test_runs.clone()}}},
+        {"name":"check_change_gates","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_warning_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_blocked_missions":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_unverified_impacts":{"type":"integer","minimum":0,"maximum":10000,"default":0},"runs":test_runs}}},
+        {"name":"check_repository_gates","description":"Snapshot-bound architecture gate over package cycles, graph coupling, unresolved local dependencies and coverage; no LLM executed.","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4,"default":2},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_package_cycles":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_package_fan_out":{"type":"integer","minimum":0,"maximum":1000000,"default":20},"max_symbol_fan_in":{"type":"integer","minimum":0,"maximum":1000000,"default":50},"max_unresolved_local_dependencies":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
+        {"name":"ingest_runtime_evidence","description":"Import revision-pinned runtime call evidence from a local file.","inputSchema":{"type":"object","required":["input_path"],"properties":{"input_path":{"type":"string"},"format":{"enum":["auto","ndjson","otlp-json"],"default":"auto"},"revision":{"type":"string"},"environment":{"type":"string"}}}},
+        {"name":"orient","inputSchema":{"type":"object","required":["task"],"properties":{"task":{"type":"string","minLength":1},"budget":{"type":"integer","minimum":1,"description":"Explicit token budget; takes precedence over budget_preset."},"budget_preset":{"enum":["quick","standard","deep"]},"mode":{"enum":["FAST","PRECISE","BOUNDED"],"default":"BOUNDED"},"scope":path_or_scope.clone()}}},
+        {"name":"search_graph","description":"Paginated symbol and body discovery with identifier tokens","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"include_body":{"type":"boolean"},"match_mode":{"enum":["lexical","ast"]},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"expected_snapshot":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"First page.snapshot_id; rejects changed snapshots."}}}},
+        {"name":"get_outline","description":"File symbols and proven named imports","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
+        {"name":"get_architecture","description":"Paginated packages, proven boundaries, cycles, hotspots and communities","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0,"maximum":1000000}}}},
+        {"name":"trace_path","description":"Calls","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"direction":{"enum":["callers","callees","both"]},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
+        {"name":"papr_search_calls","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":768}}}},
+        {"name":"find_usages","description":"Proven usages","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":500},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
+        {"name":"get_quality_index_status","description":"Inspect the background quality producer, its snapshot freshness and incremental parse/reuse counters without forcing a quality scan.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"update_quality_candidate_status","description":"Persist a user-reported finding status with compare-and-swap versioning and bounded history. Dismissed/fixed require a reason; source is never modified.","inputSchema":{"type":"object","required":["status","expected_version"],"properties":{"finding_id":{"type":"string","maxLength":64},"candidate_id":{"type":"string"},"status":{"enum":["new","confirmed","dismissed","fixed"]},"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":1000}}}},
+        {"name":"list_quality_candidates","description":"Snapshot-bound inventory of duplicate, possible dead-code and hardcoded literal candidates with global graph usage evidence and bounded reverse impact. Values are redacted; partial coverage never proves safety.","inputSchema":{"type":"object","properties":{"kind":{"enum":["duplicate","dead_code","hardcode"]},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0},"expected_snapshot":{"type":"object"}}}},
+        {"name":"get_candidate_details","description":"Resolve a quality candidate ID against the current snapshot; stale IDs are rejected.","inputSchema":{"type":"object","required":["candidate_id"],"properties":{"candidate_id":{"type":"string","maxLength":64}}}},
+        {"name":"suggest_refactors","description":"Similar functions with proven calls and coverage","inputSchema":{"type":"object","properties":{"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"min_score":{"type":"integer","minimum":0,"maximum":1000},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"max_documents":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_pairs":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
+        {"name":"get_code_snippet","description":"Source","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"}}}},
+        {"name":"check_index_coverage","description":"Coverage","inputSchema":{"type":"object","additionalProperties":false,"properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
+        {"name":"check_framework_gates","description":"Framework-aware detection gate for Django/FastAPI/Express with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_framework_confidence":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_false_positive_matches":{"type":"integer","minimum":0,"maximum":10000,"default":0}}}},
+        {"name":"expand","description":"Expand","inputSchema":{"type":"object","required":["handle","budget"],"properties":{"handle":{"type":"string"},"budget":{"type":"integer","minimum":1}}}},
+        {"name":"status","description":"Check repository revision, index freshness and gaps; paths_or_scope defaults to the full repository.","inputSchema":{"type":"object","properties":{"paths_or_scope":{}}}},
+        {"name":"memory_record","inputSchema":memory_record_schema.clone()},
+        {"name":"memory_record_batch","inputSchema":{"type":"object","additionalProperties":false,
+            "required":["repo","records"],"properties":{"repo":{"type":"string","description":"Absolute Git worktree root."},
+            "records":{"type":"array","minItems":1,"maxItems":max_batch,"items":{
+                "description":"Use memory_record fields except repo. Invalid items receive an individual error."
+            }}}}},
 
-            {"name":"memory_recall","inputSchema":{"type":"object","additionalProperties":false,"properties":{"repo":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":4000},"min_confidence":{"type":"integer","minimum":0,"maximum":1000,"default":0},"privacy_tag":{"type":"string"},"revision":{"type":"string"},"memory_kind":{"enum":["semantic","episodic","procedural","working"]},"task_id":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"include_history":{"type":"boolean","default":false},"include_stale":{"type":"boolean","default":false},"budget":{"type":"integer","minimum":256,"maximum":16000,"default":2048},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
-            {"name":"memory_update","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version","reason","record"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1},"reason":{"type":"string","minLength":1,"maxLength":1024},"record":memory_record_schema.clone()}}},
-            {"name":"memory_forget","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1}}}},
-            {"name":"check_security_gates","description":"Snapshot-bound security gate over working-tree secrets, Cargo.lock dependency hygiene and license allowlist with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_secret_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_dependency_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_license_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"allowlist_paths":{"type":"array","items":{"type":"string"}},"allowlist_licenses":{"type":"array","items":{"type":"string"}}}}}
-        ]);
+        {"name":"memory_recall","inputSchema":{"type":"object","additionalProperties":false,"properties":{"repo":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":4000},"min_confidence":{"type":"integer","minimum":0,"maximum":1000,"default":0},"privacy_tag":{"type":"string"},"revision":{"type":"string"},"memory_kind":{"enum":["semantic","episodic","procedural","working"]},"task_id":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"include_history":{"type":"boolean","default":false},"include_stale":{"type":"boolean","default":false},"budget":{"type":"integer","minimum":256,"maximum":16000,"default":2048},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
+        {"name":"memory_update","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version","reason","record"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1},"reason":{"type":"string","minLength":1,"maxLength":1024},"record":memory_record_schema.clone()}}},
+        {"name":"memory_forget","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1}}}},
+        {"name":"check_security_gates","description":"Snapshot-bound security gate over working-tree secrets, Cargo.lock dependency hygiene and license allowlist with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_secret_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_dependency_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_license_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"allowlist_paths":{"type":"array","items":{"type":"string"}},"allowlist_licenses":{"type":"array","items":{"type":"string"}}}}}
+    ]);
     for tool in tools.as_array_mut().unwrap() {
         if tool["name"] == "scan_risks" {
             tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Git commit revision: full/short OID, tag, branch or HEAD~N. Defaults to HEAD; resolved once to base_revision."});
@@ -123,18 +119,17 @@ pub(super) fn model_visible_schema() -> Value {
             props["include_inactive"] = json!({"type":"boolean","default":false});
         }
         let name = tool["name"].as_str().expect("tool name is static");
-        if matches!(name, "status" | "search_graph" | "explain_symbol") {
-            let description = match name {
-                "status" => "Omit runtime diagnostics from the compact result.",
-                "search_graph" => "Use path_id indexes into paths when smaller.",
-                _ => "Omit the source body from the compact result.",
+        if matches!(name, "status" | "search_graph") {
+            let description = if name == "status" {
+                "Omit runtime diagnostics from the compact result."
+            } else {
+                "Use path_id indexes into paths when smaller."
             };
             tool["inputSchema"]["properties"]["brief"] =
                 json!({"type":"boolean","default":false,"description":description});
         }
         let name = tool["name"].as_str().expect("tool name is static");
-        let destructive = matches!(name, "memory_forget" | "prepare_candidate_patch");
-        let open_world = matches!(name, "find_examples" | "prepare_candidate_patch");
+        let destructive = name == "memory_forget";
         let (title, description) = tool_metadata(name)
             .unwrap_or_else(|| panic!("missing OpenAI metadata for tool {name}"));
         tool["title"] = json!(title);
@@ -142,7 +137,7 @@ pub(super) fn model_visible_schema() -> Value {
         // All managed calls may refresh persistent indexes and session state.
         // Conservative hints describe actual behavior, not just source-file writes.
         tool["annotations"] =
-            json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":open_world});
+            json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":false});
         tool["outputSchema"] = json!({"type":"object","additionalProperties":true});
     }
     let status = tools
@@ -157,10 +152,6 @@ pub(super) fn model_visible_schema() -> Value {
 
 fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
-        "find_examples" => (
-            "Find public GitHub examples",
-            "Search an explicitly configured GitHub bridge for bounded public code examples; no repository source is uploaded.",
-        ),
         "scan_risks" => (
             "Scan change risks",
             "Risks from a Git commit to the current working tree, including committed and uncommitted changes. base defaults to HEAD. Exact current revision/symbol/hash needed to verify tests.",
@@ -207,7 +198,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "get_quality_index_status" => (
             "Check background quality index",
-            "Inspect the background quality index and report optional review-only Fast Anything hotspots for configured projects, without starting a scan.",
+            "Inspect background quality indexing and snapshot freshness.",
         ),
         "update_quality_candidate_status" => (
             "Set finding status",
@@ -221,25 +212,13 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
             "Inspect a quality candidate",
             "Retrieve current evidence and graph context for an opaque candidate_id returned by list_quality_candidates. Reject IDs from stale snapshots.",
         ),
-        "prepare_candidate_patch" => (
-            "Prepare a review-only patch",
-            "Prepare a source-hash-pinned TypeScript patch. run_project_checks=true runs trusted format/typecheck/tests from .cgrx/quality-checks.json on baseline and modified copies. Returns the formatted diff and stage results. Not a security sandbox; dependencies must exist. Secrets and dead-code deletion blocked.",
-        ),
         "suggest_refactors" => (
             "Suggest refactors",
-            "Find structurally similar functions and preview a snapshot-bound hypothetical extract-helper graph delta.",
+            "Find structurally similar functions with proven callers, shared callees and coverage.",
         ),
         "get_code_snippet" => (
             "Read source",
             "Read a definition; path or symbol_ref selects the definition.",
-        ),
-        "explain_symbol" => (
-            "Explain symbol",
-            "Get a symbol's definition, callers, callees and usages together.",
-        ),
-        "detect_dead_code" => (
-            "Detect dead code",
-            "Find symbols with zero incoming CALLS arcs in the code graph.",
         ),
         "check_index_coverage" => (
             "Check coverage",

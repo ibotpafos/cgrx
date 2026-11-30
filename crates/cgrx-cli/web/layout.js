@@ -206,17 +206,8 @@ function seededAngle(value) {
 }
 
 export function edgeStyle(edge) {
-  if (edge.status === "remove") {
-    return { className: "edge edge--remove", marker: "×", dash: "6 6" };
-  }
-  if (edge.status === "hypothetical") {
-    return { className: "edge edge--hypothetical", marker: "+", dash: "3 7" };
-  }
   if (edge.status === "gap" || edge.confidence === "UNKNOWN") {
     return { className: "edge edge--gap", marker: "?", dash: "9 7" };
-  }
-  if (edge.status === "preserved") {
-    return { className: "edge edge--preserved", marker: "=", dash: "" };
   }
   return { className: "edge edge--proven", marker: "✓", dash: "" };
 }

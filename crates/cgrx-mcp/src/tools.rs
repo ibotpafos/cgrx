@@ -70,12 +70,6 @@ pub trait ToolBackend: Send + Sync {
 
     fn maintain(&mut self) {}
 
-    fn find_examples(&mut self, _arguments: Value) -> Result<Value, BackendError> {
-        Err(BackendError::new(
-            "cgrx.github_examples_unavailable",
-            "find_examples requires a configured GitHub MCP bridge",
-        ))
-    }
     fn quality_tool(&mut self, _operation: &str, _arguments: Value) -> Result<Value, BackendError> {
         Err(BackendError::new(
             "cgrx.quality_unavailable",
@@ -302,42 +296,6 @@ pub trait ToolBackend: Send + Sync {
             evidence,
         )
     }
-    fn explain_symbol(
-        &mut self,
-        _symbol: &str,
-        _path: Option<&str>,
-        _scope: Value,
-        _depth: u8,
-        _limit: u32,
-    ) -> Result<Value, BackendError> {
-        Err(BackendError::new(
-            "cgrx.explain_unavailable",
-            "explain_symbol is not supported by this backend",
-        ))
-    }
-    fn find_similar(
-        &mut self,
-        _symbol: &str,
-        _path: Option<&str>,
-        _scope: Value,
-        _limit: u32,
-    ) -> Result<Value, BackendError> {
-        Err(BackendError::new(
-            "cgrx.similarity_unavailable",
-            "find_similar requires a managed repository backend",
-        ))
-    }
-    fn detect_dead_code(
-        &mut self,
-        _scope: Value,
-        _language: Option<&str>,
-        _limit: u32,
-    ) -> Result<Value, BackendError> {
-        Err(BackendError::new(
-            "cgrx.dead_code_unavailable",
-            "detect_dead_code requires an indexed runtime backend",
-        ))
-    }
     fn check_index_coverage(
         &mut self,
         paths: &[String],
@@ -427,6 +385,14 @@ impl Server {
     pub fn with_toolset(mut self, toolset: Toolset) -> Self {
         self.toolset = toolset;
         self
+    }
+
+    /// Check the active preset and the optional local provider configuration.
+    #[must_use]
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.toolset.allows(name)
+            && (name != "papr_search_calls"
+                || std::env::var_os("CGRX_PAPR_SOCKET").is_some_and(|value| !value.is_empty()))
     }
 
     /// Select whether MCP responses contain full or compact structured output.
@@ -636,7 +602,7 @@ impl Server {
                 schema
                     .as_array_mut()
                     .unwrap()
-                    .retain(|tool| self.toolset.allows(tool["name"].as_str().unwrap()));
+                    .retain(|tool| self.allows_tool(tool["name"].as_str().unwrap()));
                 Ok(json!({"tools": schema}))
             }
             "tools/call" => self.call_tool(request.params),
@@ -655,7 +621,7 @@ impl Server {
     fn call_tool(&mut self, params: Value) -> Result<Value, JsonRpcError> {
         let call: ToolCall = from_value(params)?;
         // Gate disabled tools: clients may only call tools in the active toolset.
-        if !self.toolset.allows(call.name.as_str()) {
+        if !self.allows_tool(call.name.as_str()) {
             return Err(JsonRpcError::typed(
                 -32602,
                 "cgrx.tool_not_found",
@@ -667,16 +633,14 @@ impl Server {
             ));
         }
         validate_memory_arguments(&call.name, &call.arguments)?;
-        let brief = matches!(
-            call.name.as_str(),
-            "status" | "search_graph" | "explain_symbol"
-        ) && call
-            .arguments
-            .get("brief")
-            .cloned()
-            .map(from_value::<bool>)
-            .transpose()?
-            .unwrap_or(false);
+        let brief = matches!(call.name.as_str(), "status" | "search_graph")
+            && call
+                .arguments
+                .get("brief")
+                .cloned()
+                .map(from_value::<bool>)
+                .transpose()?
+                .unwrap_or(false);
         if call.name == "memory_record_batch" {
             validate_memory_repo(self.memory_store()?, call.arguments["repo"].as_str())?;
         }
@@ -688,18 +652,6 @@ impl Server {
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
-            "find_examples" => self
-                .backend
-                .as_mut()
-                .ok_or_else(|| {
-                    JsonRpcError::typed(
-                        -32602,
-                        "cgrx.github_examples_unavailable",
-                        "managed repository required",
-                    )
-                })?
-                .find_examples(call.arguments)
-                .map_err(backend_error)?,
             "scan_risks" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -912,7 +864,6 @@ impl Server {
             "find_usages" => self.find_usages(from_value(call.arguments)?)?,
             "list_quality_candidates"
             | "get_candidate_details"
-            | "prepare_candidate_patch"
             | "get_quality_index_status"
             | "update_quality_candidate_status" => self
                 .backend
@@ -928,8 +879,6 @@ impl Server {
                 .map_err(backend_error)?,
             "suggest_refactors" => self.suggest_refactors(from_value(call.arguments)?)?,
             "get_code_snippet" => self.get_code_snippet(from_value(call.arguments)?)?,
-            "explain_symbol" => self.explain_symbol(from_value(call.arguments)?)?,
-            "detect_dead_code" => self.detect_dead_code(from_value(call.arguments)?)?,
             "check_index_coverage" => self.check_index_coverage(from_value(call.arguments)?)?,
             "check_framework_gates" => self.check_framework_gates(from_value(call.arguments)?)?,
             "check_security_gates" => self.check_security_gates(from_value(call.arguments)?)?,
@@ -1241,52 +1190,6 @@ impl Server {
                 path: arguments.path.as_deref(),
                 symbol_ref: arguments.symbol_ref.as_deref(),
             })
-            .map_err(backend_error)
-    }
-
-    fn explain_symbol(&mut self, arguments: ExplainSymbolArguments) -> Result<Value, JsonRpcError> {
-        let Some(backend) = &mut self.backend else {
-            return Err(JsonRpcError::typed(
-                -32020,
-                "cgrx.index_adapter_not_connected",
-                "explain_symbol requires an indexed runtime backend",
-            ));
-        };
-        backend
-            .explain_symbol(
-                &arguments.symbol,
-                arguments.path.as_deref(),
-                arguments.scope,
-                arguments.depth,
-                arguments.limit,
-            )
-            .map_err(backend_error)
-    }
-
-    fn detect_dead_code(
-        &mut self,
-        arguments: DetectDeadCodeArguments,
-    ) -> Result<Value, JsonRpcError> {
-        if arguments.limit == 0 || arguments.limit > 200 {
-            return Err(JsonRpcError::typed(
-                -32602,
-                "cgrx.invalid_arguments",
-                "dead_code limit must be from 1 to 200",
-            ));
-        }
-        let Some(backend) = &mut self.backend else {
-            return Err(JsonRpcError::typed(
-                -32020,
-                "cgrx.index_adapter_not_connected",
-                "detect_dead_code requires an indexed runtime backend",
-            ));
-        };
-        backend
-            .detect_dead_code(
-                arguments.scope,
-                arguments.language.as_deref(),
-                arguments.limit,
-            )
             .map_err(backend_error)
     }
 

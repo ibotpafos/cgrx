@@ -18,10 +18,7 @@
   },
   "include": [
     "crates/cgrx-cli/web/types.ts",
-    "crates/cgrx-cli/web/project-three.ts",
     "crates/cgrx-cli/web/app.tsx",
-    "crates/cgrx-cli/web/git-history.ts",
-    "crates/cgrx-cli/web/runtime-evidence.ts",
-    "crates/cgrx-cli/web/vendor-entry.ts"
+    "crates/cgrx-cli/web/runtime-evidence.ts"
   ]
 }

@@ -273,9 +273,8 @@ impl Mcp {
     fn start_with_options(cwd: &Path, profile: &str, usage_log: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command
-            .args(["serve", "--multi-repo"])
+            .args(["serve", "--multi-repo", "--toolset", "full"])
             .env("CGRX_RESPONSE_PROFILE", profile)
-            .env_remove("CGRX_FAST_ANYTHING_CONFIG")
             .env_remove("CGRX_TOOLSET")
             .current_dir(cwd);
         if let Some(path) = usage_log {

@@ -1,5 +1,8 @@
 # Architecture futures benchmark — 2026-09-07
 
+This historical report describes the architecture planner before its retirement.
+Reproduce these results with a build that includes that planner.
+
 This benchmark exercises deterministic architecture planning without an LLM.
 For each proven package cycle or high-fan-in symbol, CGRX builds three graph
 futures, ranks them, exposes the exact score inputs, and emits a

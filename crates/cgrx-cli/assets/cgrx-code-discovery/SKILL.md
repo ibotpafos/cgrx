@@ -161,17 +161,10 @@ Do not place source, credentials, raw queries, snippets, or handles in usage
 logs. Handles are session-bound: use only handles returned by the current live
 server for the same repository.
 
-## Required quality patch gate
+## Quality finding review
 
-For a quality candidate, call prepare_candidate_patch(repo, candidate_id,
-run_project_checks=true) before applying anything. Require
-patch_verification.status=project_checks_passed, all three stages passed on BOTH
-baseline and modified copies, source_modified=false and stable checked sources.
-Only apply the returned formatted diff if its source hash still matches.
-Syntax-only, blocked, unavailable, timeout and baseline failures never authorize
-a patch. Re-list stale candidates; review graph impact; verify after application.
-Unsupported patches need equivalent isolated project checks and review, not a
-fabricated candidate. Never silently bypass a missing script/tool or failing test.
-Review the repository's .cgrx/quality-checks.json commands before opting in.
-Filesystem copies are not a security sandbox. Never use deploy/migrate/seed/watch
-commands as checks or download dependencies during verification.
+Quality triage and change verification tools require the `full` toolset.
+Use `get_candidate_details` for evidence and graph impact. Re-list stale
+findings, review the diff, and run the repository's relevant checks before
+reporting a finding fixed. Use `update_quality_candidate_status` to record
+the review decision.

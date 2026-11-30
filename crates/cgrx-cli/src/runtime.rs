@@ -26,7 +26,6 @@ mod risks;
 mod scan_helpers;
 mod scip_resolution;
 pub mod security;
-mod semantic_rerank;
 mod stored_text;
 mod swift_compiler;
 mod swift_resolution;
@@ -144,8 +143,6 @@ const fn is_zero_u64(value: &u64) -> bool {
 pub struct OrientReport {
     pub snapshot: RepoSnapshot,
     pub compiled: CompiledContext,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_rerank: Option<SemanticRerankReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,20 +153,8 @@ pub struct OrientPreparation {
     obligations: ObligationSet,
     required_anchors: Vec<u64>,
     allow_disconnected_required_anchors: bool,
-    semantic_rerank: Option<SemanticRerankReport>,
     index_input_bytes: u64,
     probe_input_bytes: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct SemanticRerankReport {
-    pub backend: String,
-    pub status: String,
-    pub candidates_scored: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_relevance: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relevance_margin: Option<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1438,29 +1423,6 @@ impl Runtime {
                     .retain(|candidate| call_nodes.contains(&candidate.node_id));
             }
         }
-        let semantic_rerank = if !task_selected {
-            let candidate_ids = candidates
-                .candidates
-                .iter()
-                .take(semantic_rerank::MAX_CANDIDATES)
-                .map(|candidate| candidate.node_id)
-                .collect::<BTreeSet<_>>();
-            let candidate_text = scoped_documents
-                .iter()
-                .filter(|document| candidate_ids.contains(&document.node_id))
-                .map(|document| {
-                    let text = if document.search_text.is_empty() {
-                        document.text.to_string()
-                    } else {
-                        document.search_text.to_string()
-                    };
-                    (document.node_id, text)
-                })
-                .collect::<BTreeMap<_, _>>();
-            semantic_rerank::apply_from_env(&request.task, &mut candidates, &candidate_text)
-        } else {
-            None
-        };
         let anchors: Vec<_> = candidates
             .candidates
             .iter()
@@ -1518,7 +1480,6 @@ impl Runtime {
             obligations,
             required_anchors,
             allow_disconnected_required_anchors: task_selected,
-            semantic_rerank,
             index_input_bytes: self.stored.index_input_bytes,
             probe_input_bytes: self.refresh_input_bytes,
         })
@@ -1578,7 +1539,6 @@ impl Runtime {
         Ok(OrientReport {
             snapshot: prepared.snapshot.clone(),
             compiled,
-            semantic_rerank: prepared.semantic_rerank.clone(),
         })
     }
 

@@ -1,6 +1,10 @@
 # Counterfactual refactor planner benchmark — 2026-09-07
 
-This benchmark exercises `suggest_refactors` through the release MCP server on
+This historical report describes the refactor planner before its retirement.
+Use a build from that period to reproduce those results. The current evaluator
+measures similar-function pairs, review precision and payload size.
+
+The original benchmark exercises `suggest_refactors` through the release MCP server on
 seven frozen repositories. It validates each returned candidate and all of its
 future graph strategies; it is not a claim that every suggested refactor is
 useful or safe.

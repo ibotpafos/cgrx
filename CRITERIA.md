@@ -25,7 +25,6 @@
 - [ ] Документация в `docs/decision-memory.md`
 
 ### Daemon Watch (#42) — в main
-- [ ] Команда `cgrx daemon --root --state [--once]` работает
 - [ ] Измеряет свежесть (`refresh_us`, `changed`, `changed_paths`)
 - [ ] Тихий idle (нет событий при неизменном дереве)
 - [ ] Fail-closed при смене HEAD

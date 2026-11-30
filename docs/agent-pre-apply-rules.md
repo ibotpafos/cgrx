@@ -1,17 +1,9 @@
 # Agent pre-apply rules
 
 
-## Required quality patch gate
+## Quality finding review
 
-For a quality candidate, call prepare_candidate_patch(repo, candidate_id,
-run_project_checks=true) before applying anything. Require
-patch_verification.status=project_checks_passed, all three stages passed on BOTH
-baseline and modified copies, source_modified=false and stable checked sources.
-Only apply the returned formatted diff if its source hash still matches.
-Syntax-only, blocked, unavailable, timeout and baseline failures never authorize
-a patch. Re-list stale candidates; review graph impact; verify after application.
-Unsupported patches need equivalent isolated project checks and review, not a
-fabricated candidate. Never silently bypass a missing script/tool or failing test.
-Review the repository's .cgrx/quality-checks.json commands before opting in.
-Filesystem copies are not a security sandbox. Never use deploy/migrate/seed/watch
-commands as checks or download dependencies during verification.
+Use `get_candidate_details` to review source evidence and impact. Check the
+snapshot before editing and re-list stale findings. Review the diff, run the
+repository's affected checks and inspect change gates where the project uses them.
+Record the review decision with `update_quality_candidate_status`.

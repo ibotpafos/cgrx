@@ -609,16 +609,14 @@ fn bench_orient_measures_warm_queries_without_reopening_runtime() {
 }
 
 #[test]
-fn expand_without_a_live_server_fails_with_an_actionable_error() {
-    let output = cli()
-        .args(["expand", "--handle", "cgrx1.dead", "--budget", "64"])
-        .output()
-        .expect("expand command executes");
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("expand requires a live cgrx serve MCP session")
-    );
+fn retired_cli_commands_are_unknown() {
+    for command in ["expand", "examples"] {
+        let output = cli().arg(command).output().expect("CLI executes");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("unknown command {command}"))
+        );
+    }
 }
 
 #[test]
@@ -704,7 +702,6 @@ fn serve_state_routes_mcp_calls_to_the_persistent_runtime() {
     let mut child = cli()
         .args(["serve", "--state"])
         .arg(state.path())
-        .env_remove("CGRX_SEMANTIC_RERANK_SOCKET")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -835,7 +832,7 @@ fn serve_state_returns_refactor_candidates_and_compact_projection_rows() {
 
     let structured = &response["result"]["structuredContent"];
     assert_eq!(structured["total"], 1, "{response}");
-    assert_eq!(structured["status"], "hypothetical");
+    assert_eq!(structured["status"], "review_required");
     let visible: serde_json::Value = serde_json::from_str(
         response["result"]["content"][0]["text"]
             .as_str()
@@ -850,11 +847,9 @@ fn serve_state_returns_refactor_candidates_and_compact_projection_rows() {
             "language",
             "score",
             "shared_callees",
-            "projection_id",
-            "recommended_policy",
-            "counterfactual_score",
-            "reason_codes",
-            "strategy_id",
+            "candidate_id",
+            "callers",
+            "incoming_calls_count",
             "quality_checks"
         ])
     );
@@ -1131,7 +1126,7 @@ fn watched_serve_refreshes_a_changed_tracked_file_without_restart() {
 }
 
 #[test]
-fn watched_suggest_refactors_refreshes_projection_without_restart() {
+fn watched_suggest_refactors_refreshes_candidate_without_restart() {
     let repository = TestDirectory::new("watch-refactor-repo");
     let state = TestDirectory::new("watch-refactor-state");
     git(repository.path(), &["init", "-q"]);
@@ -1182,9 +1177,9 @@ fn watched_suggest_refactors_refreshes_projection_without_restart() {
     let before = read_json_line(&mut stdout);
     let before = &before["result"]["structuredContent"];
     assert_eq!(before["total"], 1, "{before}");
-    let first_projection = before["candidates"][0]["projection"]["id"]
+    let first_candidate = before["candidates"][0]["id"]
         .as_str()
-        .expect("initial projection id")
+        .expect("initial candidate id")
         .to_owned();
     let first_snapshot = before["snapshot"].clone();
 
@@ -1217,10 +1212,7 @@ fn watched_suggest_refactors_refreshes_projection_without_restart() {
     let committed = &committed_response["result"]["structuredContent"];
     assert_ne!(committed["snapshot"], first_snapshot);
     assert_eq!(committed["total"], 1, "{committed}");
-    assert_ne!(
-        committed["candidates"][0]["projection"]["id"],
-        first_projection
-    );
+    assert_ne!(committed["candidates"][0]["id"], first_candidate);
 
     drop(stdin);
     assert!(child.wait().expect("serve exits at EOF").success());
@@ -1380,6 +1372,10 @@ fn serve_state_reuses_orient_preparation_across_budgets() {
     let mut child = cli()
         .args(["serve", "--state"])
         .arg(state.path())
+        .env(
+            "CGRX_SEMANTIC_RERANK_SOCKET",
+            state.path().join("obsolete.sock"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1413,6 +1409,7 @@ fn serve_state_reuses_orient_preparation_across_budgets() {
     let second = read_json_line(&mut stdout);
     let payload = &second["result"]["structuredContent"];
     assert_eq!(payload["preparation_cache_hit"], true);
+    assert!(payload.get("semantic_rerank").is_none());
     assert_eq!(
         payload["compiled"]["packed"]["records"][0]["path"],
         "main.ts"
@@ -1424,37 +1421,6 @@ fn serve_state_reuses_orient_preparation_across_budgets() {
 
     drop(stdin);
     assert!(child.wait().expect("serve exits at EOF").success());
-
-    let mut reranked_child = cli()
-        .args(["serve", "--state"])
-        .arg(state.path())
-        .env(
-            "CGRX_SEMANTIC_RERANK_SOCKET",
-            state.path().join("missing-reranker.sock"),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("reranked serve starts");
-    let mut reranked_stdin = reranked_child.stdin.take().expect("stdin is piped");
-    let mut reranked_stdout =
-        BufReader::new(reranked_child.stdout.take().expect("stdout is piped"));
-    for id in [3, 4] {
-        writeln!(reranked_stdin, "{}", request(id, 800)).expect("reranked orient writes");
-        reranked_stdin.flush().expect("reranked orient flushes");
-        let response = read_json_line(&mut reranked_stdout);
-        assert_eq!(
-            response["result"]["structuredContent"]["preparation_cache_hit"], false,
-            "semantic reranker sessions must retry fresh preparation"
-        );
-    }
-    drop(reranked_stdin);
-    assert!(
-        reranked_child
-            .wait()
-            .expect("reranked serve exits at EOF")
-            .success()
-    );
 }
 
 #[test]

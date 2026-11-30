@@ -2,7 +2,6 @@
 .superpowers/
 /.fast/
 .cgrx/*
-!.cgrx/quality-checks.json
 __pycache__/
 *.py[cod]
 target/

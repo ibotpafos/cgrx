@@ -2,7 +2,7 @@
 
 ## Contract gate
 
-`npm ci --prefix scripts/mcp-contract --ignore-scripts` followed by `node scripts/mcp-contract/run.mjs target/release/cgrx`. The pinned official MCP SDK 1.25.2 validates every advertised tool in full and token-efficient profiles. Unknown/new tools without a fixture case fail the gate. Successful compact responses must have equal structuredContent and text JSON. Explicit negatives cover a missing runtime-evidence file and the intentionally unconfigured optional GitHub bridge. Temporary repositories and lexical-only memory keep the test local and isolated. The integration CI job runs this on Linux and macOS; local execution does not claim a remote CI run.
+`npm ci --prefix scripts/mcp-contract --ignore-scripts` followed by `node scripts/mcp-contract/run.mjs target/release/cgrx`. The pinned official MCP SDK 1.25.2 validates every advertised tool in full and token-efficient profiles. Unknown/new tools without a fixture case fail the gate. Successful compact responses must have equal structuredContent and text JSON. The suite checks a missing runtime-evidence file and verifies that an unconfigured Papr tool is omitted and rejected. Temporary repositories and lexical-only memory keep the test local and isolated. The integration CI job runs this on Linux and macOS; local execution does not claim a remote CI run.
 
 ## Producer and incremental work
 
@@ -10,8 +10,7 @@ The first quality call starts a cancellable reader of the owning runtime's
 published graph. The dispatcher refreshes that same graph on requests and
 during idle ticks; the analysis thread neither opens nor refreshes a graph.
 It pins one publication for the analysis and reports it as current only while
-both snapshot and coverage still match. Ordinary graph requests may schedule
-a configured Fast Anything profile without starting the quality producer.
+both snapshot and coverage still match.
 
 Shared base publication and quality state locks wait at most two seconds;
 `cgrx.quality_busy` means the request can be retried. With
@@ -27,63 +26,12 @@ Bounds retain the MVP's 500 files, 2,000 definitions, 20,000 duplicate pair budg
 
 `get_quality_index_status {repo}` reports phase, snapshot, fresh, producer_pid and analysis.parsed_files/reused_files. Index state and memo are in quality-candidates-v1.json and quality-file-facts-v2.json under managed state, not source files. A foreground request can synchronously fill a not-yet-ready snapshot.
 
-## Optional automatic performance suggestions
+## Run a performance profile
 
-Set `CGRX_FAST_ANYTHING_CONFIG` in the CGRX server's environment to an absolute
-path to a local JSON configuration **outside the repositories**. For example:
-
-```json
-{
-  "binary": "/home/me/.local/bin/fast-anything",
-  "projects": [
-    {
-      "root": "/home/me/projects/example",
-      "command": ["node", "scripts/bench.mjs"],
-      "source_paths": ["scripts/bench.mjs", "bench/fixtures", "package.json"],
-      "dependency_roots": ["node_modules/benchmark-dependency"]
-    },
-    {
-      "root": "/home/me/projects/another-example",
-      "command": ["python3", "bench.py"]
-    }
-  ]
-}
-```
-
-Use canonical worktree roots and a small benchmark that exits on its own.
-Version one accepts a relative Node or Python script entrypoint plus arguments;
-it does not guess commands, install dependencies, profile native Rust, or start
-long-lived dev servers. The profiler itself is an installed executable outside
-the checkout. Restart the MCP server after editing its configuration.
-
-When an MCP request observes a configured repository, it can schedule
-`fast-anything scan` for that clean Git HEAD. The process runs one profile at
-a time outside the graph cache; eviction does not cancel an active scan.
-Waiting work is bounded, and new requests can retry scheduling it. Dirty or
-untracked files defer scans. Only successful reports survive as cached results;
-failures have a 60-second cooldown, including across restarts.
-
-Tracked files come from the pinned commit's Git objects, not from the checkout.
-By default only the benchmark entrypoint is copied. Add required tracked
-files/directories to `source_paths` and explicitly list any installed local
-inputs in `dependency_roots`; nothing from `node_modules` is copied
-automatically. Selected symbolic links are not supported. An ignored dependency
-change alone does not invalidate the cache. Revisions can be rerun by changing
-the configured workload or clearing the managed `fast-anything-v1.json` while
-the server is stopped.
-
-This runs trusted project code in a temporary copy (not an OS or network
-sandbox). Prefer synthetic inputs, never enable unknown repositories, and have
-dependencies available locally. Copying is budgeted to 50,000 entries / 256 MiB
-and checks a 5-second copy budget; the subprocess has a 10-second deadline and
-a 128 KiB diagnostic-output budget. No source is copied back. No agent is
-started and `port`, `go` and `enable` are never invoked.
-
-Read `get_quality_index_status {repo}` to see its optional `performance`
-field: revision, status, duration and up to five review-only hotspot candidates.
-Only bounded paths, symbols, locations and numeric scores are returned. Raw
-profiler output, source and recordings are not published. Use an independent
-before/after benchmark and correctness tests before adopting a recommendation.
+Run Fast Anything directly against a benchmark you control. For the CGRX
+layout benchmark, install the profiler separately, run `npm ci`, then run
+`npm run profile:layout`. Pass a graph fixture with
+`npm run profile:layout -- /path/to/graph.json` to profile a specific layout.
 
 ## Decisions
 
@@ -91,6 +39,9 @@ before/after benchmark and correctness tests before adopting a recommendation.
 
 `list_quality_candidates` hides dismissed/fixed by default. Use status, include_resolved and include_inactive to inspect decisions/history. A finding absent from a bounded/partial index is not automatically proved fixed. `fixed` is an explicit user-reported resolution, with still_detected=true while it remains in current detection. A substantive change reopens even a manually fixed finding. Pagination snapshot describes code; restart pagination after mutating triage.
 
-Triage state is quality-finding-states-v1.json, separate from disposable graph caches. No source literals are retained: site facts carry offsets, identifiers and content hashes. Patch preparation remains review-only and never deletes unproven dead code or changes source automatically.
+Triage state is quality-finding-states-v1.json, separate from disposable graph caches. No source literals are retained: site facts carry offsets, identifiers and content hashes. Use [candidate details](quality-mvp.md) to inspect evidence before editing source.
 
-For dead-code triage, prefer `list_quality_candidates` with `kind: "dead_code"`. The legacy `detect_dead_code` only counts incoming static calls within the requested scope.
+For dead-code triage, start CGRX with `--toolset full`, then call
+`list_quality_candidates` with the worktree's `repo` and `kind: "dead_code"`.
+Open a candidate with `get_candidate_details` to inspect its source evidence and
+coverage before deciding whether to remove code.

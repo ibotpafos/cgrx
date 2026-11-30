@@ -120,9 +120,9 @@ fn quality_runtime() -> (TestDirectory, TestDirectory, Runtime) {
     (repository, state, runtime)
 }
 #[test]
-fn quality_mvp_inventory_context_patch_and_stale_ids() {
+fn quality_mvp_inventory_context_and_stale_ids() {
     use serde_json::json;
-    let (repository, state, mut runtime) = quality_runtime();
+    let (repository, _state, mut runtime) = quality_runtime();
     let listing = runtime
         .quality_tool(
             repository.path(),
@@ -160,35 +160,13 @@ fn quality_mvp_inventory_context_patch_and_stale_ids() {
         .quality_tool(repository.path(), "get_candidate_details", args.clone())
         .unwrap();
     assert_eq!(detail["candidate"], *endpoint);
-    let original = fs::read(repository.path().join("service.ts")).unwrap();
-    let patch = runtime
-        .quality_tool(repository.path(), "prepare_candidate_patch", args.clone())
-        .unwrap();
-    assert_eq!(patch["status"], "prepared");
-    assert_eq!(
-        fs::read(repository.path().join("service.ts")).unwrap(),
-        original
-    );
-    let file = state.path().join("prepared.patch");
-    fs::write(&file, patch["diff"].as_str().unwrap()).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["apply", "--check"])
-            .arg(&file)
-            .current_dir(repository.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["apply"])
-            .arg(&file)
-            .current_dir(repository.path())
-            .status()
-            .unwrap()
-            .success()
-    );
+    let path = repository.path().join("service.ts");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        original.replace("https://example.invalid/api", "configured-at-runtime"),
+    )
+    .unwrap();
     runtime.refresh(repository.path()).unwrap();
     assert_eq!(
         runtime
@@ -207,7 +185,7 @@ fn quality_mvp_inventory_context_patch_and_stale_ids() {
     assert_eq!(stale.code(), "cgrx.quality_stale_candidate");
 }
 #[test]
-fn quality_mvp_secret_and_unproven_deletion_are_blocked_and_cache_is_persisted() {
+fn quality_mvp_secrets_are_redacted_and_cache_is_persisted() {
     use serde_json::json;
     let (repository, state, runtime) = quality_runtime();
     let listing = runtime
@@ -217,22 +195,13 @@ fn quality_mvp_secret_and_unproven_deletion_are_blocked_and_cache_is_persisted()
             json!({"limit":100}),
         )
         .unwrap();
-    for c in listing["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["kind"] != "hardcode" || c["evidence"]["sensitive"] == true)
-    {
-        let patch = runtime
-            .quality_tool(
-                repository.path(),
-                "prepare_candidate_patch",
-                json!({"candidate_id":c["id"]}),
-            )
-            .unwrap();
-        assert_eq!(patch["status"], "blocked");
-        assert!(patch["diff"].is_null());
-    }
+    assert!(
+        listing["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["evidence"]["sensitive"] == true)
+    );
     let bytes = fs::read(state.path().join("quality-candidates-v1.json")).unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("fixture-secret-not-real"));
     drop(runtime);
@@ -266,39 +235,9 @@ fn quality_mvp_secret_and_unproven_deletion_are_blocked_and_cache_is_persisted()
 }
 
 #[test]
-fn quality_mvp_preserves_directives_and_rejects_bad_pagination() {
+fn quality_mvp_rejects_bad_pagination() {
     use serde_json::json;
-    let (repository, state, _) = quality_runtime();
-    let path = repository.path().join("service.ts");
-    let original = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("\"use client\";\n{original}")).unwrap();
-    git(repository.path(), &["add", "."]);
-    git(repository.path(), &["commit", "-qm", "directive fixture"]);
-    Runtime::index(repository.path(), state.path()).unwrap();
-    let runtime = Runtime::open(state.path()).unwrap();
-    let listing = runtime
-        .quality_tool(
-            repository.path(),
-            "list_quality_candidates",
-            json!({"kind":"hardcode","limit":100}),
-        )
-        .unwrap();
-    let candidate = listing["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["evidence"]["sensitive"] == false)
-        .unwrap();
-    assert_eq!(
-        runtime
-            .quality_tool(
-                repository.path(),
-                "prepare_candidate_patch",
-                json!({"candidate_id":candidate["id"]})
-            )
-            .unwrap()["status"],
-        "blocked"
-    );
+    let (repository, _state, runtime) = quality_runtime();
     for args in [
         json!({"limit":"100"}),
         json!({"offset":-1}),

@@ -1,15 +1,6 @@
 //! Toolset presets for the CGRX MCP server.
 //!
-//! Three presets control which tools are exposed to the client:
-//!
-//! | Preset    | Tools                                                                                     |
-//! |-----------|-------------------------------------------------------------------------------------------|
-//! | `minimal` | Read/search only: `status`, `search_graph`, `get_outline`, `trace_path`, `find_usages`,   |
-//! |           | `get_code_snippet`, `check_index_coverage`, `check_framework_gates`, `memory_recall`           |
-//! | `standard`|`minimal` + `orient`, `expand`, `get_architecture`, `explain_symbol`, memory writes (default) |
-//! | `full`    | All tools including `scan_risks`, `check_change_gates`, `check_repository_gates`,          |
-//! |           | `ingest_runtime_evidence`, `suggest_refactors`, `explain_symbol`,          |
-//! |           | `detect_dead_code`                                                                        |
+//! Minimal, standard and full control which tools the server advertises.
 
 use serde::Deserialize;
 use std::str::FromStr;
@@ -138,10 +129,8 @@ impl Toolset {
                 "get_architecture",
                 "check_framework_gates",
                 "check_security_gates",
-                "explain_symbol",
             ],
             Self::Full => &[
-                "find_examples",
                 "status",
                 "memory_recall",
                 "search_graph",
@@ -165,13 +154,10 @@ impl Toolset {
                 "suggest_refactors",
                 "list_quality_candidates",
                 "get_candidate_details",
-                "prepare_candidate_patch",
                 "get_quality_index_status",
                 "update_quality_candidate_status",
                 "check_framework_gates",
                 "check_security_gates",
-                "explain_symbol",
-                "detect_dead_code",
             ],
         }
     }
@@ -293,7 +279,7 @@ mod tests {
         ] {
             assert!(names.contains(&memory));
         }
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 18);
     }
 
     #[test]
@@ -307,8 +293,10 @@ mod tests {
         assert!(names.contains(&"check_repository_gates"));
         assert!(names.contains(&"ingest_runtime_evidence"));
         assert!(!names.contains(&"find_similar"));
+        assert!(!names.contains(&"detect_dead_code"));
+        assert!(!names.contains(&"prepare_candidate_patch"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 31);
+        assert_eq!(names.len(), 27);
     }
 
     #[test]

@@ -1,5 +1,8 @@
 # alpha.15: bounded, asynchronous graph explorer
 
+This report records the alpha.15 implementation and its original release gate.
+Current graph benchmarks exercise the 2D view and its SVG fallback.
+
 Base: `a31d515f974ff271bb82e14d60b027f7fce3a79a` (last published alpha.14:
 `dbd52c47b1e1f6a92e385805ef7cb74bceb5625f`). No language, proof policy,
 similarity score, or on-disk schema change is intended.

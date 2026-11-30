@@ -95,7 +95,7 @@ fn changed_status(server: &Server, previous: &serde_json::Value) -> serde_json::
 }
 
 #[test]
-fn source_change_refreshes_snapshot_and_strategy_identity_without_restart() {
+fn source_change_refreshes_snapshot_and_candidate_identity_without_restart() {
     let repository = TestDirectory::new();
     git(&repository.0, &["init", "-q"]);
     git(
@@ -141,7 +141,7 @@ fn source_change_refreshes_snapshot_and_strategy_identity_without_restart() {
         &server,
         "/api/refactors?scope=service.ts&language=typescript&min_score=760&limit=8",
     );
-    let first_id = first["candidates"][0]["strategies"][0]["strategy_id"]
+    let first_id = first["candidates"][0]["id"]
         .as_str()
         .expect("first strategy")
         .to_owned();
@@ -170,7 +170,7 @@ fn source_change_refreshes_snapshot_and_strategy_identity_without_restart() {
         &server,
         "/api/refactors?scope=service.ts&language=typescript&min_score=760&limit=8",
     );
-    let refreshed_id = refreshed["candidates"][0]["strategies"][0]["strategy_id"]
+    let refreshed_id = refreshed["candidates"][0]["id"]
         .as_str()
         .expect("refreshed strategy");
     assert_ne!(first_id, refreshed_id);

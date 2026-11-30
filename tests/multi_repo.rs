@@ -83,7 +83,7 @@ impl Mcp {
         mode: &str,
         cache: Option<&Path>,
     ) -> Self {
-        Self::start(cwd, cap, log, mode, cache, None, None)
+        Self::start(cwd, cap, log, mode, cache, None)
     }
     fn start(
         cwd: &Path,
@@ -91,7 +91,6 @@ impl Mcp {
         log: &Path,
         mode: &str,
         cache: Option<&Path>,
-        profile: Option<(&Path, &str)>,
         budget: Option<&str>,
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
@@ -101,6 +100,8 @@ impl Mcp {
                 "--multi-repo",
                 "--max-repos",
                 cap,
+                "--toolset",
+                "full",
                 "--response-profile",
                 "full",
             ])
@@ -111,6 +112,7 @@ impl Mcp {
             .env("CGRX_MEMORY_EMBEDDINGS", mode)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
+            .env_remove("CGRX_PAPR_SOCKET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -119,13 +121,6 @@ impl Mcp {
         }
         if let Some(cache) = cache {
             command.env("CGRX_MEMORY_MODEL_CACHE", cache);
-        }
-        command.env_remove("CGRX_FAST_ANYTHING_CONFIG");
-        if let Some((config, memory_mib)) = profile {
-            command
-                .args(["--memory-budget-mib", memory_mib])
-                .env("CGRX_FAST_ANYTHING_CONFIG", config)
-                .env("CGRX_QUALITY_POLL_MS", "100");
         }
         let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
@@ -316,12 +311,8 @@ fn multi_repo_lazy_schema_and_notifications() {
     );
     let r = m.rpc("tools/list", json!({}));
     let ts = r["result"]["tools"].as_array().unwrap();
-    assert_eq!(ts.len(), cgrx_mcp::Toolset::Full.names().len());
-    for name in [
-        "list_quality_candidates",
-        "get_candidate_details",
-        "prepare_candidate_patch",
-    ] {
+    assert_eq!(ts.len(), 26);
+    for name in ["list_quality_candidates", "get_candidate_details"] {
         assert!(ts.iter().any(|t| t["name"] == name));
     }
     for t in ts {
@@ -611,7 +602,7 @@ fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
         1
     );
     let log = d.0.join("cold.jsonl");
-    let mut m = Mcp::start(&d.0, "1", &log, "off", None, None, Some("512"));
+    let mut m = Mcp::start(&d.0, "1", &log, "off", None, Some("512"));
     let other = d.repo("other-worktree", "fn unrelated() {}\n");
     let other_status = m.tool("status", json!({"repo":other}));
     assert!(other_status.get("result").is_some(), "{other_status}");
@@ -653,7 +644,7 @@ fn exact_working_recall_preserves_overlay_freshness_and_typed_errors() {
     drop(seed);
 
     let log = d.0.join("projection.jsonl");
-    let mut reader = Mcp::start(&d.0, "1", &log, "off", None, None, Some("512"));
+    let mut reader = Mcp::start(&d.0, "1", &log, "off", None, Some("512"));
     let cold = reader.tool("memory_recall", exact.clone());
     assert_eq!(
         cold["result"]["structuredContent"]["results"][0]["freshness"],
@@ -1211,15 +1202,7 @@ fn isolated_generations_keep_previous_handles_on_failed_switch() {
         .unwrap()["hash"] = json!(cgrx_core::Hash32([0; 32]));
     fs::write(&manifest, serde_json::to_vec(&corrupt).unwrap()).unwrap();
 
-    let mut m = Mcp::start(
-        &dir.0,
-        "1",
-        &dir.0.join("log"),
-        "off",
-        None,
-        None,
-        Some("128"),
-    );
+    let mut m = Mcp::start(&dir.0, "1", &dir.0.join("log"), "off", None, Some("128"));
     let status = m.tool("status", json!({"repo":a}));
     let sc = &status["result"]["structuredContent"];
     assert_eq!(
@@ -2361,133 +2344,13 @@ fn repository_quality_gate_reuses_proven_architecture_and_warning_policy() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn fast_anything_profiles_only_selected_clean_commits_and_returns_redacted_candidates() {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let d = Dir::new();
-    let root = d.repo("approved", "fn entry() {}\n");
-    let other = d.repo("unapproved", "fn entry() {}\n");
-    let script = "export function hot() { return 1 }\n";
-    fs::write(root.join("bench.mjs"), script).unwrap();
-    fs::write(other.join("bench.mjs"), script).unwrap();
-    git(&other, &["add", "bench.mjs"]);
-    git(&other, &["commit", "-qm", "unapproved workload"]);
-
-    let runner = d.0.join("fast-anything");
-    let calls = d.0.join("calls");
-    fs::write(&runner, format!(r#"#!/bin/sh
-set -eu
-test "$*" = "scan -- node bench.mjs"
-test -z "${{PROFILE_TEST_SECRET:-}}"
-sleep 0.5
-printf 'test-only write\n' >> bench.mjs
-printf '.\n' >> '{}'
-mkdir -p .fast
-cat > .fast/state.json <<'END'
-{{"hotspots":[{{"file":"bench.mjs","qualname":"hot","line":1,"share":0.68,"portability":0.8,"blockers":[],"source":"DO_NOT_PUBLISH_FIXTURE_SOURCE"}},{{"file":"../escape.mjs","qualname":"invalid","line":1,"share":0.7,"portability":0.9,"blockers":[]}}]}}
-END
-"#, calls.display())).unwrap();
-    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
-    let config = d.0.join("profile.json");
-    fs::write(
-        &config,
-        json!({"binary":runner,"projects":[{"root":root,"command":["node","bench.mjs"]}]})
-            .to_string(),
-    )
-    .unwrap();
-
-    let wait = |m: &mut Mcp, repo: &Path, condition: fn(&Value) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            let response = m.tool("get_quality_index_status", json!({"repo":repo}));
-            let value = &response["result"]["structuredContent"];
-            if condition(value) {
-                return value.clone();
-            }
-            assert!(Instant::now() < deadline, "{response}");
-            thread::sleep(Duration::from_millis(25));
-        }
-    };
-
-    let spawn = |memory_mib| {
-        Mcp::start(
-            &d.0,
-            "2",
-            &d.0.join("log"),
-            "off",
-            None,
-            Some((&config, memory_mib)),
-            None,
-        )
-    };
-    let mut m = spawn("2048");
-    wait(&mut m, &root, |v| {
-        v["performance"]["status"] == "waiting_for_clean_commit"
-    });
-    let status = wait(&mut m, &other, |v| v["phase"] == "ready");
-    assert!(status.get("performance").is_none());
-    assert!(!calls.exists());
-
-    git(&root, &["add", "bench.mjs"]);
-    git(&root, &["commit", "-qm", "approved workload"]);
-    let read_report = |m: &mut Mcp| wait(m, &root, |v| v["performance"]["status"] == "ready");
-    let status = read_report(&mut m);
-    let profile = &status["performance"];
-    assert_eq!(profile["revision"], git_revision(&root, "HEAD"));
-    assert_eq!(profile["patch_applied"], false);
-    assert_eq!(profile["candidates"].as_array().unwrap().len(), 1);
-    assert_eq!(profile["candidates"][0]["symbol"], "hot");
-    assert!(!profile.to_string().contains("DO_NOT_PUBLISH"));
-    assert!(!root.join(".fast").exists());
-    assert_eq!(fs::read_to_string(root.join("bench.mjs")).unwrap(), script);
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
-
-    drop(m);
-    let mut m = spawn("2048");
-    read_report(&mut m);
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
-    git(&root, &["commit", "--allow-empty", "-qm", "new revision"]);
-    let revision = git_revision(&root, "HEAD");
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
-        let status = read_report(&mut m);
-        if status["performance"]["revision"] == revision {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{status}");
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
-
-    drop(m);
-    git(&root, &["commit", "--allow-empty", "-qm", "eviction probe"]);
-    let mut m = spawn("1");
-    let status = m.tool("status", json!({"repo":root}));
-    assert_eq!(
-        status["result"]["structuredContent"]["resource_control"]["retained_repos"],
-        0
-    );
-    let report = read_report(&mut m);
-    assert_eq!(
-        report["performance"]["revision"],
-        git_revision(&root, "HEAD")
-    );
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 3);
-}
-
 #[test]
 fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction() {
     use cgrx_mcp::Toolset;
     let d = Dir::new();
     let schema: Vec<Value> = serde_json::from_str(&cgrx_mcp::model_visible_schema_json()).unwrap();
     for (env, flag, selected) in [
-        (None, None, Toolset::Full),
+        (None, None, Toolset::Standard),
         (None, Some("minimal"), Toolset::Minimal),
         (None, Some("standard"), Toolset::Standard),
         (None, Some("full"), Toolset::Full),
@@ -2495,7 +2358,7 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
         (Some("standard"), Some("minimal"), Toolset::Standard),
         (Some("full"), Some("minimal"), Toolset::Full),
         (Some("  "), Some("minimal"), Toolset::Minimal),
-        (Some(""), None, Toolset::Full),
+        (Some(""), None, Toolset::Standard),
         (Some("invalid"), Some("full"), Toolset::Standard),
         (None, Some("invalid"), Toolset::Standard),
     ] {
@@ -2507,6 +2370,7 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
             .current_dir(&d.0)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
+            .env_remove("CGRX_PAPR_SOCKET")
             .env("CGRX_USAGE_LOG", &log)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2535,27 +2399,27 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
         );
         let listed = m.rpc("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().unwrap();
+        let advertised = |name: &str| selected.allows(name) && name != "papr_search_calls";
         let expected: Vec<_> = schema
             .iter()
-            .filter(|t| selected.allows(t["name"].as_str().unwrap()))
+            .filter(|t| advertised(t["name"].as_str().unwrap()))
             .map(|t| &t["name"])
             .collect();
         assert_eq!(
             tools.iter().map(|t| &t["name"]).collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(tools.len(), selected.names().len());
-        for tool in schema
-            .iter()
-            .chain(std::iter::once(&json!({"name":"find_similar"})))
-        {
+        for tool in schema.iter().chain([
+            &json!({"name":"find_similar"}),
+            &json!({"name":"detect_dead_code"}),
+        ]) {
             let name = tool["name"].as_str().unwrap();
             // Bad arguments must never bypass the preset gate or open a repository.
             let response = m.tool(
                 name,
                 json!({"repo": d.0.join("PRIVATE_SENTINEL"), "fact": ""}),
             );
-            if selected.allows(name) {
+            if advertised(name) {
                 assert!(
                     response["error"]["data"]["code"].is_string(),
                     "{name}: {response}"
@@ -2579,14 +2443,17 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
-        assert_eq!(events.len(), schema.len() + 2);
+        assert_eq!(events.len(), schema.len() + 3);
         for (event, tool) in events.iter().zip(&schema) {
             assert_eq!(event["tool"], tool["name"]);
             assert_eq!(event["cache"], "none");
             assert!(event["repo_id"].is_null());
         }
-        assert_eq!(events[schema.len()]["tool"], "unknown");
-        assert_eq!(events.last().unwrap()["tool"], "unknown");
+        assert!(
+            events[schema.len()..]
+                .iter()
+                .all(|event| event["tool"] == "unknown")
+        );
         assert!(!d.0.join(".git").exists());
     }
 }
@@ -2611,10 +2478,6 @@ fn brief_navigation_keeps_graph_evidence_and_full_output() {
         (
             "search_graph",
             json!({"repo":repo,"query":"route","limit":10}),
-        ),
-        (
-            "explain_symbol",
-            json!({"repo":repo,"symbol":"finish","scope":{"include":["**/*"]},"depth":2}),
         ),
     ] {
         let default = m.tool(name, args.clone());
@@ -2657,16 +2520,6 @@ fn brief_navigation_keeps_graph_evidence_and_full_output() {
                 assert_eq!(json!(rows), standard["rows"]);
                 assert_eq!(compact["page"], standard["page"]);
             }
-            "explain_symbol" => {
-                assert!(full["definition"]["source"].is_string());
-                assert!(compact["definition"].get("source").is_none());
-                assert_eq!(
-                    compact["definition"]["span"],
-                    standard["definition"]["span"]
-                );
-                assert_eq!(compact["callers"], standard["callers"]);
-                assert_eq!(compact["usages"], standard["usages"]);
-            }
             _ => unreachable!(),
         }
     }
@@ -2688,21 +2541,9 @@ fn brief_navigation_keeps_graph_evidence_and_full_output() {
 
 #[test]
 fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence() {
-    use std::os::unix::fs::PermissionsExt;
-
     let d = Dir::new();
     let a = d.repo("a", "fn Same() -> u32 { 111 }\n");
     let b = d.repo("b", "fn Same() -> u32 { 222 }\n");
-    let bridge = d.0.join("examples-bridge");
-    fs::write(
-        &bridge,
-        r#"#!/bin/sh
-cat >/dev/null
-printf '%s\n' '{"protocol":"cgrx.github-examples.v1","candidates":[]}'
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o700)).unwrap();
     for (env, flag, profile) in [
         (None, None, "token-efficient"),
         (None, Some("full"), "full"),
@@ -2716,9 +2557,6 @@ printf '%s\n' '{"protocol":"cgrx.github-examples.v1","candidates":[]}'
             .current_dir(&d.0)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
-            .env_remove("CGRX_FAST_ANYTHING_CONFIG")
-            .env("CGRX_GITHUB_MCP_BRIDGE", &bridge)
-            .env_remove("CGRX_GITHUB_MCP_TIMEOUT_MS")
             .env("CGRX_MEMORY_EMBEDDINGS", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2745,22 +2583,6 @@ printf '%s\n' '{"protocol":"cgrx.github-examples.v1","candidates":[]}'
                 .contains(&format!("response profile: {profile}.")),
             "{init}"
         );
-        let examples = m.tool(
-            "find_examples",
-            json!({"repo":a,"task":"Find example callers","queries":["SomeIdentifier"]}),
-        );
-        let result = &examples["result"];
-        assert_eq!(
-            result["structuredContent"]["schema"], "cgrx.github-examples.v1",
-            "{examples}"
-        );
-        if profile == "structured-only" {
-            assert_eq!(result["content"], json!([]));
-        } else {
-            let text: Value =
-                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(text, result["structuredContent"]);
-        }
         for (repo, yes, no) in [(&a, "111", "222"), (&b, "222", "111"), (&a, "111", "222")] {
             let response = snippet(&mut m, repo);
             let result = &response["result"];
@@ -2790,15 +2612,65 @@ printf '%s\n' '{"protocol":"cgrx.github-examples.v1","candidates":[]}'
 }
 
 #[test]
+fn papr_is_advertised_only_when_configured() {
+    let dir = Dir::new();
+    let repo = dir.repo(
+        "papr",
+        "fn target() {}
+",
+    );
+    for args in [vec!["--multi-repo"], vec!["--root", repo.to_str().unwrap()]] {
+        for configured in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
+            command
+                .args(["serve", "--toolset", "standard"])
+                .args(&args)
+                .env_remove("CGRX_TOOLSET")
+                .env_remove("CGRX_PAPR_SOCKET")
+                .env("CGRX_MEMORY_EMBEDDINGS", "off")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if configured {
+                command.env("CGRX_PAPR_SOCKET", dir.0.join("provider.sock"));
+            }
+            let mut child = command.spawn().unwrap();
+            let input = child.stdin.take().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            let mut client = Mcp {
+                child,
+                input,
+                output,
+            };
+            let list = client.rpc("tools/list", json!({}));
+            assert_eq!(
+                list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "papr_search_calls"),
+                configured
+            );
+            let result = client.tool(
+                "papr_search_calls",
+                json!({"repo":repo,"query":"Find target"}),
+            );
+            let code = if configured {
+                "cgrx.papr_provider"
+            } else {
+                "cgrx.tool_not_found"
+            };
+            error(&result, code);
+        }
+    }
+}
+
+#[test]
 fn single_repo_presets_match_the_wire_schema_and_reject_unadvertised_tools() {
     use cgrx_core::{Hash32, RepoSnapshot};
     use cgrx_mcp::{Server, Toolset};
     let schema: Vec<Value> = serde_json::from_str(&cgrx_mcp::model_visible_schema_json()).unwrap();
-    for (preset, count) in [
-        (Toolset::Minimal, 10),
-        (Toolset::Standard, 19),
-        (Toolset::Full, 31),
-    ] {
+    for preset in [Toolset::Minimal, Toolset::Standard, Toolset::Full] {
         let mut server = Server::new(RepoSnapshot {
             repo_revision: String::new(),
             working_tree_digest: Hash32([0; 32]),
@@ -2815,17 +2687,22 @@ fn single_repo_presets_match_the_wire_schema_and_reject_unadvertised_tools() {
         )
         .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), count);
-        assert_eq!(tools.len(), preset.names().len());
-        for name in preset.names() {
-            assert!(tools.iter().any(|tool| tool["name"] == *name), "{name}");
-        }
-        for tool in schema
+        let expected: Vec<_> = preset
+            .names()
             .iter()
-            .chain(std::iter::once(&json!({"name":"find_similar"})))
-        {
+            .copied()
+            .filter(|name| server.allows_tool(name))
+            .collect();
+        assert_eq!(tools.len(), expected.len());
+        for name in expected {
+            assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
+        }
+        for tool in schema.iter().chain([
+            &json!({"name":"find_similar"}),
+            &json!({"name":"detect_dead_code"}),
+        ]) {
             let name = tool["name"].as_str().unwrap();
-            if preset.allows(name) {
+            if server.allows_tool(name) {
                 continue;
             }
             let response: Value = serde_json::from_str(

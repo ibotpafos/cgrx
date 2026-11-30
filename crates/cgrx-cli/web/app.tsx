@@ -1,26 +1,20 @@
-import { GraphNeighbors } from "./components/GraphNeighbors";
 import { fetchJson } from "./fetch-json.js";
 import { loadTopology } from "./topology-client";
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
-  useImperativeHandle,
   useMemo,
   useRef,
   useState
 } from "react";
 import { projectCodeMap } from "./repository-map.js";
-import { useProjectLayout } from "./components/useProjectLayout";
 import { ProjectPicker } from "./components/ProjectPicker";
 import type { ProjectCatalogue } from "./components/ProjectPicker";
 import { ProjectCanvas } from "./components/ProjectCanvas";
 import { WorkspaceDock, PanelHeading } from "./components/WorkspaceChrome";
 import { createRoot } from "react-dom/client";
-import { defineWebGitGraph } from "@web-git-graph/web";
 import { edgeStyle, layoutGraph } from "./layout.js";
-import { CgrxGitGraphProvider } from "./git-history.js";
-import type { ProjectGraphRendererHandle } from "./project-three.js";
+import type { ProjectCanvasHandle } from "./components/ProjectCanvas";
 import {
   graphEvidenceQuery,
   runtimeAgentHandoff,
@@ -28,19 +22,14 @@ import {
   type EvidenceMode
 } from "./runtime-evidence.js";
 import {
-  architectureAgentHandoff,
   projectArchitecture,
-  projectArchitectureFuture,
   projectChangeMissions,
-  projectGraph,
   projectRepositoryMap,
-  serializeAgentPlan,
   serializeChangeMissionHandoff,
   snapshotKey,
   summarizeBoundedResult
 } from "./state.js";
 import type {
-  ArchitectureIssue,
   CameraState,
   ChangeMission,
   ChangeMissionProjection,
@@ -52,8 +41,6 @@ import type {
   InspectorState,
   LayoutNode,
   Mode,
-  ProjectLayout,
-  ProjectLayoutNode,
   ProjectNode,
   ProjectMap,
   RefactorCandidate,
@@ -61,8 +48,7 @@ import type {
   SearchMatch,
   SearchResponse,
   Snapshot,
-  StatusResponse,
-  Strategy
+  StatusResponse
 } from "./types.js";
 
 interface ArchitectureResponse {
@@ -72,7 +58,6 @@ interface ArchitectureResponse {
   cycles?: unknown[];
   communities?: unknown[];
   symbol_communities?: unknown[];
-  architecture_plan?: { issues?: ArchitectureIssue[] };
   partial?: boolean;
   coverage_gap_count?: number;
   [key: string]: unknown;
@@ -90,56 +75,12 @@ interface SnippetResponse {
   declaration?: string;
 }
 
-interface GitGraphCommit {
-  oid: string;
-  message: string;
-  author?: { name?: string };
-  authoredAt?: string;
-  parents?: string[];
-}
-
-interface GitGraphSelectEvent extends CustomEvent {
-  detail: { commit: GitGraphCommit };
-}
-
-interface GitGraphErrorEvent extends CustomEvent {
-  detail: { error?: { message?: string } } | undefined;
-}
-
-interface GitGraphElement extends HTMLElement {
-  theme: string;
-  density: string;
-  columns: string;
-  dateFormat: string;
-  avatars: boolean;
-  provider: CgrxGitGraphProvider;
-  data?: { refs?: Array<{ target: string; name: string }> };
-  refresh?: () => void;
-}
-
-interface ProjectMapCanvasHandle {
-  zoom(factor: number): void;
-  resetView(): void;
-  focusNode(nodeId: GraphId): void;
-}
-
-interface ProjectMapCanvasProps {
-  graph: ProjectMap;
-  selectedId: GraphId | null;
-  onNodeSelect: (node: ProjectLayoutNode) => void;
-  onNodeOpen: (node: ProjectLayoutNode) => void;
-  onEdgeSelect: (edge: GraphEdge, source: ProjectLayoutNode, target: ProjectLayoutNode) => void;
-}
-
 const DEFAULT_CAMERA: CameraState = { x: 0, y: 0, scale: 1 };
 const MODES: Array<{ id: Mode; label: string }> = [
   { id: "project", label: "Project map" },
   { id: "current", label: "Current" },
   { id: "architecture", label: "Architecture" },
-  { id: "changes", label: "Changes" },
-  { id: "preview", label: "Preview" },
-  { id: "compare", label: "Compare" },
-  { id: "history", label: "Git history" }
+  { id: "changes", label: "Changes" }
 ];
 const EVIDENCE_MODES: Array<{ id: EvidenceMode; label: string }> = [
   { id: "static", label: "Static" },
@@ -153,9 +94,8 @@ const capability = fragment.get("token") || sessionStorage.getItem(tokenKey) || 
 if (capability) sessionStorage.setItem(tokenKey, capability);
 if (location.hash) history.replaceState(null, "", `${location.pathname}${location.search}`);
 // Project selection lives in the URL. Navigating to another project creates a
-// fresh React tree, so responses/selection/history from the old repo cannot leak.
+// fresh React tree, so responses and selection from the old repo cannot leak.
 const selectedProjectId = new URLSearchParams(location.search).get("project");
-defineWebGitGraph();
 
 async function api<T>(path: string, signal?: AbortSignal): Promise<T> {
   const url = new URL(path, location.origin);
@@ -193,7 +133,6 @@ function App(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [freshness, setFreshness] = useState<"connecting" | "live" | "refreshing" | "offline">("connecting");
   const [mode, setMode] = useState<Mode>("project");
-  const [graphDimension, setGraphDimension] = useState<"2d" | "3d">("2d");
   const [discoveryOpen, setDiscoveryOpen] = useState(true);
   const [inspectorDismissed, setInspectorDismissed] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -221,8 +160,6 @@ function App(): React.JSX.Element {
   const currentProjectMap = useMemo(() => graphDetail === "packages" ? packageMap
     : repositoryGraph ? projectCodeMap(repositoryGraph, graphDetail) as ProjectMap : null,
     [graphDetail, packageMap, repositoryGraph]);
-  const [architectureIssues, setArchitectureIssues] = useState<ArchitectureIssue[]>([]);
-  const [architecturePartial, setArchitecturePartial] = useState(false);
   const [refactors, setRefactors] = useState<RefactorResponse | null>(null);
   const [refactorError, setRefactorError] = useState("");
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
@@ -231,11 +168,8 @@ function App(): React.JSX.Element {
   const [missionError, setMissionError] = useState("");
 
   const [selectedNodeId, setSelectedNodeId] = useState<GraphId | null>(null);
-  const [selectedCandidate, setSelectedCandidate] = useState<RefactorCandidate | null>(null);
-  const [selectedArchitectureIssue, setSelectedArchitectureIssue] = useState<ArchitectureIssue | null>(null);
-  const [selectedStrategy, setSelectedStrategy] = useState<Strategy | null>(null);
   const [inspector, setInspector] = useState<InspectorState>({ kind: "none", facts: [] });
-  const [message, setMessage] = useState("Trace evidence, then compare futures.");
+  const [message, setMessage] = useState("Select a symbol to inspect its neighborhood.");
   const [announcement, setAnnouncement] = useState("");
 
   useEffect(() => { setInspectorDismissed(false); }, [inspector]);
@@ -256,7 +190,7 @@ function App(): React.JSX.Element {
   const evidenceRef = useRef<EvidenceMode>(evidenceMode);
   const environmentRef = useRef(runtimeEnvironment);
   const cameraRef = useRef(camera);
-  const projectMapHandle = useRef<ProjectMapCanvasHandle>(null);
+  const projectMapHandle = useRef<ProjectCanvasHandle>(null);
   const requestGeneration = useRef(0);
   const panRef = useRef<{ pointerId: number; x: number; y: number; camera: CameraState } | null>(null);
   const dragRef = useRef<{ key: string; x: number; y: number; origin: { x: number; y: number } } | null>(null);
@@ -310,8 +244,6 @@ function App(): React.JSX.Element {
     const value = await api<ArchitectureResponse>("/api/architecture?scope=**&package_depth=2&limit=300");
     setCurrentArchitecture(projectArchitecture(value) as GraphResponse);
     setPackageMap(projectRepositoryMap(value) as ProjectMap);
-    setArchitectureIssues(value.architecture_plan?.issues || []);
-    setArchitecturePartial(Boolean(value.partial));
   }, []);
 
   const loadRefactors = useCallback(async (): Promise<void> => {
@@ -371,9 +303,6 @@ function App(): React.JSX.Element {
       snapshotRef.current = value.snapshot;
       setFreshness(changed ? "refreshing" : "live");
       if (changed && refreshOnChange) {
-        setSelectedCandidate(null);
-        setSelectedArchitectureIssue(null);
-        setSelectedStrategy(null);
         await refreshSecondaryData();
         const root = graphRef.current?.root;
         if (root) await loadFocusedGraph(root.symbol, root.path);
@@ -467,7 +396,7 @@ function App(): React.JSX.Element {
       ["Path", node.path],
       ["Span", node.span ? `${node.span.start}–${node.span.end}` : "unknown"],
       ["Source hash", node.source_hash],
-      ["State", node.status === "hypothetical" ? "hypothetical future" : node.lane === "tests" ? "candidate · not run" : "current · indexed"]
+      ["State", node.lane === "tests" ? "candidate · not run" : "current · indexed"]
     ];
     if (node.kind === "package") {
       facts.push(
@@ -516,7 +445,7 @@ function App(): React.JSX.Element {
         ["Confidence", edge.confidence],
         ...(Number(edge.weight) > 1 ? [["Aggregated relationships", edge.weight] as [string, unknown]] : []),
         ["Resolver", "resolver" in evidence ? evidence.resolver : "indexed"],
-        [Number(edge.weight) > 1 ? "Representative evidence site" : "Evidence site", "path" in evidence ? `${evidence.path}:${evidence.span?.start ?? "?"}` : "hypothetical"],
+        [Number(edge.weight) > 1 ? "Representative evidence site" : "Evidence site", "path" in evidence ? `${evidence.path}:${evidence.span?.start ?? "?"}` : "unavailable"],
         ["Source hash", "source_hash" in evidence ? evidence.source_hash : "not applicable"],
         ...(edge.count ? [
           ["Observed calls", edge.count],
@@ -546,59 +475,14 @@ function App(): React.JSX.Element {
     });
   };
 
-  const chooseStrategy = (strategy: Strategy, issue = selectedArchitectureIssue): void => {
-    const next = issue
-      ? { ...strategy, agent_handoff: architectureAgentHandoff(snapshot, issue, strategy) }
-      : strategy;
-    setSelectedStrategy(next);
-  };
-
   const selectCandidate = (candidate: RefactorCandidate): void => {
-    setSelectedCandidate(candidate);
-    setSelectedArchitectureIssue(null);
     setMode("current");
-    chooseStrategy(candidate.strategies[0], null);
     void loadFocusedGraph(candidate.left.symbol, candidate.left.path);
-  };
-
-  const selectArchitectureIssue = (issue: ArchitectureIssue): void => {
-    setSelectedCandidate(null);
-    setSelectedArchitectureIssue(issue);
-    setMode("architecture");
-    chooseStrategy(issue.strategies[0], issue);
   };
 
   const copy = async (value: string, notice: string): Promise<void> => {
     await navigator.clipboard.writeText(value);
     setAnnouncement(notice);
-  };
-
-  const copyAgent = (): void => {
-    if (selectedStrategy) void copy(serializeAgentPlan(selectedStrategy), "Agent plan copied");
-  };
-
-  const copyMcp = (): void => {
-    if (selectedArchitectureIssue) {
-      void copy(JSON.stringify({
-        tool: "get_architecture",
-        arguments: { scope: "**", package_depth: 2, limit: 50 },
-        selected_issue_id: selectedArchitectureIssue.issue_id,
-        selected_strategy_id: selectedStrategy?.strategy_id,
-        revalidate_snapshot: snapshot
-      }, null, 2), "Architecture MCP call copied");
-      return;
-    }
-    if (!selectedCandidate) return;
-    void copy(JSON.stringify({
-      tool: "suggest_refactors",
-      arguments: {
-        scope: { include: ["**"], exclude: [], relation_kinds: ["CALLS", "IMPLEMENTS"], max_depth: 1 },
-        language: selectedCandidate.language,
-        min_score: 760,
-        limit: 8
-      },
-      revalidate_snapshot: snapshot
-    }, null, 2), "MCP call copied");
   };
 
   const zoom = (factor: number): void => {
@@ -652,44 +536,25 @@ function App(): React.JSX.Element {
 
   const panEnd = (): void => { panRef.current = null; };
 
-  const graphForStage = useMemo((): GraphResponse | null => {
-    if (mode === "architecture") {
-      if (!currentArchitecture) return null;
-      if (selectedArchitectureIssue && selectedStrategy) {
-        return projectArchitectureFuture(currentArchitecture, selectedArchitectureIssue, selectedStrategy) as GraphResponse;
-      }
-      return currentArchitecture;
-    }
-    if (!currentGraph) return null;
-    if (mode === "preview" && selectedStrategy) return projectGraph(currentGraph, selectedStrategy) as GraphResponse;
-    return currentGraph;
-  }, [currentArchitecture, currentGraph, mode, selectedArchitectureIssue, selectedStrategy]);
+  const graphForStage = mode === "architecture" ? currentArchitecture : currentGraph;
 
   const stageTitle = mode === "project"
     ? "Project map"
     : mode === "architecture"
-      ? selectedArchitectureIssue && selectedStrategy
-        ? `Architecture · ${selectedStrategy.policy.replaceAll("_", " ")}`
-        : "Architecture"
+      ? "Architecture"
       : mode === "changes"
         ? "Change missions"
-        : mode === "history"
-          ? "Git history"
-          : currentGraph?.root.symbol || "Focused graph";
+        : currentGraph?.root.symbol || "Focused graph";
   const stageEyebrow = mode === "project"
     ? "Repository topology"
     : mode === "architecture"
       ? "Architecture projection"
       : mode === "changes"
         ? "Deterministic execution DAG"
-        : mode === "history"
-          ? "Repository history"
-          : "Focused neighborhood";
+        : "Focused neighborhood";
 
   const refactorSummary = refactors ? summarizeBoundedResult(refactors) as { count: string; note: string } : { count: "0", note: "" };
-  const visibleIssues = architectureIssues.slice(0, 12);
   const runtimeRows = runtimeStatus?.insights?.rows || [];
-  const strategySet = selectedArchitectureIssue?.strategies || selectedCandidate?.strategies || [];
 
   return <>
     <a className="skip-link" href="#graph-canvas">Skip to graph</a>
@@ -737,24 +602,12 @@ function App(): React.JSX.Element {
             ? runtimeRows.map((row) => <ItemButton key={`${row.path}:${row.symbol}`} title={row.symbol} subtitle={`priority ${row.refactor_priority} · ${row.observed_count} calls · ${row.next_action.replaceAll("_", " ")}`} onClick={() => { void openFocusedGraph(row.symbol, row.path); }} />)
             : <p className="quiet">Import a trace to rank hot paths, divergence and blast radius.</p>}
         </RailSection>
-        <RailSection revision={snapshotKey(snapshot)} onOpen={loadArchitecture} title="Architecture futures" count={`${visibleIssues.length}${architectureIssues.length > visibleIssues.length ? `/${architectureIssues.length}` : ""}${architecturePartial ? " · partial" : ""}`} maxClass="architecture-future-list">
-          {visibleIssues.length ? visibleIssues.map((issue) => {
-            const winner = issue.strategies.find((strategy) => strategy.recommended) || issue.strategies[0];
-            const title = issue.kind === "PACKAGE_DEPENDENCY_CYCLE"
-              ? (issue.packages || []).join(" ↔ ")
-              : `${issue.symbol?.symbol || "hotspot"} · ${shorten(issue.symbol?.path || "unknown path", 25)}`;
-            const evidence = issue.kind === "PACKAGE_DEPENDENCY_CYCLE"
-              ? `${issue.selected_boundary?.edges || 0} boundary edges`
-              : `${issue.symbol?.fan_in || 0} proven callers`;
-            return <ItemButton key={issue.issue_id} title={title} subtitle={`${winner?.policy?.replaceAll("_", " ") || "inspect"} · ${evidence}`} onClick={() => selectArchitectureIssue(issue)} />;
-          }) : <p className="quiet">No cycle or high fan-in future is available in this scope.</p>}
-        </RailSection>
         <RailSection revision={snapshotKey(snapshot)} onOpen={loadMissions} title="Change missions" count={changeMissions ? `${changeMissions.totals.missions}${changeMissions.partial ? " · partial" : ""}` : "0"} maxClass="mission-list">
           {missionError ? <p className="error">{missionError}</p> : changeMissions?.missions.length
             ? changeMissions.missions.slice(0, 12).map((mission) => <ItemButton key={mission.mission_id} title={mission.title} subtitle={`group ${mission.parallel_group + 1} · ${mission.kind.replaceAll("_", " ")}${mission.blocked_by_gaps ? " · blocked" : ""}`} onClick={() => selectMission(mission)} />)
             : <p className="quiet">No source changes. The plan will appear as files change.</p>}
         </RailSection>
-        <RailSection revision={snapshotKey(snapshot)} onOpen={loadRefactors} title="Refactor paths" count={refactorSummary.count} grow>
+        <RailSection revision={snapshotKey(snapshot)} onOpen={loadRefactors} title="Similar functions" count={refactorSummary.count} grow>
           {refactorError ? <p className="error">{refactorError}</p> : refactors?.candidates.length
             ? <>{refactors.candidates.map((candidate) => <ItemButton key={`${candidate.left.node_id}:${candidate.right.node_id}`} title={`${candidate.left.symbol} ↔ ${candidate.right.symbol}`} subtitle={`${candidate.language} · score ${candidate.similarity.total}`} onClick={() => selectCandidate(candidate)} />)}{refactorSummary.note && <p className="quiet bounded-note">{refactorSummary.note}</p>}</>
             : <p className="quiet">No candidate crossed the current threshold.</p>}
@@ -767,10 +620,6 @@ function App(): React.JSX.Element {
           {mode === "project" && <label className="detail-select">Detail<select aria-label="Graph detail" value={graphDetail} onChange={e => { setGraphDetail(e.target.value as typeof graphDetail); setSelectedNodeId(null); setInspector({ kind: "none", facts: [] }); }}>
             <option value="symbols">Symbols</option><option value="files">Files</option><option value="packages">Packages</option>
           </select></label>}
-          {mode === "project" && <div className="dimension-switch" role="group" aria-label="Graph dimensions">
-            <button type="button" aria-pressed={graphDimension === "2d"} onClick={() => setGraphDimension("2d")}>2D</button>
-            <button type="button" aria-pressed={graphDimension === "3d"} onClick={() => setGraphDimension("3d")}>3D</button>
-          </div>}
           <button className="help-toggle" aria-label="Graph keyboard help" aria-expanded={helpOpen} onClick={() => setHelpOpen(v => !v)}>?</button>
           {mode !== "project" && <><div className="evidence-switch" role="group" aria-label="Evidence layer">
             {EVIDENCE_MODES.map((item) => <button key={item.id} type="button" className={evidenceMode === item.id ? "is-active" : ""} onClick={() => selectEvidenceMode(item.id)}>{item.label}</button>)}
@@ -781,7 +630,7 @@ function App(): React.JSX.Element {
               {(runtimeStatus?.environments || []).map((environment) => <option key={environment} value={environment}>{environment}</option>)}
             </select>
           </label></>}
-          {mode !== "history" && mode !== "changes" && <div className="view-actions">
+          {mode !== "changes" && <div className="view-actions">
             <button type="button" onClick={() => zoom(1 / 1.2)} aria-label="Zoom out">−</button>
             <button type="button" onClick={resetView}>Reset</button>
             <button type="button" onClick={() => zoom(1.2)} aria-label="Zoom in">+</button>
@@ -791,10 +640,9 @@ function App(): React.JSX.Element {
         {helpOpen && <div className="keyboard-help floating-panel" role="region" aria-label="Graph help">
           <PanelHeading title="Graph controls" onClose={() => setHelpOpen(false)} />
           <p>Drag the canvas to move · Scroll to zoom</p><p>Click a node to inspect · Double-click to open code</p>
-          <p>2D: drag nodes to arrange · 3D: drag to orbit, right-drag to pan</p><p><kbd>/</kbd> Search · <kbd>Tab</kbd> Navigate · <kbd>Enter</kbd> Inspect · <kbd>Esc</kbd> Close · <kbd>?</kbd> Help</p>
+          <p>Drag nodes to arrange</p><p><kbd>/</kbd> Search · <kbd>Tab</kbd> Navigate · <kbd>Enter</kbd> Inspect · <kbd>Esc</kbd> Close · <kbd>?</kbd> Help</p>
         </div>}
-        {mode === "history" ? <GitHistoryPanel snapshot={snapshot} onInspect={setInspector} onError={setMessage} />
-          : mode === "changes" ? <MissionDag projection={changeMissions} onSelect={selectMission} onCopy={() => changeMissions?.agent_handoff && void copy(serializeChangeMissionHandoff(changeMissions), "Change mission handoff copied")} />
+        {mode === "changes" ? <MissionDag projection={changeMissions} onSelect={selectMission} onCopy={() => changeMissions?.agent_handoff && void copy(serializeChangeMissionHandoff(changeMissions), "Change mission handoff copied")} />
             : <div
               id="graph-canvas"
               className={`graph-canvas${mode === "project" ? " graph-canvas--project" : ""}`}
@@ -818,19 +666,16 @@ function App(): React.JSX.Element {
               }}
             >
               {mode === "project" && currentProjectMap
-                ? <ProjectCanvasSwitch dimension={graphDimension} ref={projectMapHandle} graph={currentProjectMap} selectedId={selectedNodeId} onNodeSelect={selectProjectNode} onNodeOpen={(node) => { const representative = node.representatives?.[0]; if (representative) void openFocusedGraph(representative.symbol, representative.path); }} onEdgeSelect={inspectEdge} />
+                ? <ProjectCanvas ref={projectMapHandle} graph={currentProjectMap} selectedId={selectedNodeId} onNodeSelect={selectProjectNode} onNodeOpen={(node) => { const representative = node.representatives?.[0]; if (representative) void openFocusedGraph(representative.symbol, representative.path); }} onEdgeSelect={inspectEdge} />
                 : mode === "project" ? <div className="graph-message"><strong>{repositoryError || `Project ${projectPhase}: loading repository relationships…`}</strong>{repositoryError && <button onClick={() => void loadRepository()}>Retry</button>}</div>
-                : mode === "compare" && currentGraph && selectedStrategy
-                  ? <CompareGraph current={currentGraph} future={projectGraph(currentGraph, selectedStrategy) as GraphResponse} camera={camera} selectedNodeId={selectedNodeId} pins={pinnedPositions} onSelectNode={(node) => { void selectNode(node); }} onInspectEdge={inspectEdge} onNodeDrag={(event, node) => { dragRef.current = { key: String(node.node_id ?? node.id), x: event.clientX, y: event.clientY, origin: { x: node.x, y: node.y } }; }} />
                   : graphForStage
                     ? <SvgGraph graph={graphForStage} camera={camera} selectedNodeId={selectedNodeId} pins={pinnedPositions} onSelectNode={(node) => { void selectNode(node); }} onInspectEdge={inspectEdge} onNodeDrag={(event, node) => { dragRef.current = { key: String(node.node_id ?? node.id), x: event.clientX, y: event.clientY, origin: { x: node.x, y: node.y } }; }} />
                     : <div className="graph-message"><strong>{message || (mode === "architecture" ? "Loading architecture projection…" : "Select a symbol to inspect its neighborhood.")}</strong></div>}
             </div>}
 
-        {mode !== "history" && mode !== "changes" && <footer className="legend" aria-label="Evidence legend">
+        {mode !== "changes" && <footer className="legend" aria-label="Evidence legend">
           <span><i className="key key--proven">✓</i> proven now</span>
           <span><i className="key key--gap">?</i> unresolved gap</span>
-          <span><i className="key key--future">+</i> proposed future</span>
           <span><i className="key key--test">T</i> candidate test · not run</span>
           <span><i className="key key--runtime">●</i> observed runtime · width=count · opacity=age</span>
           <button className="legend__action" type="button" onClick={() => currentGraph && void copy(runtimeAgentHandoff(currentGraph as unknown as Record<string, unknown>, runtimeRows), "Runtime agent context copied")}>Copy runtime agent context</button>
@@ -840,7 +685,6 @@ function App(): React.JSX.Element {
       <aside className="inspector floating-panel" aria-label="Evidence inspector" hidden={inspector.kind === "none" || inspectorDismissed}>
         <PanelHeading title="Evidence" detail={inspector.kind} onClose={() => setInspectorDismissed(true)} />
         <Inspector inspector={inspector} onOpenRepresentative={(symbol, path) => { void openFocusedGraph(symbol, path); }} />
-        {strategySet.length > 0 && selectedStrategy && <StrategyPanel strategies={strategySet} selected={selectedStrategy} onSelect={(strategy) => chooseStrategy(strategy)} onCopyAgent={copyAgent} onCopyMcp={copyMcp} />}
       </aside>
     </main>
     <div className="sr-only" aria-live="polite">{announcement}</div>
@@ -860,63 +704,6 @@ function ItemButton({ title, subtitle, onClick }: { title: string; subtitle: str
   return <button type="button" className="item" onClick={onClick}><strong>{title}</strong><small>{subtitle}</small></button>;
 }
 
-const ProjectCanvasSwitch = forwardRef<ProjectMapCanvasHandle, ProjectMapCanvasProps & { dimension: "2d" | "3d" }>(function ProjectCanvasSwitch({ dimension, ...props }, ref) {
-  return dimension === "2d" ? <ProjectCanvas {...props} ref={ref} /> : <ProjectMapCanvas {...props} ref={ref} />;
-});
-
-const ProjectMapCanvas = forwardRef<ProjectMapCanvasHandle, ProjectMapCanvasProps>(function ProjectMapCanvas(props, forwardedRef) {
-  const fallbackRef = useRef<ProjectMapCanvasHandle>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const rendererRef = useRef<ProjectGraphRendererHandle | null>(null);
-  const callbacksRef = useRef(props);
-  const [size, setSize] = useState({ width: 980, height: 620 });
-  const [webglFailed, setWebglFailed] = useState(false);
-  const [rendererReady, setRendererReady] = useState(false);
-  callbacksRef.current = props;
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || webglFailed) return;
-    const lost = (event: Event): void => { event.preventDefault(); setWebglFailed(true); };
-    canvas.addEventListener("webglcontextlost", lost);
-    let cancelled = false;
-    // The fixed local asset is external to app.js; leaving 3D cancels initialization.
-    void import("./project-three.js").then(({ createProjectGraphRenderer }) => {
-      if (cancelled) return;
-      rendererRef.current = createProjectGraphRenderer(canvas, {
-        onNodeSelect: (node) => callbacksRef.current.onNodeSelect(node),
-        onNodeOpen: (node) => callbacksRef.current.onNodeOpen(node),
-        onEdgeSelect: (edge, source, target) => callbacksRef.current.onEdgeSelect(edge, source, target)
-      });
-      setRendererReady(true);
-    }).catch(() => { if (!cancelled) setWebglFailed(true); });
-    const observer = new ResizeObserver(() => {
-      const parent = canvas.parentElement;
-      if (parent) setSize({ width: Math.max(1, parent.clientWidth), height: Math.max(1, parent.clientHeight) });
-    });
-    if (canvas.parentElement) observer.observe(canvas.parentElement);
-    return () => {
-      cancelled = true;
-      observer.disconnect();
-      canvas.removeEventListener("webglcontextlost", lost);
-      rendererRef.current?.dispose();
-      rendererRef.current = null;
-    };
-  }, [webglFailed]);
-
-  const { layout, pending, error } = useProjectLayout(props.graph, size.width, size.height, !webglFailed);
-  useEffect(() => { rendererRef.current?.render(props.graph, layout || { width: size.width, height: size.height, nodes: [], communities: [] }, { selectedId: props.selectedId }); }, [layout, props.graph, size.width, size.height, rendererReady]);
-  useEffect(() => { rendererRef.current?.setSelected(props.selectedId); }, [props.selectedId, rendererReady]);
-  useImperativeHandle(forwardedRef, () => ({
-    zoom: (factor) => (webglFailed ? fallbackRef.current : rendererRef.current)?.zoom(factor),
-    resetView: () => (webglFailed ? fallbackRef.current : rendererRef.current)?.resetView(),
-    focusNode: (nodeId) => (webglFailed ? fallbackRef.current : rendererRef.current)?.focusNode(nodeId)
-  }), [webglFailed]);
-
-  if (webglFailed) return <><ProjectCanvas {...props} ref={fallbackRef}/><p className="layout-status" role="status">3D unavailable. Showing 2D map.</p></>;
-  return <><canvas ref={canvasRef} className="project-three-canvas" aria-label="Three-dimensional repository dependency map" aria-busy={pending || !rendererReady} />{(pending || error || !rendererReady) && <p className="layout-status" role="status">{error || (!rendererReady ? "Loading 3D map…" : "Arranging repository graph…")}</p>}<GraphNeighbors {...props} layout={layout}/></>;
-});
-
 function SvgGraph({ graph, camera, selectedNodeId, pins, onSelectNode, onInspectEdge, onNodeDrag }: {
   graph: GraphResponse;
   camera: CameraState;
@@ -929,28 +716,6 @@ function SvgGraph({ graph, camera, selectedNodeId, pins, onSelectNode, onInspect
   const layout = useMemo(() => layoutGraph(graph, { width: 980, height: 620, pins }) as GraphLayout, [graph, pins]);
   return <svg id="graph-svg" viewBox="0 0 980 620" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Focused code relationship graph">
     <GraphBody graph={graph} layout={layout} transform={`translate(${camera.x} ${camera.y}) scale(${camera.scale})`} selectedNodeId={selectedNodeId} onSelectNode={onSelectNode} onInspectEdge={onInspectEdge} onNodeDrag={onNodeDrag} />
-  </svg>;
-}
-
-function CompareGraph({ current, future, camera, selectedNodeId, pins, onSelectNode, onInspectEdge, onNodeDrag }: {
-  current: GraphResponse;
-  future: GraphResponse;
-  camera: CameraState;
-  selectedNodeId: GraphId | null;
-  pins: Record<string, { x: number; y: number }>;
-  onSelectNode: (node: LayoutNode) => void;
-  onInspectEdge: (edge: GraphEdge, source: LayoutNode, target: LayoutNode) => void;
-  onNodeDrag: (event: React.PointerEvent<SVGGElement>, node: LayoutNode) => void;
-}): React.JSX.Element {
-  const currentLayout = useMemo(() => layoutGraph(current, { width: 980, height: 620, pins }) as GraphLayout, [current, pins]);
-  const futureLayout = useMemo(() => layoutGraph(future, { width: 980, height: 620, pins }) as GraphLayout, [future, pins]);
-  return <svg id="graph-svg" viewBox="0 0 980 620" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Current and proposed code graphs">
-    <g transform={`translate(${camera.x} ${camera.y}) scale(${camera.scale})`}>
-      <text x="34" y="34" className="comparison-title">CURRENT EVIDENCE</text>
-      <text x="524" y="34" className="comparison-title">SELECTED FUTURE</text>
-      <GraphBody graph={current} layout={currentLayout} transform="translate(0 46) scale(.5)" selectedNodeId={selectedNodeId} onSelectNode={onSelectNode} onInspectEdge={onInspectEdge} onNodeDrag={onNodeDrag} />
-      <GraphBody graph={future} layout={futureLayout} transform="translate(490 46) scale(.5)" selectedNodeId={selectedNodeId} onSelectNode={onSelectNode} onInspectEdge={onInspectEdge} onNodeDrag={onNodeDrag} />
-    </g>
   </svg>;
 }
 
@@ -1004,8 +769,6 @@ function GraphNodeView({ node, selected, onSelect, onDrag }: { node: LayoutNode;
     "node",
     node.lane === "tests" ? "node--test" : "",
     node.changed ? "node--changed" : "",
-    node.status === "hypothetical" ? "node--future" : "",
-    node.status === "remove" ? "node--remove" : "",
     node.pinned ? "node--pinned" : "",
     selected ? "is-selected" : ""
   ].filter(Boolean).join(" ");
@@ -1037,37 +800,6 @@ function MissionDag({ projection, onSelect, onCopy }: { projection: ChangeMissio
   </div>;
 }
 
-function GitHistoryPanel({ snapshot, onInspect, onError }: { snapshot: Snapshot | null; onInspect: (value: InspectorState) => void; onError: (message: string) => void }): React.JSX.Element {
-  const ref = useRef<GitGraphElement | null>(null);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    element.theme = "dark";
-    element.density = "compact";
-    element.columns = "commit";
-    element.dateFormat = "relative";
-    element.avatars = false;
-    element.provider = new CgrxGitGraphProvider(api);
-    const select = (rawEvent: Event): void => {
-      const event = rawEvent as GitGraphSelectEvent;
-      const commit = event.detail.commit;
-      const refs = (element.data?.refs || []).filter((item) => item.target === commit.oid).map((item) => item.name);
-      onInspect({ kind: "commit", facts: [
-        ["Commit", commit.oid], ["Subject", commit.message], ["Author", commit.author?.name], ["Authored", commit.authoredAt], ["Parents", commit.parents?.join(", ") || "root"], ["Refs", refs.join(", ") || "none"]
-      ] });
-    };
-    const error = (rawEvent: Event): void => onError((rawEvent as GitGraphErrorEvent).detail?.error?.message || "Git history request failed");
-    element.addEventListener("gitgraph-commit-select", select);
-    element.addEventListener("gitgraph-error", error);
-    return () => {
-      element.removeEventListener("gitgraph-commit-select", select);
-      element.removeEventListener("gitgraph-error", error);
-    };
-  }, [onError, onInspect]);
-  useEffect(() => { if (snapshot) ref.current?.refresh?.(); }, [snapshot]);
-  return <div className="git-history-panel">{React.createElement("web-git-graph", { ref, "aria-label": "Git commit history" })}</div>;
-}
-
 function Inspector({ inspector, onOpenRepresentative }: { inspector: InspectorState; onOpenRepresentative: (symbol: string, path: string) => void }): React.JSX.Element {
   return <div className="inspector__content">
     {inspector.facts.length ? <dl>{inspector.facts.map(([term, value], index) => <div className="fact" key={`${term}:${index}`}><dt>{term}</dt><dd><code>{String(value ?? "unknown")}</code></dd></div>)}</dl> : <p className="quiet">Select a node or edge to inspect its source identity, resolver and confidence.</p>}
@@ -1075,16 +807,6 @@ function Inspector({ inspector, onOpenRepresentative }: { inspector: InspectorSt
     {inspector.code && <pre className="code">{inspector.code}</pre>}
     {inspector.error && <p className="error">{inspector.error}</p>}
   </div>;
-}
-
-function StrategyPanel({ strategies, selected, onSelect, onCopyAgent, onCopyMcp }: { strategies: Strategy[]; selected: Strategy; onSelect: (strategy: Strategy) => void; onCopyAgent: () => void; onCopyMcp: () => void }): React.JSX.Element {
-  const blocked = selected.status === "blocked_by_gaps";
-  const summary = selected.summary || `${(selected.counterfactual?.reasons || []).map((reason) => reason.replaceAll("_", " ")).join(" · ")} · graph ${JSON.stringify(selected.predicted_graph || {})}`;
-  return <section className="strategy-panel">
-    <div className="strategy-tabs" role="tablist" aria-label="Refactor strategies">{strategies.map((strategy) => <button type="button" role="tab" key={strategy.strategy_id} aria-selected={strategy.strategy_id === selected.strategy_id} onClick={() => onSelect(strategy)}>{strategy.policy.replaceAll("_", " ")}</button>)}</div>
-    <div><p className="strategy-summary">{summary}</p><span className={`risk${blocked ? " risk--blocked" : ""}`}>{blocked ? "blocked by gaps" : `${selected.counterfactual?.score ?? selected.risk} · hypothetical`}</span></div>
-    <div className="copy-actions"><button type="button" onClick={onCopyAgent}>Copy agent plan</button><button type="button" className="button--quiet" onClick={onCopyMcp}>Copy MCP call</button></div>
-  </section>;
 }
 
 function errorMessage(error: unknown): string {

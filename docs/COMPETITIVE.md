@@ -81,7 +81,7 @@ comparable on that axis.
 | Task-sized context with token budgets | ✅ `orient` + `expand` with handles; budgeted | ❌ different scope | ❌ different scope | ✅ Budgeted context bundles (`orient`-class) |
 | Coverage reporting (unresolved stays *unknown*, not *absent*) | ✅ Explicit coverage gaps; "no recorded gap ≠ completeness" | ⚠️ Extraction gaps exist but not surfaced as first-class agent evidence | ❌ different scope | ⚠️ Coverage gaps not made first-class |
 | Change-mission risk detection | ✅ `scan_risks` deterministic Change Missions (paths, batches, blockers) | ❌ different scope | ❌ different scope | ✅ Decision-memory/decomposition ideas; CGRX implements model-free DAG |
-| Deterministic refactor candidates | ✅ `suggest_refactors` + `get_architecture` futures, `llm_used=false` | ❌ different scope | ❌ different scope | ⚠️ Architecture explanation is optional AI (Ollama/OpenAI) |
+| Deterministic refactor candidates | ✅ `suggest_refactors`, `llm_used=false` | ❌ different scope | ❌ different scope | ⚠️ Architecture explanation is optional AI (Ollama/OpenAI) |
 | Runtime-evidence fusion | ✅ Revision-pinned observed calls merged with static graph; `observe insights` | ❌ different scope | ❌ different scope | ✅ Static/runtime overlays described |
 | SARIF quality gates | ✅ `check_change_gates` / `check_repository_gates` → SARIF 2.1.0 (`crates/cgrx-mcp/src/sarif.rs`) | ✅ Native SARIF output (its core format) | ❌ different scope | ⚠️ Quality-gate documented, but missing coverage not first-class |
 | Framework-aware detection gate | ✅ `check_framework_gates` model-free, snapshot-bound detector for Django/FastAPI/Express with explicit PASS/WARN/FAIL/INCONCLUSIVE (`docs/framework-gates.md`) | ❌ different scope | ❌ different scope | ⚠️ No equivalent framework-packet recognition described |
@@ -92,7 +92,7 @@ comparable on that axis.
 
 **Reading the table honestly.** CGRX wins on the agent-facing, evidence-honest,
 model-free axes: token-budgeted context, first-class coverage gaps,
-deterministic change missions and refactor futures, runtime-evidence fusion, and
+deterministic change missions, similar-function evidence, runtime-evidence fusion, and
 SARIF gates that can never report a silent pass. CodeQL and Sourcegraph win
 decisively on raw language breadth and (for Sourcegraph) on cross-repository
 navigation at scale. Trace MCP shares CGRX's local/agent orientation but routes
@@ -106,8 +106,7 @@ grounded in shipped behavior, not a roadmap promise.
 
 1. **Deterministic, model-free algorithms that report `llm_used=false`.**
    Every planner — `scan_risks` (`change_missions_v1`), `check_change_gates`
-   (`change_quality_gate_v1`), `check_repository_gates`, `suggest_refactors`
-   (`counterfactual_refactor_v1`), `check_framework_gates`
+   (`change_quality_gate_v1`), `check_repository_gates`, `check_framework_gates`
    (`framework_detection_gate_v1`), and `observe insights` (`runtime_priority_v1`)
    — is a pure function over the evidence graph. No LLM, embedding runtime, model
    weights, or external AI API is involved. Compare Trace MCP, whose architecture
@@ -130,7 +129,7 @@ grounded in shipped behavior, not a roadmap promise.
 4. **Revision-pinned snapshots.** The graph is bound to the current Git revision
    and working-tree digest; imports fail closed when exact revision or source
    hashes do not match the active generation (`README.md`, `observe import`).
-   Runtime evidence and refactor futures are all snapshot-bound.
+   Runtime evidence and similar-function results are snapshot-bound.
 
 5. **Runtime-evidence fusion.** Revision-pinned observed calls (the compact
    `cgrx.runtime.v1` NDJSON or OTLP/JSON) merge with the static graph and can be
@@ -225,13 +224,12 @@ with streaming, pagination, and caller-configurable limits.
   retrieval/preparation from budget-dependent packing: `expand` reuses the
   snapshot-bound preparation instead of rerunning retrieval, and live MCP
   sessions keep a bounded per-snapshot preparation cache for repeated `orient`
-  calls when no external semantic reranker is active. `bench orient` measures
+  calls. `bench orient` measures
   full warm orientation and prepared repacking separately. Remaining work:
   reducing first-pass `orient` preparation cost and the full in-memory
   architecture calculation itself on very large monorepos.
 - **Measured today:** `docs/benchmarks/architecture-communities-2026-09-07.md`
-  and `docs/benchmarks/architecture-futures-2026-09-07.md` pin five-project
-  runs; the same harness should be re-run on a large single-repository corpus to
+  pins five-project runs. Rerun the architecture harness on a large single-repository corpus to
   size the streaming work.
 
 ### P3 — Team / shared index server
@@ -256,22 +254,13 @@ index.
 **Goal:** let agents execute the deterministic plans CGRX already produces,
 without introducing an LLM into the loop.
 
-- `suggest_refactors` already emits a snapshot-bound `agent_handoff` with
-  `preserve_entry_points` and an explicit `blocked_by_gaps` flag when coverage,
-  dispatch, truncation, or public-surface uncertainty remains; it "never writes
-  source" (`README.md`).
 - `scan_risks` Change Missions carry exact finding/impact/candidate-test indexes
   and a reproducible handoff, also non-editing.
-- P4 adds a *safe, model-free apply* path: a guarded executor that consumes those
-  handoffs, revalidates the snapshot, refuses any edit that would remove a
-  preserve-listed entry point or cross a `blocked_by_gaps` boundary, and reports
-  `llm_used=false`. The foundation is the existing `blocked_by_gaps` semantics in
-  `suggest_refactors` and the deterministic batches in
-  `crates/cgrx-cli/src/runtime/risks/missions.rs`.
-- **Measured today:** the apply layer should reuse the verification discipline in
-  `docs/benchmarks/change-missions-2026-09-07.md` and
-  `docs/benchmarks/counterfactual-refactor-2026-09-07.md`, extending them with
-  pre/post-apply graph-diff assertions so a blocked apply is provably a no-op.
+- A guarded executor would consume Change Mission handoffs, revalidate the
+  snapshot and stop at coverage blockers before applying a change. The existing
+  batches live in `crates/cgrx-cli/src/runtime/risks/missions.rs`.
+- Use the [Change Missions benchmark](benchmarks/change-missions-2026-09-07.md)
+  as a baseline for checking that a blocked apply leaves the source graph intact.
 
 ---
 

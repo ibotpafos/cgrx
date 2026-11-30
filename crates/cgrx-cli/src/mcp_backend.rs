@@ -217,7 +217,6 @@ impl RuntimeMcpBackend {
         }
         let refresh_us = (started.elapsed().as_micros() as u64).saturating_sub(lock_wait_us);
         drop(publication_guard);
-        self.runtime.schedule_profile(root);
         Ok((lock_wait_us, refresh_us))
     }
 
@@ -246,14 +245,11 @@ impl RuntimeMcpBackend {
         &mut self,
         query: &QueryRequest,
     ) -> Result<(Arc<OrientPreparation>, bool), BackendError> {
-        // The local semantic reranker is an external process whose availability can
-        // change while CGRX stays alive. Keep retrying it on fresh orient calls.
-        let cacheable = env::var_os("CGRX_SEMANTIC_RERANK_SOCKET").is_none();
         let mut cache_query = query.clone();
         cache_query.token_budget = 0;
         let cache_key = canonical_hash(&cache_query)
             .map_err(|error| BackendError::new("cgrx.orient_cache", error.to_string()))?;
-        if cacheable && let Some(prepared) = self.orient_preparations.get(&cache_key).cloned() {
+        if let Some(prepared) = self.orient_preparations.get(&cache_key).cloned() {
             if let Some(index) = self
                 .orient_preparation_order
                 .iter()
@@ -270,17 +266,15 @@ impl RuntimeMcpBackend {
                 .prepare_orient(query)
                 .map_err(runtime_backend_error)?,
         );
-        if cacheable {
-            while self.orient_preparations.len() >= ORIENT_PREPARATION_CACHE_LIMIT {
-                let Some(evicted) = self.orient_preparation_order.pop_front() else {
-                    break;
-                };
-                self.orient_preparations.remove(&evicted);
-            }
-            self.orient_preparations
-                .insert(cache_key, Arc::clone(&prepared));
-            self.orient_preparation_order.push_back(cache_key);
+        while self.orient_preparations.len() >= ORIENT_PREPARATION_CACHE_LIMIT {
+            let Some(evicted) = self.orient_preparation_order.pop_front() else {
+                break;
+            };
+            self.orient_preparations.remove(&evicted);
         }
+        self.orient_preparations
+            .insert(cache_key, Arc::clone(&prepared));
+        self.orient_preparation_order.push_back(cache_key);
         Ok((prepared, false))
     }
 
@@ -337,15 +331,6 @@ impl ToolBackend for RuntimeMcpBackend {
         }
     }
 
-    fn find_examples(&mut self, arguments: Value) -> Result<Value, BackendError> {
-        let root = self.watch_root.as_ref().ok_or_else(|| {
-            BackendError::new(
-                "cgrx.github_examples_unavailable",
-                "managed local repository required",
-            )
-        })?;
-        cgrx_cli::github_examples::find_examples(root, arguments)
-    }
     fn ingest_runtime_evidence(
         &mut self,
         input_path: &str,
@@ -852,34 +837,6 @@ impl ToolBackend for RuntimeMcpBackend {
         let limit = usize_argument(limit, "limit")?;
         self.runtime
             .find_usages_selected_with_evidence(selector, &scope, depth, limit, evidence)
-            .map_err(runtime_backend_error)
-    }
-
-    fn explain_symbol(
-        &mut self,
-        symbol: &str,
-        path: Option<&str>,
-        scope: Value,
-        depth: u8,
-        limit: u32,
-    ) -> Result<Value, BackendError> {
-        self.refresh()?;
-        let scope = graph_scope(&scope)?;
-        self.runtime
-            .explain_symbol(symbol, path, &scope, depth, limit as usize)
-            .map_err(runtime_backend_error)
-    }
-
-    fn detect_dead_code(
-        &mut self,
-        scope: Value,
-        language: Option<&str>,
-        limit: u32,
-    ) -> Result<Value, BackendError> {
-        self.refresh()?;
-        let scope = graph_scope(&scope)?;
-        self.runtime
-            .detect_dead_code(&scope, language, limit as usize)
             .map_err(runtime_backend_error)
     }
 

@@ -75,25 +75,6 @@ fn start_server() -> (TestDirectory, Server) {
     .expect("write source");
     git(repository.path(), &["add", "."]);
     git(repository.path(), &["commit", "-qm", "fixture"]);
-    git(repository.path(), &["checkout", "-qb", "feature"]);
-    fs::write(repository.path().join("feature.rs"), "fn feature() {}\n")
-        .expect("write feature source");
-    fs::write(repository.path().join("large.txt"), "x".repeat(300_000))
-        .expect("write large diff fixture");
-    git(repository.path(), &["add", "."]);
-    git(repository.path(), &["commit", "-qm", "feature commit"]);
-    git(repository.path(), &["checkout", "-q", "main"]);
-    fs::write(
-        repository.path().join("main_only.rs"),
-        "fn main_only() {}\n",
-    )
-    .expect("write main source");
-    git(repository.path(), &["add", "."]);
-    git(repository.path(), &["commit", "-qm", "main commit"]);
-    git(
-        repository.path(),
-        &["merge", "-q", "--no-ff", "feature", "-m", "merge feature"],
-    );
 
     let server = launch_server(repository.path(), repository.path());
     (repository, server)
@@ -221,7 +202,6 @@ fn read_only_api_routes_share_the_current_snapshot() {
         "/api/change-plan?limit=20",
         "/api/architecture?scope=**&package_depth=1&limit=20",
         "/api/snippet?symbol=selected&path=main.rs",
-        "/api/git-history?limit=200",
     ];
     let mut snapshots = Vec::new();
     for path in paths {
@@ -229,6 +209,10 @@ fn read_only_api_routes_share_the_current_snapshot() {
         assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
         let body = response.split_once("\r\n\r\n").expect("HTTP body").1;
         let value: serde_json::Value = serde_json::from_str(body).expect("JSON response");
+        if path.starts_with("/api/architecture?") {
+            assert!(value["packages"].is_array());
+            assert!(value.get("architecture_plan").is_none());
+        }
         snapshots.push(value["snapshot"].clone());
     }
     assert!(snapshots.windows(2).all(|pair| pair[0] == pair[1]));
@@ -254,12 +238,8 @@ fn serves_snapshot_bound_change_missions() {
 }
 
 #[test]
-fn serves_runtime_overlay_asset_and_validates_evidence_selector() {
+fn validates_runtime_overlay_evidence_selector() {
     let (_repository, server) = start_server();
-    let asset = request(&server, "GET", "/assets/runtime-evidence.js", false);
-    assert!(asset.starts_with("HTTP/1.1 200"), "{asset}");
-    assert!(asset.contains("text/javascript"), "{asset}");
-
     let observed = request(
         &server,
         "GET",
@@ -280,125 +260,12 @@ fn serves_runtime_overlay_asset_and_validates_evidence_selector() {
 }
 
 #[test]
-fn serves_bounded_git_history_in_web_git_graph_protocol_shape() {
-    let (_repository, server) = start_server();
-    let response = request(&server, "GET", "/api/git-history?limit=10", true);
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    let body = response.split_once("\r\n\r\n").expect("HTTP body").1;
-    let value: serde_json::Value = serde_json::from_str(body).expect("JSON response");
-    let commit = &value["commits"][0];
-    assert_eq!(commit["message"], "merge feature");
-    assert_eq!(commit["kind"], "commit");
-    assert_eq!(commit["oid"].as_str().expect("oid").len(), 40);
-    assert!(commit["parents"].is_array());
-    assert_eq!(commit["parents"].as_array().expect("parents").len(), 2);
-    assert_eq!(commit["author"]["name"], "CGRX Test");
-    assert_eq!(value["head"], commit["oid"]);
-    assert_eq!(value["hasMore"], false);
-    assert_eq!(value["repositoryId"], "local");
-    assert!(
-        value["refs"]
-            .as_array()
-            .is_some_and(|refs| !refs.is_empty())
-    );
-
-    let bounded = request(&server, "GET", "/api/git-history?limit=1", true);
-    let bounded_body = bounded.split_once("\r\n\r\n").expect("HTTP body").1;
-    let bounded_value: serde_json::Value =
-        serde_json::from_str(bounded_body).expect("JSON response");
-    assert_eq!(
-        bounded_value["commits"].as_array().expect("commits").len(),
-        1
-    );
-    assert_eq!(bounded_value["hasMore"], true);
-    assert_eq!(bounded_value["cursor"], "1");
-
-    let selected_ref = request(
-        &server,
-        "GET",
-        "/api/git-history?limit=10&ref=feature",
-        true,
-    );
-    let selected_ref_body = selected_ref.split_once("\r\n\r\n").expect("HTTP body").1;
-    let selected_ref_value: serde_json::Value =
-        serde_json::from_str(selected_ref_body).expect("selected ref JSON");
-    assert_eq!(
-        selected_ref_value["commits"][0]["message"],
-        "feature commit"
-    );
-
-    let invalid = request(&server, "GET", "/api/git-history?limit=501", true);
-    assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
-    assert!(invalid.contains("cgrx.invalid_arguments"), "{invalid}");
-}
-
-#[test]
-fn serves_lazy_commit_details_and_bounded_file_diff() {
-    let (_repository, server) = start_server();
-    let history = request(&server, "GET", "/api/git-history?limit=10", true);
-    let history_body = history.split_once("\r\n\r\n").expect("HTTP body").1;
-    let history_value: serde_json::Value =
-        serde_json::from_str(history_body).expect("history JSON");
-    let head = history_value["commits"][0]["oid"]
-        .as_str()
-        .expect("head oid");
-    let base = history_value["commits"][0]["parents"][0]
-        .as_str()
-        .expect("first parent");
-
-    let details = request(&server, "GET", &format!("/api/git-commit?oid={head}"), true);
-    assert!(details.starts_with("HTTP/1.1 200"), "{details}");
-    let details_body = details.split_once("\r\n\r\n").expect("HTTP body").1;
-    let details_value: serde_json::Value =
-        serde_json::from_str(details_body).expect("details JSON");
-    assert_eq!(details_value["commit"]["oid"], head);
-    assert_eq!(details_value["body"], "merge feature\n");
-    assert!(details_value["changes"].as_array().is_some_and(|changes| {
-        changes
-            .iter()
-            .any(|change| change["path"] == "feature.rs" && change["kind"] == "add")
-    }));
-
-    let diff = request(
-        &server,
-        "GET",
-        &format!("/api/git-diff?base={base}&head={head}&path=feature.rs&context=2"),
-        true,
-    );
-    assert!(diff.starts_with("HTTP/1.1 200"), "{diff}");
-    let diff_body = diff.split_once("\r\n\r\n").expect("HTTP body").1;
-    let diff_value: serde_json::Value = serde_json::from_str(diff_body).expect("diff JSON");
-    assert!(
-        diff_value["patch"]
-            .as_str()
-            .is_some_and(|patch| patch.contains("+fn feature() {}"))
-    );
-    assert_eq!(diff_value["truncated"], false);
-
-    let large_diff = request(
-        &server,
-        "GET",
-        &format!("/api/git-diff?base={base}&head={head}&path=large.txt"),
-        true,
-    );
-    assert!(large_diff.starts_with("HTTP/1.1 200"), "{large_diff}");
-    let large_body = large_diff.split_once("\r\n\r\n").expect("HTTP body").1;
-    let large_value: serde_json::Value = serde_json::from_str(large_body).expect("large JSON");
-    assert_eq!(large_value["truncated"], true);
-    assert!(
-        large_value["patch"]
-            .as_str()
-            .is_some_and(|patch| patch.ends_with("… output truncated by CGRX …\n"))
-    );
-
-    let invalid = request(
-        &server,
-        "GET",
-        &format!("/api/git-diff?base={base}&head={head}&path=../feature.rs"),
-        true,
-    );
-    assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
-    assert!(invalid.contains("cgrx.invalid_path"), "{invalid}");
+fn retired_git_endpoints_return_not_found() {
+    let (_repo, server) = start_server();
+    for path in ["/api/git-history", "/api/git-commit", "/api/git-diff"] {
+        let response = request(&server, "GET", path, true);
+        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+    }
 }
 
 #[test]
@@ -438,27 +305,16 @@ fn serves_embedded_assets_with_security_headers() {
     for (path, content_type, marker) in [
         ("/", "text/html", "id=\"root\""),
         ("/assets/styles.css", "text/css", "--surface"),
-        ("/assets/layout.js", "text/javascript", "layoutGraph"),
         ("/assets/layout-worker.js", "text/javascript", "postMessage"),
         (
-            "/assets/state.js",
+            "/assets/topology-worker.js",
             "text/javascript",
-            "projectArchitectureFuture",
-        ),
-        (
-            "/assets/git-history.js",
-            "text/javascript",
-            "pageForGitGraph",
-        ),
-        (
-            "/assets/vendor/web-git-graph.js",
-            "text/javascript",
-            "web-git-graph",
+            "postMessage",
         ),
         (
             "/assets/app.js",
             "text/javascript",
-            "Three-dimensional repository dependency map",
+            "Repository dependency graph",
         ),
     ] {
         let response = request(&server, "GET", path, false);
@@ -472,6 +328,20 @@ fn serves_embedded_assets_with_security_headers() {
             "{path}: {response}"
         );
         assert!(response.contains(marker), "{path}: {response}");
+    }
+    for path in [
+        "/assets/project-three.js",
+        "/assets/layout.js",
+        "/assets/state.js",
+        "/assets/git-history.js",
+        "/assets/runtime-evidence.js",
+        "/assets/vendor/web-git-graph.js",
+    ] {
+        let response = request(&server, "GET", path, false);
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "{path} is still served"
+        );
     }
 }
 

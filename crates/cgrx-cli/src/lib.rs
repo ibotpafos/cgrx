@@ -2,7 +2,6 @@
 
 mod cargo_roots;
 pub mod file_watcher;
-pub mod github_examples;
 
 pub use file_watcher::{FileWatcher, FileWatcherEvent, NotifyWatcher};
 mod intent;
@@ -13,7 +12,7 @@ pub use runtime::{
     GraphDirection, GraphPublication, GraphSnapshot, GraphViewRequest, ImportRuntimeEvidenceReport,
     IndexReport, MemorySnapshotReader, OrientPreparation, OrientReport, RiskBaseline, Runtime,
     RuntimeConfig, RuntimeError, RuntimeEvidenceFormat, RuntimeInsight, RuntimeInsightsReport,
-    SemanticRerankReport, TestCaseResult, TestOutcome, TestRunRecord,
+    TestCaseResult, TestOutcome, TestRunRecord,
 };
 
 /// Git executable used by all runtime subprocesses.

@@ -11,10 +11,6 @@ use std::{
     path::Path,
 };
 mod continuous;
-mod fast_anything;
-mod profile_jobs;
-mod project_checks;
-mod verification;
 pub use continuous::QualityWorker;
 const VERSION: &str = "quality-index-v3";
 fn error(code: &'static str, message: &str) -> RuntimeError {
@@ -95,6 +91,7 @@ impl Runtime {
                         && c["finding_id"].is_string()
                         && c["content_fingerprint"].is_string()
                         && c["evidence"].is_object()
+                        && c["evidence"].get("strategies").is_none()
                         && matches!(
                             c["kind"].as_str(),
                             Some("hardcode" | "duplicate" | "dead_code")
@@ -238,8 +235,8 @@ impl Runtime {
                 .collect::<Vec<_>>();
             add(
                 "duplicate",
-                c["projection"]["id"].to_string(),
-                json!({"left":c["left"],"right":c["right"],"similarity":c["similarity"],"strategies":c["strategies"]}),
+                c["id"].to_string(),
+                json!({"left":c["left"],"right":c["right"],"similarity":c["similarity"],"shared_callees":c["shared_callees"],"incoming_calls":c["incoming_calls"]}),
                 ids,
                 c["similarity"]["total"].as_u64().unwrap_or(760) as u16,
             );
@@ -553,7 +550,7 @@ impl Runtime {
             return Err(error("cgrx.invalid_arguments", "kind must be a string"));
         }
         if operation == "get_quality_index_status" {
-            return self.quality_worker_status(root);
+            return self.quality_worker_status();
         }
         if args.get("status").is_some_and(|v| !v.is_string())
             || ["include_resolved", "include_inactive"]
@@ -654,126 +651,11 @@ impl Runtime {
         if operation == "update_quality_candidate_status" {
             return self.quality_update_state(c, &args);
         }
-        if operation == "get_candidate_details" {
-            return Ok(
-                json!({"snapshot":index["snapshot"],"candidate":c,"partial":index["partial"],"scan_gaps":index["scan_gaps"]}),
-            );
-        }
-        if operation != "prepare_candidate_patch" {
+        if operation != "get_candidate_details" {
             return Err(error("cgrx.invalid_arguments", "unknown quality operation"));
         }
-        let blocked = |reason: &str| {
-            Ok(
-                json!({"snapshot":index["snapshot"],"candidate_id":id,"status":"blocked","reason":reason,"diff":null,"source_modified":false}),
-            )
-        };
-        if c["kind"] != "hardcode" {
-            return blocked(
-                "MVP will not delete unproven dead code or consolidate similar functions automatically; review graph evidence and design a semantics-preserving change.",
-            );
-        }
-        let e = &c["evidence"];
-        if e["sensitive"] == true {
-            return blocked(
-                "Credential candidates require rotation and an explicit configuration contract; secret values are never included in patches.",
-            );
-        }
-        let path = e["path"].as_str().unwrap();
-        let source = read_source(root, path)?;
-        if hash(source.as_bytes()) != e["source_hash"] {
-            return Err(error(
-                "cgrx.quality_stale_source",
-                "source changed; list candidates again",
-            ));
-        }
-        // Python module placement has docstring/future-import constraints. Keep this first safe patch subset narrow.
-        if e["language"] != "typescript" {
-            return blocked(
-                "Automatic patch MVP supports TypeScript endpoint/path literal extraction only.",
-            );
-        }
-        if source.contains("@ts-")
-            || source.contains("@jsx")
-            || source.lines().any(|l| l.trim_start().starts_with("///"))
-            || source.contains("use asm")
-            || source.starts_with("#!")
-            || source.contains("use strict")
-            || source.contains("use client")
-            || source.contains("use server")
-            || source.starts_with('\u{feff}')
-        {
-            return blocked("Module directives require manual insertion planning.");
-        }
-        let start = e["span"]["start"].as_u64().unwrap() as usize;
-        let end = e["span"]["end"].as_u64().unwrap() as usize;
-        let literal = source
-            .get(start..end)
-            .ok_or_else(|| error("cgrx.quality_stale_source", "invalid source span"))?;
-        let name = format!(
-            "CGRX_QUALITY_{}",
-            id.trim_start_matches("quality1.").to_ascii_uppercase()
-        );
-        if source.contains(&name) {
-            return blocked("Generated constant name already exists.");
-        }
-        if literal.contains('\n') {
-            return blocked("Multiline literal extraction requires manual review.");
-        }
-        if cgrx_languages::hardcode_sites("typescript", &source)
-            .unwrap_or_default()
-            .iter()
-            .any(|s| s.sensitive)
-        {
-            return blocked(
-                "File contains credential candidates; patch output is withheld to prevent secret disclosure.",
-            );
-        }
-        let changed = format!(
-            "const {name} = {literal};\n{}{}{}",
-            &source[..start],
-            name,
-            &source[end..]
-        );
-        let mut diff = similar::TextDiff::from_lines(source.as_str(), changed.as_str())
-            .unified_diff()
-            .context_radius(1)
-            .header(&format!("a/{path}"), &format!("b/{path}"))
-            .to_string();
-        if diff.len() > 16384 {
-            return blocked("Diff exceeds patch output budget.");
-        }
-        let run_checks = match args.get("run_project_checks") {
-            None | Some(Value::Bool(false)) => false,
-            Some(Value::Bool(true)) => true,
-            _ => {
-                return Err(error(
-                    "cgrx.invalid_arguments",
-                    "run_project_checks must be boolean",
-                ));
-            }
-        };
-        let mut patch_verification = if run_checks {
-            project_checks::verify(root, path, &source, &changed, &diff)
-        } else {
-            verification::verify(path, &source, &changed, &diff)
-        };
-        if let Some(formatted) = patch_verification
-            .get("formatted_diff")
-            .and_then(Value::as_str)
-        {
-            diff = formatted.to_owned();
-        }
-        if let Some(object) = patch_verification.as_object_mut() {
-            object.remove("formatted_diff");
-        }
-        if read_source(root, path)? != source {
-            return Err(error(
-                "cgrx.quality_stale_source",
-                "source changed during verification; list candidates again",
-            ));
-        }
         Ok(
-            json!({"patch_verification":patch_verification,"snapshot":index["snapshot"],"candidate_id":id,"status":"prepared","diff":diff,"precondition":{"path":path,"blake3":e["source_hash"]},"source_modified":false,"requires_review":true,"verification":["Apply only if precondition source hash still matches","Run project typecheck and tests before merging"],"limitations":"Literal extraction only; this is not external configuration or credential remediation."}),
+            json!({"snapshot":index["snapshot"],"candidate":c,"partial":index["partial"],"scan_gaps":index["scan_gaps"]}),
         )
     }
 }

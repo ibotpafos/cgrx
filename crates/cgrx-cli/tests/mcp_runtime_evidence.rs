@@ -67,7 +67,9 @@ fn multi_repo_mcp_imports_and_traces_observed_calls_without_inline_payloads() {
         .join("\n")
         + "\n";
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-        .args(["serve", "--multi-repo"])
+        .args(["serve", "--multi-repo", "--toolset", "full"])
+        .env_remove("CGRX_TOOLSET")
+        .env_remove("CGRX_PAPR_SOCKET")
         .env("CGRX_RESPONSE_PROFILE", "full")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -93,7 +95,7 @@ fn multi_repo_mcp_imports_and_traces_observed_calls_without_inline_payloads() {
         .collect::<Vec<_>>();
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        31
+        26
     );
     let ingest = responses[2].pointer("/result/structuredContent").unwrap();
     assert_eq!(ingest["accepted"], 1);

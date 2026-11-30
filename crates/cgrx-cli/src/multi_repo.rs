@@ -153,10 +153,7 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
         std::env::var("CGRX_RESPONSE_PROFILE").ok().as_deref(),
         response_profile_arg,
     );
-    let toolset = resolve_toolset(
-        std::env::var("CGRX_TOOLSET").ok().as_deref(),
-        Some(toolset_arg.unwrap_or("full")),
-    );
+    let toolset = resolve_toolset(std::env::var("CGRX_TOOLSET").ok().as_deref(), toolset_arg);
     let mut router = Router::new(max_repos, response_profile, toolset);
     router.limits = limits;
     cgrx_store::configure_memory_model_worker(std::env::current_exe().map_err(|e| e.to_string())?)
@@ -377,7 +374,7 @@ impl Router {
         if request.method == "tools/list" {
             let mut schema: Vec<_> = tool_schema()
                 .iter()
-                .filter(|tool| self.toolset.allows(tool["name"].as_str().unwrap()))
+                .filter(|tool| self.transport.allows_tool(tool["name"].as_str().unwrap()))
                 .cloned()
                 .collect();
             for tool in &mut schema {
@@ -407,7 +404,7 @@ impl Router {
         let id = request.id.clone().unwrap();
         // Reject invalid memory input without loading a graph, queuing behind
         // inference work, or starting any repository mutation.
-        let validation = if !is_public_tool(&name) || !self.toolset.allows(&name) {
+        let validation = if !is_public_tool(&name) || !self.transport.allows_tool(&name) {
             Err(error("cgrx.tool_not_found", "unknown or disabled tool"))
         } else {
             cgrx_mcp::validate_memory_arguments(&name, &request.params["arguments"])
@@ -533,20 +530,6 @@ impl Router {
             .clock
             .checked_add(1)
             .ok_or_else(|| error("cgrx.repository_unavailable", "session counter exhausted"))?;
-        if name == "find_examples" {
-            validate_root(&root)?;
-            let report = cgrx_cli::github_examples::find_examples(&root, json!(args))
-                .map_err(JsonRpcError::from)?;
-            let content = if self.response_profile == ResponseProfile::StructuredOnly {
-                json!([])
-            } else {
-                json!([{"type":"text","text":report.to_string()}])
-            };
-            return Ok(json!({"jsonrpc":"2.0","id":request.id,"result":{
-                "content":content,
-                "structuredContent":report
-            }}));
-        }
         if !self.entries.contains_key(&root) {
             validate_root(&root)?;
             // Open before eviction: a failed load must not destroy usable entries.
@@ -556,10 +539,7 @@ impl Router {
                     "managed index path unavailable",
                 )
             })?;
-            if name == "memory_recall"
-                && exact_task_recall(&args)
-                && std::env::var_os("CGRX_FAST_ANYTHING_CONFIG").is_none()
-            {
+            if name == "memory_recall" && exact_task_recall(&args) {
                 let frame = json!({"jsonrpc":"2.0","id":request.id,
                     "method":"tools/call","params":{"name":name,"arguments":args}});
                 if let Some(mut reply) =
