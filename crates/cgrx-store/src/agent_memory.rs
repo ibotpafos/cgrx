@@ -1163,6 +1163,16 @@ impl MemoryStore {
                     detach_sketch_before_replay(&snapshot.0)?;
                 }
                 let mut memory = open(&snapshot.0).map_err(memvid_backend_error)?;
+                if pending_wal {
+                    // Memvid can retain stale frame bounds in the handle that replayed the WAL.
+                    drop(memory);
+                    if agent_journal_pending(&snapshot.0)? {
+                        return Err(invalid_data(
+                            "recovered memory still has pending journal entries",
+                        ));
+                    }
+                    memory = Memvid::open(&snapshot.0).map_err(memvid_backend_error)?;
+                }
                 let versions = read_versions(&mut memory)?;
                 let inventory = storage_inventory(&mut memory)?;
                 if pending_wal {
@@ -3557,6 +3567,35 @@ mod tests {
     #[test]
     fn replay_pending_write_rebuilds_an_overwritten_sketch() {
         assert_pending_replay(true);
+    }
+
+    #[test]
+    fn journal_replay_reopens_frame_bounds_before_reading_history() {
+        let f = Fixture::new();
+        let lock = acquire_writer_lock(&f.root).unwrap();
+        let path = f.store.agent_path();
+        // Captured from the synthetic fork test with contention starting in round 15.
+        // Checkpoint 76 has 20 active versions and one pending record.
+        let fixture = include_bytes!("../tests/fixtures/pending-replay-145.mv2.zst");
+        fs::write(&path, zstd::decode_all(&fixture[..]).unwrap()).unwrap();
+        assert!(agent_journal_pending(&path).unwrap());
+        let mut before = Memvid::open_read_only(&path).unwrap();
+        let expected = read_versions(&mut before).unwrap();
+        assert_eq!(expected.len(), 20);
+        drop(before);
+
+        assert!(
+            f.store
+                .recover_agent_journal(None, |path| Memvid::open(path))
+                .unwrap()
+        );
+        let mut reopened = Memvid::open_read_only(&path).unwrap();
+        let history = read_versions(&mut reopened).unwrap();
+        assert_eq!(history.len(), 21);
+        assert_eq!(history[..20], expected);
+        assert_eq!(history[20].1.decision.fact, "Observed outcome 15");
+        assert!(!agent_journal_pending(&path).unwrap());
+        drop(lock);
     }
 
     fn assert_pending_replay(damage_sketch: bool) {
