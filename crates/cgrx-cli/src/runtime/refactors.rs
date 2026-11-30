@@ -1,5 +1,3 @@
-mod strategies;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1523,15 +1521,11 @@ impl Runtime {
         let mut coverage_gaps = coverage_gap_page(&coverage, 0, 20);
         coverage_gaps.extend(gaps.iter().map(|code| json!({"code":code})));
         let coverage_gap_count = index_gap_count + gaps.len();
-        for candidate in &mut values {
-            candidate["strategies"] =
-                strategies::derive(candidate, self.snapshot(), &coverage_gaps, partial).into();
-        }
 
         Ok(json!({
             "snapshot":self.snapshot(),
             "kind":"refactor_candidates",
-            "status":"hypothetical",
+            "status":"review_required",
             "candidates":values,
             "total":total,
             "truncated":total > limit,
@@ -1544,7 +1538,6 @@ impl Runtime {
             "similarity_index":self.similarity_background.status_json(self.snapshot(), index_used),
             "limitations":[
                 "Candidates require review; structural similarity is not proof that code should be merged.",
-                "Projections are hypothetical and never mutate source or the stored graph.",
                 "Empty results apply only to the inspected scope, language, threshold, and budgets."
             ]
         }))
@@ -1646,15 +1639,9 @@ fn candidate_json(
         (Some(left), Some(right)) => left.intersection(right).copied().collect::<Vec<_>>(),
         _ => Vec::new(),
     };
-    let projection_id = projection_id(snapshot, left.node_id, right.node_id);
-    let helper = json!({
-        "id":format!("virtual:{projection_id}:helper"),
-        "symbol":format!("shared_{}_{}", left.qualified_name, right.qualified_name),
-        "status":"hypothetical"
-    });
+    let id = candidate_id(snapshot, left.node_id, right.node_id);
 
     let mut evidence_truncated = false;
-    let mut included_shared = Vec::new();
     let mut shared_callees = Vec::new();
     for (relation, target) in &shared {
         let Some(target_document) = syntax_document(stored, *target) else {
@@ -1673,7 +1660,6 @@ fn candidate_json(
             evidence_truncated = true;
             continue;
         }
-        included_shared.push((*relation, *target));
         shared_callees.push(json!({
             "relation":relation,
             "target":node_json(target_document),
@@ -1682,7 +1668,7 @@ fn candidate_json(
         }));
     }
 
-    let mut preserve = Vec::new();
+    let mut incoming_calls = Vec::new();
     for arc in definitive
         .iter()
         .filter(|arc| arc.target == left.node_id || arc.target == right.node_id)
@@ -1692,47 +1678,13 @@ fn candidate_json(
             continue;
         }
         if let Some(value) = edge_json(arc, stored) {
-            preserve.push(value);
+            incoming_calls.push(value);
         }
     }
-    let add = [left, right]
-        .into_iter()
-        .map(|document| {
-            json!({
-                "relation":"CALLS",
-                "source":node_json(document),
-                "target":helper,
-                "confidence":"hypothetical"
-            })
-        })
-        .collect::<Vec<_>>();
-    let move_to_helper = included_shared
-        .iter()
-        .filter_map(|(relation, target)| {
-            syntax_document(stored, *target).map(|target_document| {
-                json!({
-                    "relation":relation,
-                    "from":[node_json(left),node_json(right)],
-                    "source":helper,
-                    "target":node_json(target_document),
-                    "confidence":"hypothetical"
-                })
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let projection = json!({
-        "id":projection_id,
-        "status":"hypothetical",
-        "helper":helper,
-        "preserve":preserve,
-        "add":add,
-        "move_to_helper":move_to_helper,
-        "remove":[]
-    });
     (
         json!({
-            "kind":"extract_shared_helper",
+            "kind":"similar_functions",
+            "id":id,
             "confidence":"candidate",
             "language":candidate.language,
             "left":node_json(left),
@@ -1745,7 +1697,7 @@ fn candidate_json(
                 "total":candidate.similarity.total
             },
             "shared_callees":shared_callees,
-            "projection":projection
+            "incoming_calls":incoming_calls
         }),
         evidence_truncated,
     )
@@ -1781,7 +1733,7 @@ fn edge_json(arc: &StoredArc, stored: &StoredIndex) -> Option<Value> {
     }))
 }
 
-fn projection_id(
+fn candidate_id(
     snapshot: &cgrx_core::RepoSnapshot,
     left_node_id: u64,
     right_node_id: u64,

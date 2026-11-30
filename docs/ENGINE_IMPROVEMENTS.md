@@ -152,21 +152,15 @@
 
 **Success criteria**: No truncation for results < 10000 items.
 
-### 4.2 explain_symbol Enhancement
-**Problem**: explain_symbol doesn't include source code.
+### 4.2 Symbol evidence
 
-**Solution**:
-1. Include source code in explain_symbol
-2. Add syntax highlighting hints
-3. Add related symbols
-4. Add documentation comments
-
-**Success criteria**: explain_symbol returns complete context.
+Use `get_code_snippet`, `trace_path` and `find_usages` to inspect a
+definition and its relationships. See [tool presets](tool-presets.md#migrate-retired-commands).
 
 ### 4.3 Dead Code Detection ✅ DONE
 **Problem**: No way to find unused code.
 
-**Solution**: New `detect_dead_code` MCP tool (22nd tool). Finds symbols with zero incoming CALLS arcs.
+**Original implementation**: A static incoming-call scan. For current dead-code triage, use `list_quality_candidates` with `kind: "dead_code"`.
 
 **Result**: Found 1649 dead symbols in CGRX codebase with language filtering support.
 
@@ -238,7 +232,7 @@
 | 1 | Graph Accuracy | Fix edges.seg, improve edge resolution, fix FST | ✅ |
 | 2 | Performance | Compress storage (59MB→2.6MB), parallel indexing | ✅ |
 | 3 | Code Quality | Decompose runtime.rs (6738→5902 lines), helpers, extraction | ✅ |
-| 4 | New Features | explain_symbol, dead code detection (22 tools) | ✅ |
+| 4 | New Features | Symbol evidence and dead-code candidates | ✅ |
 | 5 | Standards | LSP, SARIF (✅), SCIP compatibility | ✅ |
 
 ## Resources

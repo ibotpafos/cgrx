@@ -302,7 +302,7 @@ fn calls_scope(path: &str) -> Scope {
 }
 
 #[test]
-fn suggest_refactors_projects_shared_helper_for_every_supported_extension() {
+fn suggest_refactors_keeps_similarity_evidence_for_every_supported_extension() {
     let repository = refactor_repository();
     let state = TestDirectory::new("refactor-candidates-state");
     Runtime::index(repository.path(), state.path()).expect("index repository");
@@ -331,7 +331,7 @@ fn suggest_refactors_projects_shared_helper_for_every_supported_extension() {
                 "{path}: inspected pair telemetry must include rejected pairs: {result}"
             );
         }
-        assert_eq!(result["candidates"][0]["kind"], "extract_shared_helper");
+        assert_eq!(result["candidates"][0]["kind"], "similar_functions");
         assert_eq!(result["candidates"][0]["confidence"], "candidate");
         assert_eq!(result["candidates"][0]["language"], language);
         assert_eq!(
@@ -342,20 +342,11 @@ fn suggest_refactors_projects_shared_helper_for_every_supported_extension() {
             result["candidates"][0]["shared_callees"][0]["confidence"],
             "PROVEN"
         );
-        assert_eq!(
-            result["candidates"][0]["projection"]["status"],
-            "hypothetical"
-        );
-        assert_eq!(
-            result["candidates"][0]["projection"]["remove"],
-            serde_json::json!([])
-        );
-        assert_eq!(
-            result["candidates"][0]["projection"]["add"]
-                .as_array()
+        assert!(
+            result["candidates"][0]["id"]
+                .as_str()
                 .unwrap()
-                .len(),
-            2
+                .starts_with("refactor1.")
         );
         assert_eq!(
             result,
@@ -4696,27 +4687,4 @@ fn reindex_after_new_commit_rebuilds_for_the_new_snapshot() {
     let second = Runtime::index(repository.path(), state.path()).unwrap();
     assert_ne!(second.snapshot, first.snapshot);
     assert_eq!(second.indexed_files, first.indexed_files);
-}
-
-#[test]
-fn dead_code_keeps_outgoing_counts_before_truncation() {
-    let repo = repository_with_file(
-        "dead-code-edges",
-        "main.py",
-        b"def leaf_a():\n    return 1\n\ndef leaf_b():\n    return 2\n\ndef fan():\n    return leaf_a() + leaf_b()\n\ndef solo():\n    return 3\n",
-    );
-    let state = TestDirectory::new("dead-code-edges-state");
-    Runtime::index(repo.path(), state.path()).unwrap();
-    let runtime = Runtime::open(state.path()).unwrap();
-    let scope = Scope {
-        include: vec!["**".into()],
-        exclude: vec![],
-        relation_kinds: vec![RelationKind::Calls],
-        max_depth: 1,
-    };
-    let result = runtime.detect_dead_code(&scope, Some("python"), 1).unwrap();
-    assert_eq!(result["total"], 2);
-    assert_eq!(result["truncated"], true);
-    assert_eq!(result["dead_symbols"][0]["symbol"], "fan");
-    assert_eq!(result["dead_symbols"][0]["outgoing_calls"], 2);
 }

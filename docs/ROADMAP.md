@@ -85,7 +85,6 @@ CGRX должен стать **незаменимым инструментом**
 
 | Инструмент | Описание |
 |------------|----------|
-| `explain_symbol` | Объяснение что делает функция (LLM-free) |
 | `suggest_tests` | Предложение тест cases на основе usage patterns |
 | `find_similar_patterns` | Поиск похожих паттернов в кодовой базе |
 | `dependency_graph` | Визуализация зависимостей между модулями |
@@ -146,7 +145,6 @@ CGRX должен стать **незаменимым инструментом**
 - Source code reference
 - Call graph path
 - Test coverage data
-- Git history
 
 ### 2. Deterministic
 Одинаковый input = одинаковый output:
@@ -180,13 +178,11 @@ CGRX должен стать **незаменимым инструментом**
 - ✅ Scala поддержка (13-й язык)
 - ✅ Elixir поддержка (14-й язык)
 - ✅ Fuzzy matching в search_graph (Levenshtein distance)
-- ✅ explain_symbol инструмент (21-й MCP инструмент)
 - ✅ Настройка DSH интеграции
 
 ### Эта неделя
 1. Добавить C#, Ruby, PHP
 2. Реализовать streaming для orient
-3. Добавить explain_symbol инструмент
 
 ### Этот месяц
 1. 10+ языков

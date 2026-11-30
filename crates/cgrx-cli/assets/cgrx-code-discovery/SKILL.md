@@ -163,6 +163,8 @@ server for the same repository.
 
 ## Required quality patch gate
 
+Quality triage and change verification tools require the `full` toolset.
+
 For a quality candidate, call prepare_candidate_patch(repo, candidate_id,
 run_project_checks=true) before applying anything. Require
 patch_verification.status=project_checks_passed, all three stages passed on BOTH

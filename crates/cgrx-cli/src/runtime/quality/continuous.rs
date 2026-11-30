@@ -222,7 +222,7 @@ impl Runtime {
             swift_compiler: Default::default(),
         }
     }
-    pub(super) fn quality_worker_status(&self, root: &Path) -> Result<Value, RuntimeError> {
+    pub(super) fn quality_worker_status(&self) -> Result<Value, RuntimeError> {
         let mut status = fs::read(self.state_root.join("quality-worker-status.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -232,11 +232,6 @@ impl Runtime {
                 && status["coverage_key"] == self.quality_coverage_key()
         );
         status["requested_snapshot"] = json!(self.snapshot());
-        if let Some(performance) =
-            super::profile_jobs::status(root, &self.state_root, &self.snapshot().repo_revision)
-        {
-            status["performance"] = performance;
-        }
         Ok(status)
     }
     pub(super) fn quality_states(&self) -> Result<Value, RuntimeError> {

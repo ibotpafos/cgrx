@@ -1,5 +1,5 @@
 export type GraphId = string | number;
-export type Mode = "project" | "current" | "architecture" | "changes" | "preview" | "compare" | "history";
+export type Mode = "project" | "current" | "architecture" | "changes";
 
 export interface Snapshot {
   repo_revision: string;
@@ -204,48 +204,11 @@ export interface GraphLayout {
   containers: LayoutContainer[];
 }
 
-export interface Strategy {
-  strategy_id: string;
-  policy: string;
-  status?: string;
-  recommended?: boolean;
-  summary?: string;
-  risk?: string | number;
-  counterfactual?: {
-    reasons?: string[];
-    score?: string | number;
-  };
-  predicted_graph?: unknown;
-  graph_delta?: unknown;
-  verification?: unknown;
-  agent_handoff?: unknown;
-  [key: string]: unknown;
-}
-
-export interface ArchitectureIssue {
-  issue_id: string;
-  kind: string;
-  packages?: string[];
-  selected_boundary?: {
-    source?: string;
-    target?: string;
-    edges?: number;
-  };
-  symbol?: {
-    symbol?: string;
-    path?: string;
-    fan_in?: number;
-  };
-  strategies: Strategy[];
-  [key: string]: unknown;
-}
-
 export interface RefactorCandidate {
   language: string;
   left: RepresentativeNode;
   right: RepresentativeNode;
   similarity: { total: number };
-  strategies: Strategy[];
   [key: string]: unknown;
 }
 

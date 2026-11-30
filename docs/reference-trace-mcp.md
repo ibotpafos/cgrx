@@ -33,9 +33,8 @@ evidence.
 
 Trace's graph and quality-gate ideas also informed `suggest_refactors`. CGRX
 uses its already-live graph to combine normalized callable-body similarity with
-definitive outgoing relationships, then shows a snapshot-bound hypothetical
-extract-helper delta. It preserves both entry points, never writes source, and
-keeps candidates separate from proven graph facts.
+definitive relationships into a snapshot-bound list of similar-function pairs.
+Each pair includes proven incoming links and shared callees.
 
 ## Transfer matrix
 
@@ -53,7 +52,6 @@ existing contracts before adding another always-visible tool.
 | Per-shape output encoding | Compact tabular model-visible rows already coexist with full structured JSON | Keep tool-specific shaping; do not adopt TOON globally because Trace measured regressions for nested rows. |
 | Minimal/standard/full tool presets | CGRX exposes 15 focused tools rather than a framework-dependent catalog | Keep the small default surface; add a preset only when optional tools justify its fixed cost. |
 | Budgeted context bundles and project maps | `orient` + revision-bound `expand` return bounded task context; `get_architecture` adds packages, proven boundaries, hotspots, package cycles, package communities and symbol communities | Architecture now reports deterministic weighted-modularity clusters at package and symbol granularity, including representative symbols, binding packages, edge types, modularity, cohesion and unclustered counts. |
-| Read-only history drill-down | The graph explorer embeds a Git lane view | Commit bodies and changed-file metadata now load on demand; selecting a file requests only its bounded patch. History, file count and patch bytes have independent limits. |
 | Framework-aware routes, ORM links, DI, and tests | CGRX proves conservative `CALLS` for TypeScript/TSX, Go, Java, Python, and Rust, with deeper language-specific proof where available | Build framework packs only with frozen positive/negative relation fixtures; do not count symbol-only extraction as relationship support. |
 | Calibrated quality gates | `check_change_gates` covers working-tree evidence; `check_repository_gates` covers package cycles, package fan-out, symbol fan-in, unresolved local dependencies and graph coverage with explicit `PASS` / `WARN` / `FAIL` / `INCONCLUSIVE` results | Unlike Trace's documented gate, both CGRX gates make missing coverage first-class and partial evidence can never become a clean pass. Cyclomatic complexity, security and smell policies remain separate work. |
 | Agent task decomposition | `scan_risks` groups findings, impacts and candidate tests into snapshot-bound Change Missions, derives path-conflict dependencies and exposes deterministic parallel batches | Adopted as a model-free execution DAG. Coverage gaps block only affected missions, and the exact handoff stays in the compact response. |
@@ -62,7 +60,7 @@ existing contracts before adding another always-visible tool.
 | Multi-project daemon LRU/TTL and measured RSS attribution | Current work targets explicit repo-scoped runtimes | Measure resident cost per loaded project before introducing a daemon cache or eviction policy. |
 | Automated client hooks and prompt rewrites | Repository instructions already route discovery through CGRX | Do not patch client prompts from the core binary; keep setup changes explicit and reversible. |
 | Runtime/static overlays and agent guidance | Revision-pinned observed calls can be viewed alone or merged with proven static edges, filtered by environment, and copied as a snapshot-bound agent handoff | Adopted with deterministic hot-path/divergence/blast-radius ranking; no LLM, embedding runtime, model weights, or external AI API. |
-| Counterfactual refactor planning | Three future graphs are ranked from duplication benefit, graph simplification, runtime change cost and coverage risk; compact MCP rows expose the winner and reason codes | CGRX-specific combined capability. Refactor futures support all five languages; the earlier seven-project run validated 129 futures across the four languages supported at that time. No common-corpus competitor accuracy or speed claim is made. |
+| Similar-function discovery | Candidate pairs include similarity, shared callees, proven incoming links and available runtime observations | Review candidates with `suggest_refactors` and track decisions through duplicate triage. |
 
 The next measurement priorities are the PR context benchmark, response cost for
 the remaining tools, and manual review of the refactoring inventory. Framework
@@ -126,14 +124,8 @@ substring ranking, with body matches last. Broader language count is also not a
 substitute for CGRX's compiler-checked relationship matrix across its supported
 packs.
 
-CGRX now adds a deterministic architecture-futures layer to its proven package
-and symbol graph. It ranks three alternatives for each package cycle or
-high-fan-in hotspot, reports graph deltas and exact score inputs, blocks unsafe
-rewrites on partial coverage, and emits a revision-bound agent handoff with
-`llm_used=false`. Trace's documented architecture explanation is optional AI
-functionality backed by Ollama/OpenAI; its public tool index does not document
-an equivalent model-free counterfactual planner. See the measured
-[five-project benchmark](benchmarks/architecture-futures-2026-09-07.md).
+CGRX architecture reports proven package relationships, cycles, hotspots and
+communities from the current code graph.
 
 Sources:
 

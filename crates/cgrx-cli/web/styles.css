@@ -46,7 +46,6 @@ button { color: inherit; }
 .search button { border-left: 1px solid var(--line); color: var(--focus); }
 .rail__section { min-height: 90px; flex-shrink: 0; }
 .rail__section--grow { flex: 0 0 auto; }
-#architecture-future-list { max-height: 248px; overflow: auto; padding-right: 3px; }
 #mission-list { max-height: 210px; overflow: auto; padding-right: 3px; }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .section-title h2 { margin: 0; font-size: 13px; }
@@ -71,11 +70,6 @@ button { color: inherit; }
 .mode-switch button:hover, .mode-switch button:focus-visible, .view-actions button:hover, .view-actions button:focus-visible { color: var(--text); outline: 1px solid var(--focus); }
 .mode-switch button.is-active, .evidence-switch button.is-active { color: var(--text); background: var(--surface-raised); box-shadow: inset 0 -2px var(--focus); }
 .graph-canvas { position: relative; min-height: 0; overflow: hidden; outline: none; touch-action: none; }
-.project-three-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; cursor: grab; outline: none; }
-.project-three-canvas:active { cursor: grabbing; }
-.project-three-canvas[hidden] { display: none; }
-.git-history-panel { position: relative; min-height: 0; padding: 10px 12px; overflow: hidden; background: var(--canvas); }
-.git-history-panel[hidden] { display: none; }
 .mission-panel { min-height: 0; overflow: auto; padding: 18px; background: radial-gradient(circle at 50% 0%, rgb(105 216 255 / .06), transparent 42%), var(--canvas); }
 .mission-panel[hidden] { display: none; }
 .mission-panel__header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
@@ -92,7 +86,6 @@ button { color: inherit; }
 .mission-card__kind { color: var(--future); font: 700 9px ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
 .mission-card strong { overflow-wrap: anywhere; font-size: 12px; }
 .mission-card small { color: var(--muted); font: 10px ui-monospace, monospace; }
-.git-history-panel web-git-graph { position: absolute; inset: 10px 12px; display: block; width: auto; height: auto; min-height: 0; color-scheme: dark; }
 .graph-canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
 #graph-svg { display: block; width: 100%; height: 100%; min-height: 420px; }
 .graph-message { position: absolute; z-index: 2; left: 50%; top: 48%; transform: translate(-50%, -50%); display: grid; gap: 7px; width: min(360px, 75%); text-align: center; pointer-events: none; }
@@ -109,20 +102,12 @@ button { color: inherit; }
 .node__path { fill: var(--muted); font: 10px ui-monospace, monospace; }
 .node__status { fill: var(--proven); }
 .node--test .node__status { fill: var(--test); }
-.node--future rect { stroke: var(--future); stroke-dasharray: 3 5; }
-.node--future .node__status { fill: var(--future); }
 .node--changed rect { stroke: var(--gap); stroke-dasharray: 7 5; }
-.node--remove rect { stroke: var(--danger); stroke-dasharray: 6 5; opacity: .62; }
-.node--remove .node__title { text-decoration: line-through; fill: var(--danger); }
 .edge { fill: none; stroke-width: 1.7; vector-effect: non-scaling-stroke; }
 .edge--proven { stroke: var(--proven); }
 .edge--gap { stroke: var(--gap); stroke-dasharray: 9 7; }
-.edge--hypothetical { stroke: var(--future); stroke-dasharray: 3 7; }
-.edge--preserved { stroke: #758297; }
-.edge--remove { stroke: var(--danger); stroke-dasharray: 6 6; }
 .edge--observed { stroke: var(--focus); }
 .edge-label { fill: var(--text); font: 700 10px ui-monospace, monospace; paint-order: stroke; stroke: var(--canvas); stroke-width: 4px; }
-.comparison-title { fill: var(--muted); font: 700 11px ui-monospace, monospace; letter-spacing: .14em; }
 .graph-canvas--project {
   background-color: #080b10;
   background-image:
@@ -135,7 +120,7 @@ button { color: inherit; }
 .project-representatives { display: grid; gap: 6px; margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
 .legend { display: flex; flex-wrap: wrap; gap: 18px; min-height: 42px; align-items: center; padding: 8px 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; }
 .key { display: inline-grid; place-items: center; width: 18px; height: 18px; margin-right: 4px; border: 1px solid currentColor; border-radius: 50%; font-style: normal; font: 700 10px ui-monospace, monospace; }
-.key--proven { color: var(--proven); }.key--gap { color: var(--gap); }.key--future { color: var(--future); }.key--test { color: var(--test); }.key--runtime { color: var(--focus); }
+.key--proven { color: var(--proven); }.key--gap { color: var(--gap); }.key--test { color: var(--test); }.key--runtime { color: var(--focus); }
 .legend__action { margin-left: auto; border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; background: var(--surface); color: var(--text); cursor: pointer; font-size: 10px; }
 .inspector__content { border-top: 1px solid var(--line); padding-top: 14px; }
 .fact { margin-bottom: 13px; }
@@ -143,16 +128,6 @@ button { color: inherit; }
 .fact dd { margin: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; }
 .fact code { font-size: 10px; color: #c8d4e2; }
 .code { max-height: 240px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #0a0e13; white-space: pre; font: 10px/1.55 ui-monospace, monospace; }
-.strategy-panel { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
-.strategy-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
-.strategy-tabs button { min-width: 0; padding: 8px 5px; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer; font-size: 9px; }
-.strategy-tabs button[aria-selected="true"] { border-color: var(--future); color: var(--text); background: rgb(183 161 255 / .08); }
-.strategy-summary { margin: 13px 0; font-size: 12px; line-height: 1.5; }
-.risk { display: inline-flex; padding: 3px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font: 9px ui-monospace, monospace; text-transform: uppercase; }
-.risk--blocked { color: var(--gap); border-color: var(--gap); }
-.copy-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 13px; }
-.copy-actions button { min-height: 36px; border-radius: 7px; background: var(--future); color: #130d25; font-weight: 700; font-size: 10px; }
-.copy-actions .button--quiet { border: 1px solid var(--line-strong); background: transparent; color: var(--text); }
 .error { color: var(--danger); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
@@ -236,9 +211,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .stage__toolbar > div:first-child { min-width: 0; padding: 0 10px; max-width: 190px; }
 .stage__toolbar .eyebrow { display: none; }
 .stage__toolbar h1 { font-size: 11px; font-weight: 500; color: #a2b1a8; }
-.dimension-switch { display: flex; gap: 2px; padding-right: 7px; border-right: 1px solid #ffffff12; }
-.dimension-switch button, .help-toggle { color: #87968c; border: 0; border-radius: 7px; padding: 8px 10px; background: transparent; cursor: pointer; font-size: 11px; }
-.dimension-switch button[aria-pressed="true"] { color: #eef5f0; background: #ffffff0d; }
+.help-toggle { color: #87968c; border: 0; border-radius: 7px; padding: 8px 10px; background: transparent; cursor: pointer; font-size: 11px; }
 .help-toggle { order: 9; border: 1px solid #ffffff14; border-radius: 50%; width: 29px; height: 29px; padding: 0; align-self: center; }
 .view-actions, .evidence-switch { border: 0; background: transparent; padding: 0; }
 .view-actions button, .evidence-switch button { min-height: 29px; padding: 0 9px; font-size: 10px; }
@@ -256,7 +229,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .legend__action { pointer-events: auto; border-color: #ffffff15; border-radius: 8px; padding: 7px 10px; background: #111512ed; font-size: 9px; }
 .keyboard-help { position: absolute; z-index: 12; top: 117px; right: 22px; max-width: min(360px, calc(100% - 44px)); padding: 0 18px 14px; color: #aebbb3; font-size: 11px; line-height: 1.7; }
 .keyboard-help kbd { border: 1px solid #ffffff22; padding: 1px 4px; border-radius: 4px; }
-.atlas-workspace .mission-panel, .atlas-workspace .git-history-panel { position: absolute; left: 90px; right: 16px; top: 120px; bottom: 60px; border: 1px solid var(--line); border-radius: 14px; }
+.atlas-workspace .mission-panel { position: absolute; left: 90px; right: 16px; top: 120px; bottom: 60px; border: 1px solid var(--line); border-radius: 14px; }
 .project-canvas { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
 .project-canvas:active { cursor: grabbing; }
 .map-zones { pointer-events: none; }
@@ -267,7 +240,6 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .map-edge .edge { stroke: #9facaa; stroke-width: .75; pointer-events: none; }
 .map-edge.is-lit .edge, .map-edge:focus-visible .edge { stroke: #effbf3; stroke-width: 1.3; }
 .map-edge .edge--gap { stroke: var(--gap); }
-.map-edge .edge--hypothetical { stroke: var(--future); }
 .map-edge-hit { stroke: transparent; fill: none; stroke-width: 10; vector-effect: non-scaling-stroke; }
 .map-labels { pointer-events: none; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #acb9b2; }
 .map-labels text { paint-order: stroke; stroke: #080909; stroke-width: 3px; stroke-linejoin: round; }
@@ -291,7 +263,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
   .stage__toolbar > div:first-child { width: auto; }
   .atlas-workspace .rail, .atlas-workspace .inspector { top: 125px; left: 16px; right: 16px; width: auto; max-height: calc(100% - 215px); }
   .atlas-workspace .legend { display: none; }
-  .atlas-workspace .mission-panel, .atlas-workspace .git-history-panel { left: 10px; right: 10px; top: 130px; bottom: 75px; }
+  .atlas-workspace .mission-panel { left: 10px; right: 10px; top: 130px; bottom: 75px; }
   .view-actions button { min-width: 28px; min-height: 28px; }
   #graph-svg { min-height: 0; }
 }

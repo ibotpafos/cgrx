@@ -144,10 +144,7 @@ impl Drop for Worker {
 pub(super) fn preferred(state: &Path, memory_budget: u64) -> bool {
     // This hint only selects the allocation strategy. The owner always opens
     // and verifies the complete generation through the ordinary runtime.
-    // The configured profiler queue intentionally outlives graph-cache entries.
-    if !cfg!(any(target_os = "macos", target_os = "linux"))
-        || std::env::var_os("CGRX_FAST_ANYTHING_CONFIG").is_some()
-    {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return false;
     }
     let store = state.join(".cgrx");

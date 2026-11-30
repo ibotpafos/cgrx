@@ -20,13 +20,11 @@ explicitly on each request. No embedding service, hosted index or API key.
 - Persistent [agent memory](docs/decision-memory.md): facts, episodes, procedures
   and task checkpoints, with local multilingual search, source freshness and
   versioned corrections.
-- Optional local semantic reranking of already-discovered candidates, with
-  deterministic fallback and no authority over graph evidence or coverage gaps.
 - Coverage reporting: unresolved relationships remain unknown, not absent.
 - Candidate relationship-risk detection for working-tree changes.
 - Deterministic change missions that group impacts, order conflicting work and
   expose safe parallel batches to coding agents without a model.
-- Snapshot-bound refactoring candidates with hypothetical graph projections.
+- Snapshot-bound similar functions with call evidence and coverage.
 - Local evidence graph explorer with current, changed and refactor-future views.
 - Snapshot-bound architecture projection with packages, proven boundaries,
   hotspots, package cycles and deterministic weighted communities.
@@ -233,9 +231,7 @@ their explicit lifetime behavior. New options require `--multi-repo`.
 On macOS and Linux, a single-slot server can keep a large published graph in a
 private local worker. The post-request budget includes both the router and its
 retained worker. A failed open leaves the previous worktree and its handles
-usable. The worker is not a daemon or another MCP connection. Servers with a
-configured Fast Anything profiler keep the in-process graph path so pending
-profiling jobs can still outlive graph eviction.
+usable. The worker belongs to the current MCP server.
 
 Run `CGRX_TEST_BINARY=target/release/cgrx python3 -m unittest discover -s scripts
 -p test_mcp_resources.py` for lifecycle, persistence, admission and 24-session
@@ -313,16 +309,14 @@ Discovery checks only immediate children, skips hidden directories and does not
 index other projects until selected. Search the list by name or path. **New**
 means no managed index exists yet; the first selection builds it. The selected
 project is stored in the page URL, so refresh/back navigation preserve it. Every
-API request (including source, runtime evidence and Git history) selects the same
+API request, including source and runtime evidence, selects the same
 project explicitly. Up to four project runtimes are cached; switching back reloads
 an evicted index. Refresh the project list to discover newly added repositories.
 
 The default `Project map` shows indexed symbols and their proven call / implementation
 relationships in a React 2D code atlas with a full-screen canvas,
 soft community regions and collision-aware labels, adapted from
-[Clew](https://github.com/miuuyy/Clew). A compact dock switches between graph,
-architecture, change missions and history; search and evidence open in floating
-panels. Drag to pan, scroll to zoom around the pointer, and drag nodes to arrange
+[Clew](https://github.com/miuuyy/Clew). The dock switches between the project map, focused graph, architecture and change missions. Search and evidence open in floating panels. Drag to pan, scroll to zoom around the pointer, and drag nodes to arrange
 them for the current view. Click a symbol to inspect its source and double-click to open its focused graph.
 The **Symbols / Files / Packages** selector changes granularity; file views retain
 internal calls as loops and aggregate calls between files. Package mode remains
@@ -331,25 +325,18 @@ available as an architectural summary. Graph scope accepts path globs, for examp
 shows truncation explicitly, and preserves disconnected indexed symbols. Reset restores
 the layout. Source snapshot changes discard manual positions.
 
-Switch to **3D** for the Three.js map: left-drag orbits, right-drag pans and the
-wheel zooms. Press `/` to search, `?` for controls and Escape to close evidence
+Press `/` to search, `?` for controls and Escape to close evidence
 or help. The 2D graph supports Tab/Enter navigation. Partial coverage stays visible
 in the status strip; an edge's inspector retains its original proof metadata.
 See [adaptation notes](docs/research/clew-explorer.md) and the retained MIT notice.
 
-The focused graph keeps candidate tests below the selected symbol. Current
-proven edges, known coverage gaps, hypothetical refactor edges, conditional
-removals and not-run tests have separate colors, line patterns and text marks.
+The focused graph keeps candidate tests below the selected symbol. Proven edges, known coverage gaps, observed calls and not-run tests have separate colors, line patterns and text marks.
 Search and the evidence inspector remain available without pointer-only
 interaction.
 
-The Architecture futures rail turns package cycles and high-fan-in hotspots
-from `get_architecture` into three selectable graph projections. Each strategy
-keeps proven evidence visible, draws its hypothetical nodes and edges
-separately, shows the exact score and coverage blockers, and copies the same
-snapshot-bound, model-free handoff that an agent can execute and revalidate.
-Changing the source snapshot clears the selection instead of presenting a
-stale future as current.
+Open **Architecture** in the dock to inspect package links and their source
+evidence. Select a package to see its file, symbol and coupling counts. Use
+`get_architecture` for paginated cycles, hotspots, communities and coverage.
 
 ## Add observed runtime calls
 
@@ -378,14 +365,6 @@ divergence and caller blast radius. Every row includes the formula inputs,
 signals, `refactor_priority`, and `next_action`; it uses no LLM, prompt,
 embedding model, model weights, or external AI API.
 
-`suggest_refactors` uses the same evidence to rank three counterfactual future
-graphs. Each strategy includes a predicted graph delta, a 0–1000 score, exact
-integer formula inputs, reason codes, coverage blockers and an agent handoff.
-Complete low-traffic evidence can favor consolidation; observed traffic or
-coverage gaps increase the cost of redirecting or removing an entry point. The
-ranking algorithm is `counterfactual_refactor_v1` and reports `llm_used=false`.
-See the [seven-project benchmark](docs/benchmarks/counterfactual-refactor-2026-09-07.md).
-
 `scan_risks` turns the current working-tree diff into snapshot-bound Change
 Missions. Calls into the same changed target are grouped, independent path sets
 share a parallel group, overlapping path sets gain explicit dependencies, and
@@ -411,9 +390,9 @@ maximum symbol fan-in, unresolved repository-local dependencies and graph
 coverage. Defaults fail proven cycles, unresolved local dependencies and
 coverage gaps; unusually coupled packages or symbols are warnings. Partial or
 truncated architecture evidence produces `INCONCLUSIVE` unless an observed
-error rule already proves `FAIL`. The response embeds the model-free
-`architecture_futures_v1` plan so an agent can move from a failed gate to
-ranked graph repair strategies without another broad query. See the
+error rule already proves `FAIL`. The gate handoff identifies failed rules and
+cycle indexes. Use the matching architecture snapshot to inspect the evidence.
+See the
 [repository gate benchmark](docs/benchmarks/repository-quality-gates-2026-09-07.md).
 
 The explorer's **Changes** mode renders that same plan as an execution DAG.
@@ -422,8 +401,6 @@ each card exposes its paths, evidence indexes, candidate tests, dependencies
 and coverage blockers. **Copy agent handoff** copies the canonical
 `cgrx.agent.change-missions.v1` object returned by `scan_risks`; the UI does
 not reconstruct or reinterpret the task plan.
-
-The workspace has six modes:
 
 The evidence switch independently selects **Static**, **Runtime**, or
 **Combined** traversal. Runtime edges are dashed, their logarithmic width is
@@ -434,28 +411,25 @@ runtime agent context exports the pinned snapshot, visible observed edges,
 filters, unresolved/ambiguous counts and deterministic insights; the handoff
 sets `llm_used=false` and requires snapshot revalidation before edits.
 
-- **Current** shows only indexed evidence from the active snapshot.
+- **Project map** shows repository relationships at symbol, file or package level.
+- **Current** focuses on the selected symbol and its relationship evidence.
 - **Architecture** aggregates the same proven relationships into packages and
   exposes fan-in, fan-out, file and symbol counts in the inspector.
 - **Changes** renders the current Change Missions execution DAG.
-- **Preview** overlays one selected refactor strategy.
-- **Compare** shows current and selected future graphs with one synchronized
-  camera.
-- **Git history** shows the repository's branches, tags, commits and merges in
-  a virtualized read-only lane graph. Commit details and changed files load only
-  when opened, and selecting a file lazily requests a bounded patch. History is
-  capped at 500 commits, details at 500 files and an individual patch at 256 KiB.
 
-Every refactor candidate exposes preserve-entry-points, canonical-entry-point
-and consolidate paths. A path that could remove an entry point is marked
-`blocked_by_gaps` whenever coverage, dispatch, truncation or public-surface
-uncertainty remains. **Copy agent plan** copies the exact structured
-`agent_handoff` returned by `suggest_refactors`; the agent must revalidate the
-snapshot before editing. The Git history renderer is bundled into the binary,
-so Node.js is used only for frontend tests and rebuilding web dependencies and
-is not required by the released executable.
+Open **Search and explore → Similar functions** to see pairs ranked by similarity. Select a
+pair to open the first function's focused evidence graph. Use
+`suggest_refactors` from the full MCP toolset to inspect both functions'
+shared callees, incoming links, coverage gaps and available runtime observations.
+Use `list_quality_candidates` with `kind: "duplicate"` to find existing
+reviews. Update a finding with `update_quality_candidate_status`.
 
 ## MCP tools
+
+The default [standard toolset](docs/tool-presets.md) covers graph discovery and
+agent memory. Start the server with `--toolset full` to add change gates,
+quality triage, runtime evidence ingestion and refactor suggestions.
+Use [GitHub search](docs/github-examples.md) to find public implementations.
 
 | Tool | Purpose |
 | --- | --- |
@@ -477,7 +451,7 @@ is not required by the released executable.
 | scan_risks | Candidate relationship risks, tests and deterministic parallel Change Missions |
 | check_change_gates | Conservative change gate with explicit pass, warning, failure and inconclusive states |
 | check_repository_gates | Architecture gate for cycles, coupling, unresolved local dependencies and graph coverage |
-| suggest_refactors | Similar callable bodies and a hypothetical extract-helper graph delta |
+| suggest_refactors | Similar callable bodies, proven relationship evidence and coverage |
 
 `search_graph` searches symbol names by default, including all terms of a query
 such as `http request` in `HTTPRequest`, `http_request`, or `HTTP2Request`.
@@ -570,9 +544,10 @@ current direct root scan and reports the background state instead of reusing
 stale similarity data.
 
 `suggest_refactors` compares callable bodies within one supported language and
-returns review candidates for extracting a shared helper. Each candidate also
-contains three deterministic strategy paths and a compact structured agent
-handoff. Each response is tied
+returns pairs for code review. The full response includes the pair `id`,
+similarity, shared callees, proven incoming relationships (`incoming_calls`),
+syntax checks and available runtime observations. The compact view includes the
+candidate ID and up to four incoming source symbols. Each response is tied
 to the current revision, working-tree digest and graph generation; the managed
 runtime refreshes changed source before analysis. Default-budget requests reuse
 the precomputed similarity projection instead of rebuilding body fingerprints,
@@ -581,10 +556,8 @@ pair cap remains usable as a fast candidate layer and marks the response
 `partial` with `SIMILARITY_PAIR_BUDGET`; callers that need a wider recheck can
 request explicit document/pair budgets and use the bounded direct scan. If the
 projection is still building or its document cap was hit, CGRX falls back to
-the direct scan. Existing entry points are
-preserved, projected edges are marked `hypothetical`, blocked removals retain
-their gaps, and no source or stored graph is changed. Empty or partial results apply only to the requested scope,
-threshold and reported budgets and coverage gaps.
+the direct scan. Interpret empty or partial results within the requested scope,
+threshold and budgets and check the reported coverage gaps.
 
 Java (`.java`) uses a grammar-backed parser for classes, interfaces, enums,
 records, constructors, methods and imports. CGRX proves an unqualified method
@@ -603,7 +576,7 @@ gaps. A constructor shares its name with the class, so name-only callers
 traces over an explicit constructor are ambiguous the same way overloaded
 methods are. This
 conservative slice participates in graph traversal, usages, runtime overlays,
-refactor futures and the visualizer without an LSP or model runtime.
+similar-function discovery and the visualizer without an LSP or model runtime.
 
 See [the Trace MCP reference comparison](docs/reference-trace-mcp.md) for the
 evidence behind this search slice and the capabilities that remain separate.
@@ -697,8 +670,6 @@ cgrx usage-report --log ./cgrx-usage.jsonl --json
 cargo fmt --all -- --check
 npm ci
 npm run typecheck:web
-npm run build:web-vendor
-npm run verify:web-csp
 npm test
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
@@ -710,11 +681,6 @@ python3 scripts/eval_refactors.py target/release/cgrx
 python3 scripts/benchmark_architecture.py --help
 ./target/release/cgrx bench orient --root . --samples 20 --task Runtime --budget 800 --scope 'crates/**' --json
 ~~~
-
-For automatic performance suggestions in other repositories, configure
-[trusted project workloads](docs/quality-continuous.md#optional-automatic-performance-suggestions).
-CGRX runs them in the background after the project is opened and returns
-review-only candidates via `get_quality_index_status`.
 
 For local web-layout performance triage, install Fast Anything separately and
 run `npm run profile:layout` after `npm ci`. The default input is a synthetic
@@ -731,9 +697,7 @@ orientation, one-time preparation, and prepared repacking. This makes the cost
 of `orient`/`expand` resumability measurable without mixing it with process
 startup. A live MCP session keeps a bounded cache of eight prepared orientations
 per snapshot and reuses them across token budgets. `expand` always reuses the
-preparation that issued its handle. Fresh `orient` calls bypass this cache while
-`CGRX_SEMANTIC_RERANK_SOCKET` is enabled so a local Laya/semantic reranker can
-recover or change scores without restarting CGRX. Any observed source change
+preparation that issued its handle. Any observed source change
 invalidates the preparation cache together with expansion handles.
 
 The relationship evaluator copies the public synthetic fixture into a temporary
@@ -756,14 +720,6 @@ records the pinned five-project CGRX/CBM comparison and its limits.
 The [Java call graph benchmark](docs/benchmarks/java-call-graph-2026-09-07.md)
 adds a fifth call-aware language with positive and same-name negative controls,
 plus source-anchored Gson coverage for calls, imports, references and abstention.
-
-`get_architecture` also finds package cycles and high-fan-in symbols, builds
-three deterministic future graphs for each issue, ranks them from proven graph
-cost and coverage blockers, and returns a snapshot-bound agent handoff. The
-planner does not call or bundle an LLM. The
-[architecture futures benchmark](docs/benchmarks/architecture-futures-2026-09-07.md)
-validates ranks, graph predictions, handoff identity, abstention, determinism,
-latency, and exact model-visible token cost on five frozen projects.
 
 ## License
 

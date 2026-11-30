@@ -16,8 +16,6 @@ pub(super) fn model_visible_result(tool: &str, structured: &Value) -> Value {
         "find_usages" => compact_usages(structured),
         "suggest_refactors" => compact_refactors(structured),
         "get_code_snippet" => compact_snippet(structured),
-        "explain_symbol" => compact_explain(structured),
-        "detect_dead_code" => compact_dead_code(structured),
         "check_index_coverage" => compact_coverage(structured),
         "check_framework_gates" => compact_framework_gates(structured),
         "check_security_gates" => compact_security_gates(structured),
@@ -275,7 +273,6 @@ pub(super) fn evaluate_repository_gates(
             "snapshot":architecture.get("snapshot"),"verdict":verdict,
             "would_block":would_block,"failed_rules":failed_rules,
             "cycle_indexes":(0..cycle_count).collect::<Vec<_>>(),
-            "architecture_plan":architecture.get("architecture_plan"),
             "requirements":[
                 "Revalidate the snapshot and gate policy before acting.",
                 "Inspect referenced cycles, hotspots, unresolved dependencies, and coverage gaps.",
@@ -425,7 +422,6 @@ pub(super) fn compact_orient(value: &Value) -> Value {
         "gaps": uncertainties,
         "gap_kinds": compact_uncertainty_counts(value.pointer("/compiled/obligations/uncertainties")),
         "residual": residual,
-        "semantic_rerank": value.get("semantic_rerank"),
         "next": value.get("next_handles"),
     })
 }
@@ -697,32 +693,6 @@ pub(super) fn compact_architecture(value: &Value) -> Value {
             ])
         })
         .collect::<Vec<_>>();
-    let architecture_futures = value
-        .pointer("/architecture_plan/issues")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(6)
-        .filter_map(|issue| {
-            let winner = issue
-                .get("strategies")?
-                .as_array()?
-                .iter()
-                .find(|strategy| strategy["recommended"] == true)?;
-            Some(json!({
-                "issue_id":issue.get("issue_id"),
-                "kind":issue.get("kind"),
-                "packages":issue.get("packages"),
-                "selected_boundary":issue.get("selected_boundary"),
-                "policy":winner.get("policy"),
-                "score":winner.pointer("/counterfactual/score"),
-                "reasons":winner.pointer("/counterfactual/reasons"),
-                "strategy_id":winner.get("strategy_id"),
-                "predicted_graph":winner.get("predicted_graph"),
-                "agent_handoff":issue.get("agent_handoff")
-            }))
-        })
-        .collect::<Vec<_>>();
     let mut compact = json!({
         "at":snapshot_tag(value.get("snapshot")),
         "page":value.get("page"),
@@ -740,14 +710,6 @@ pub(super) fn compact_architecture(value: &Value) -> Value {
         "symbol_community_cols":["label","members","cohesion","packages","edge_types","representative_path","top_symbols"],
         "symbol_communities":symbol_communities,
         "symbol_community_detection":value.get("symbol_community_detection"),
-        "architecture_futures":architecture_futures,
-        "architecture_planner":{
-            "algorithm":value.pointer("/architecture_plan/algorithm"),
-            "llm_used":value.pointer("/architecture_plan/llm_used"),
-            "totals":value.pointer("/architecture_plan/totals"),
-            "shown":architecture_futures.len(),
-            "more":value.pointer("/architecture_plan/totals/issues").and_then(Value::as_u64).is_some_and(|total| total > architecture_futures.len() as u64)
-        },
         "totals":value.get("totals"),
         "import_resolution":value.get("import_resolution"),
         "reference_resolution":value.get("reference_resolution"),
@@ -947,25 +909,22 @@ pub(super) fn compact_refactors(value: &Value) -> Value {
                 .flatten()
                 .filter_map(|callee| callee.pointer("/target/symbol"))
                 .collect::<Vec<_>>();
-            let recommended = candidate
-                .get("strategies")
-                .and_then(Value::as_array)
-                .and_then(|strategies| {
-                    strategies
-                        .iter()
-                        .find(|strategy| strategy["recommended"] == true)
-                });
+            let incoming = candidate.get("incoming_calls").and_then(Value::as_array);
+            let callers = incoming
+                .into_iter()
+                .flatten()
+                .take(4)
+                .map(|call| compact_refactor_symbol(call.get("source"), &mut paths))
+                .collect::<Vec<_>>();
             json!([
                 left,
                 right,
                 candidate.get("language"),
                 candidate.pointer("/similarity/total"),
                 shared,
-                candidate.pointer("/projection/id"),
-                recommended.and_then(|strategy| strategy.get("policy")),
-                recommended.and_then(|strategy| strategy.pointer("/counterfactual/score")),
-                recommended.and_then(|strategy| strategy.pointer("/counterfactual/reasons")),
-                recommended.and_then(|strategy| strategy.get("strategy_id")),
+                candidate.get("id"),
+                callers,
+                incoming.map_or(0, Vec::len),
                 candidate.get("quality_checks")
             ])
         })
@@ -974,10 +933,11 @@ pub(super) fn compact_refactors(value: &Value) -> Value {
         "at":snapshot_tag(value.get("snapshot")),
         "status":value.get("status"),
         "paths":paths,
-        "cols":["left","right","language","score","shared_callees","projection_id","recommended_policy","counterfactual_score","reason_codes","strategy_id","quality_checks"],
+        "cols":["left","right","language","score","shared_callees","candidate_id","callers","incoming_calls_count","quality_checks"],
         "rows":rows,
         "n":value.get("total"),
-        "gaps":value.get("coverage_gap_count")
+        "gaps":value.get("coverage_gap_count"),
+        "partial":value.get("partial")
     });
     insert_more_when_true(&mut compact, value.get("truncated"));
     let encoded = serde_json::to_string(&compact).expect("compact refactor result serializes");
@@ -1067,43 +1027,6 @@ pub(super) fn compact_snippet(value: &Value) -> Value {
         compact["source_hash"] = reference.clone();
     }
     compact
-}
-
-pub(super) fn compact_dead_code(value: &Value) -> Value {
-    let rows: Vec<_> = value
-        .get("dead_symbols")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|item| {
-            json!([
-                item.get("symbol"),
-                item.get("path"),
-                item.get("span"),
-                item.get("outgoing_calls")
-            ])
-        })
-        .collect();
-    json!({
-        "at": snapshot_tag(value.get("snapshot")),
-        "cols": ["symbol", "path", "span", "outgoing_calls"],
-        "rows": rows,
-        "total": value.get("total"),
-        "truncated": value.get("truncated"),
-    })
-}
-
-pub(super) fn compact_explain(value: &Value) -> Value {
-    json!({
-        "at":snapshot_tag(value.get("snapshot")),
-        "definition":value.get("definition"),
-        "callers":value.get("callers"),
-        "callees":value.get("callees"),
-        "usages":value.get("usages"),
-        "callers_count":value.get("callers_count"),
-        "callees_count":value.get("callees_count"),
-        "usages_count":value.get("usages_count"),
-    })
 }
 
 pub(super) fn compact_coverage(value: &Value) -> Value {

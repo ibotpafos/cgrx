@@ -38,9 +38,6 @@ test("edgeStyle keeps certainty readable without color", () => {
     dash: ""
   });
   assert.equal(edgeStyle({ status: "gap" }).marker, "?");
-  assert.equal(edgeStyle({ status: "hypothetical" }).marker, "+");
-  assert.equal(edgeStyle({ status: "preserved" }).className, "edge edge--preserved");
-  assert.equal(edgeStyle({ status: "remove" }).marker, "×");
 });
 
 test("layoutGraph preserves explicit node pins until reset", () => {

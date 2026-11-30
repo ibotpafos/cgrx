@@ -23,6 +23,8 @@ pre-migration file as `AGENTS.md.cgrx-backup`.
 
 ## Patch-impact evidence
 
+Start the MCP server with `--toolset full` to use these patch-impact tools.
+
 `scan_risks` compares the working tree with HEAD. An informational
 `CHANGED_CALLEE_IMPACT` is a candidate for review, not a confirmed bug.
 `caller` and `changed_target` identify the actual endpoint paths/symbols.

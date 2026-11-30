@@ -14,7 +14,8 @@ The CGRX web app already used React, so this change adds React components rather
 than migrating frameworks or introducing another frontend runtime.
 
 The adopted surface is a full-canvas workspace, compact icon dock, collapsible
-explorer, floating evidence card, a default 2D graph and optional 3D view.
+explorer and floating evidence card. The original adaptation shipped a 2D
+graph and a separate optional 3D renderer.
 `clew-geometry.js` adapts Clew's `buildZoneContour` and convex-hull helpers directly,
 plus cursor-anchored zoom and six-candidate collision-avoiding label placement.
 `WorkspaceChrome.tsx` and the shell stylesheet adapt the dock/panel composition.
@@ -29,10 +30,13 @@ Displayed nodes, communities and edges come from the existing CGRX architecture
 response. Rendering never invents dependencies or upgrades confidence. Partial
 coverage remains visible; relationship selection opens the existing evidence
 inspector, and package representatives open the existing focused graph.
-Focused code, architecture futures, change missions and Git history remain
-available from the dock. The evidence layer selector is shown only in focused
-views because the repository map is the static architecture projection.
+The dock opens the project map, focused code, package architecture and change
+missions. The focused graph can switch between static and runtime evidence.
+**Similar functions** in the search panel opens a matching function's focused
+graph. The architecture view projects proof from the current package graph.
 
+The current project map renders the repository graph through Sigma/WebGL
+and falls back to bounded SVG. The Rust visualizer embeds the app and the layout and topology workers.
 The 2D graph supports node arrangement for the current mounted snapshot, pan,
 cursor zoom, keyboard selection, package inspection and double-click drill-down.
 Reset clears manual arrangement; source snapshot changes invalidate it. There
@@ -42,11 +46,10 @@ in the Rust binary.
 
 ## Verification
 
-Run `npm run typecheck:web`, `npm run build:web`, `npm test`,
-`npm run verify:web-csp`, and the `visualize_http` / `visualize_refresh` Rust tests.
+Run `npm run typecheck:web`, `npm run build:web`, `npm test`, and the `visualize_http` / `visualize_refresh` Rust tests.
 Geometry tests cover cluster containment, cursor invariance at zoom limits and
-collision-free labels under dense input. Browser checks cover package and edge
-inspection, 2D/3D switching, focused navigation, panel controls and narrow layouts.
+collision-free labels under dense input. Current browser checks cover keyboard
+search, opening similar-function evidence, large graph rendering and SVG fallback after WebGL context loss.
 
 Validated on 2026-09-22: TypeScript, bundle build, 25 web tests, CSP verification,
 and 9 HTTP/refresh integration tests passed. Browser verification used the real

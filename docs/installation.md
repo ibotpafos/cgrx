@@ -108,6 +108,11 @@ args = ["serve", "--multi-repo", "--response-profile", "token-efficient"]
 тильды или shell-переменных внутри TOML. Перезапустите MCP-соединение/клиент.
 Для hosted ChatGPT web этой локальной настройки недостаточно.
 
+По умолчанию CGRX подключает набор `standard`. Для проверки изменений,
+разбора кандидатов качества и поиска примеров GitHub добавьте
+`"--toolset", "full"` в аргументы сервера после `"--multi-repo"` и
+перезапустите MCP-соединение. [Состав наборов](tool-presets.md).
+
 [Официальная документация Codex MCP](https://developers.openai.com/codex/mcp/).
 
 ## OpenCode

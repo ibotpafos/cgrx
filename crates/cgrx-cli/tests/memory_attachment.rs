@@ -60,7 +60,6 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
     let mut child = command
         .current_dir(root)
         .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("CGRX_FAST_ANYTHING_CONFIG")
         .env_remove("CGRX_TOOLSET")
         .env_remove("CGRX_RESPONSE_PROFILE")
         .env(
@@ -175,7 +174,6 @@ fn multi_repo_permission_guard_precedes_admission_and_redacts_unknown_tools() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
         .args(["serve", "--multi-repo", "--toolset", "minimal"])
         .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("CGRX_FAST_ANYTHING_CONFIG")
         .env_remove("CGRX_TOOLSET")
         .env("CGRX_RESOURCE_DIR", resource)
         .env("CGRX_USAGE_LOG", &log)

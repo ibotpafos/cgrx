@@ -41,9 +41,7 @@ cargo build --locked --release -p cgrx-cli
 
 npm ci
 npm run typecheck:web
-npm run build:web-vendor
 git diff --exit-code -- crates/cgrx-cli/web/vendor/
-npm run verify:web-csp
 npm test
 
 python3 -m unittest discover -s scripts -p 'test_validate_*.py'

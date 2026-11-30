@@ -302,39 +302,6 @@ pub(super) struct GetCodeSnippetArguments {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ExplainSymbolArguments {
-    pub(super) symbol: String,
-    #[serde(default)]
-    pub(super) path: Option<String>,
-    pub(super) scope: Value,
-    #[serde(default = "default_depth")]
-    pub(super) depth: u8,
-    #[serde(default = "default_explain_limit")]
-    pub(super) limit: u32,
-}
-
-fn default_depth() -> u8 {
-    2
-}
-
-fn default_explain_limit() -> u32 {
-    20
-}
-
-#[derive(Deserialize)]
-pub(super) struct DetectDeadCodeArguments {
-    pub(super) scope: Value,
-    #[serde(default)]
-    pub(super) language: Option<String>,
-    #[serde(default = "default_dead_code_limit")]
-    pub(super) limit: u32,
-}
-
-fn default_dead_code_limit() -> u32 {
-    50
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckIndexCoverageArguments {
     #[serde(default, rename = "repo")]

@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="cgrx-smoke-") as directory:
             "scope": "**", "package_depth": 1}}},
     ]
     result = subprocess.run(
-        [binary, "serve", "--multi-repo", "--response-profile", "full"],
+        [binary, "serve", "--multi-repo", "--toolset", "full", "--response-profile", "full"],
                             input="".join(json.dumps(f) + "\n" for f in frames),
                             text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr
@@ -70,9 +70,12 @@ with tempfile.TemporaryDirectory(prefix="cgrx-smoke-") as directory:
     assert usages[0]["hop"] == 1 and usages[0]["via"]["symbol"] == "target", responses[5]
     assert responses[5]["result"]["structuredContent"]["depth"] == 1, responses[5]
     refactors = responses[6]["result"]["structuredContent"]
-    assert refactors["total"] == 1 and refactors["status"] == "hypothetical", responses[6]
+    assert refactors["total"] == 1 and refactors["status"] == "review_required", responses[6]
     assert set(refactors["snapshot"]) == {"repo_revision", "working_tree_digest", "graph_generation"}, responses[6]
-    assert refactors["candidates"][0]["projection"]["remove"] == [], responses[6]
+    candidate = refactors["candidates"][0]
+    assert candidate["id"].startswith("refactor1."), candidate
+    assert candidate["shared_callees"][0]["target"]["symbol"] == "save", candidate
+    assert "projection" not in candidate and "strategies" not in candidate, candidate
     visible = json.loads(responses[6]["result"]["content"][0]["text"])
     assert visible["payload_tokens"] > 0, visible
     architecture = responses[7]["result"]["structuredContent"]
@@ -93,4 +96,4 @@ with tempfile.TemporaryDirectory(prefix="cgrx-smoke-") as directory:
     repository_gate = responses[8]["result"]["structuredContent"]
     assert repository_gate["verdict"] == "PASS", responses[8]
     assert repository_gate["would_block"] is False and repository_gate["llm_used"] is False, responses[8]
-print("MCP_SMOKE=PASS; TOOLS=16; CALLER=caller; BODY_SEARCH=target; OUTLINE=5; USAGES=1; REFACTORS=1; ARCHITECTURE=1")
+print("MCP_SMOKE=PASS; TOOLS=28; CALLER=caller; BODY_SEARCH=target; OUTLINE=5; USAGES=1; REFACTORS=1; ARCHITECTURE=1")

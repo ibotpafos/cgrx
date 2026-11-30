@@ -430,11 +430,7 @@ impl ProjectServer {
                             serde_json::to_value(runtime.runtime.snapshot()).unwrap_or(Value::Null);
                         let reusable = !matches!(
                             req.path.as_str(),
-                            "/api/status"
-                                | "/api/runtime-status"
-                                | "/api/refactors"
-                                | "/api/git-history"
-                                | "/api/git-diff"
+                            "/api/status" | "/api/runtime-status" | "/api/refactors"
                         );
                         let cached = if reusable {
                             lock(&server.cache).get(&task.project.id, &snapshot, &key, false)

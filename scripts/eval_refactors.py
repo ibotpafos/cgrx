@@ -10,7 +10,6 @@ import time
 
 
 LABELS = ("useful", "false_positive", "uncertain", "unreviewed")
-POLICIES = {"preserve_entrypoints", "canonical_entrypoint", "consolidate"}
 REVISION = re.compile(r"[0-9a-f]{40}")
 
 
@@ -131,8 +130,6 @@ def build_report(document, responses):
     payload_tokens = 0
     partial_projects = 0
     seen_ids = set()
-    policy_counts = {policy: 0 for policy in sorted(POLICIES)}
-    planner_scores = []
     for project, response in zip(document["projects"], responses):
         require(isinstance(response, dict) and "error" not in response, "MCP tool error")
         result = response.get("result")
@@ -171,42 +168,15 @@ def build_report(document, responses):
             validate_endpoint(right_full)
             left = left_full
             right = right_full
-            projection = candidate.get("projection")
-            require(
-                isinstance(projection, dict)
-                and projection.get("status") == "hypothetical"
-                and isinstance(projection.get("id"), str),
-                "malformed projection",
-            )
-            candidate_id = f"{project['id']}:{projection['id']}"
+            pair_id = candidate.get("id")
+            require(isinstance(pair_id, str) and pair_id.startswith("refactor1."), "malformed candidate id")
+            candidate_id = f"{project['id']}:{pair_id}"
             require(candidate_id not in seen_ids, "duplicate candidate id")
             seen_ids.add(candidate_id)
             returned_ids.add(candidate_id)
             prior = existing.get(candidate_id)
             if prior is not None:
                 require(prior["left"] == left and prior["right"] == right, "candidate identity drift")
-            strategies = candidate.get("strategies")
-            require(isinstance(strategies, list) and len(strategies) == 3, "three strategies required")
-            require({item.get("policy") for item in strategies} == POLICIES, "strategy policy set invalid")
-            recommended = [item for item in strategies if item.get("recommended") is True]
-            require(len(recommended) == 1, "exactly one recommended strategy required")
-            scores = []
-            for rank, strategy in enumerate(strategies, 1):
-                counterfactual = strategy.get("counterfactual")
-                require(isinstance(counterfactual, dict), "counterfactual missing")
-                require(counterfactual.get("algorithm") == "counterfactual_refactor_v1", "algorithm drift")
-                require(counterfactual.get("llm_used") is False, "planner must be model-free")
-                require(counterfactual.get("rank") == rank, "strategy rank mismatch")
-                require(isinstance(counterfactual.get("formula"), dict), "formula missing")
-                require(isinstance(counterfactual.get("predicted_graph"), dict), "graph prediction missing")
-                score = counterfactual.get("score")
-                require(isinstance(score, int) and 0 <= score <= 1000, "strategy score invalid")
-                scores.append(score)
-            require(scores == sorted(scores, reverse=True), "strategies are not score-ranked")
-            winner = recommended[0]
-            require(winner is strategies[0], "recommended strategy must rank first")
-            policy_counts[winner["policy"]] += 1
-            planner_scores.append(winner["counterfactual"]["score"])
             rows.append(
                 {
                     "id": candidate_id,
@@ -216,9 +186,6 @@ def build_report(document, responses):
                     "left": left,
                     "right": right,
                     "label": prior["label"] if prior is not None else "unreviewed",
-                    "recommended_policy": winner["policy"],
-                    "counterfactual_score": winner["counterfactual"]["score"],
-                    "reason_codes": winner["counterfactual"]["reasons"],
                 }
             )
         missing_reviewed = [
@@ -243,14 +210,6 @@ def build_report(document, responses):
         "payload_tokens": payload_tokens,
         "precision": precision,
         "partial_projects": partial_projects,
-        "planner": {
-            "algorithm": "counterfactual_refactor_v1",
-            "llm_used": False,
-            "validated_futures": len(rows) * 3,
-            "policy_counts": policy_counts,
-            "recommended_score_min": min(planner_scores) if planner_scores else None,
-            "recommended_score_max": max(planner_scores) if planner_scores else None,
-        },
         "rows": rows,
     }
 
@@ -291,6 +250,8 @@ def invoke(binary, document):
             str(binary.resolve()),
             "serve",
             "--multi-repo",
+            "--toolset",
+            "full",
             "--max-repos",
             "8",
             "--response-profile",
@@ -344,7 +305,7 @@ def main():
         require(3 <= args.samples <= 9, "samples must be 3..9")
         measured = [invoke(args.binary, document) for _ in range(args.samples)]
         report = measured[0][0]
-        require(all(candidate == report for candidate, _ in measured[1:]), "planner output changed between samples")
+        require(all(candidate == report for candidate, _ in measured[1:]), "candidate output changed between samples")
         latencies = [elapsed for _, elapsed in measured]
         ordered = sorted(latencies)
         report["benchmark"] = {
@@ -352,7 +313,7 @@ def main():
             "latency_ms": latencies,
             "median_ms": ordered[len(ordered) // 2],
             "deterministic": True,
-            "scope": "one fresh multi-repo MCP process over seven frozen projects",
+            "scope": "one fresh multi-repo MCP process per sample",
         }
         if args.refresh_contract:
             refresh_contract(document, report, args.contract)

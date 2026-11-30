@@ -45,10 +45,7 @@ fn openai_tool_contract() {
         );
         assert_eq!(
             tool["annotations"]["openWorldHint"],
-            matches!(
-                tool["name"].as_str(),
-                Some("find_examples" | "prepare_candidate_patch")
-            )
+            matches!(tool["name"].as_str(), Some("prepare_candidate_patch"))
         );
         assert_eq!(tool["outputSchema"]["type"], "object");
     }
@@ -116,7 +113,6 @@ fn openai_tool_contract() {
         .find(|tool| tool["name"] == "status")
         .unwrap();
     for (name, title) in [
-        ("detect_dead_code", "Detect dead code"),
         ("check_index_coverage", "Check coverage"),
         ("check_framework_gates", "Check framework gates"),
         ("expand", "Expand context"),
@@ -171,37 +167,6 @@ fn openai_tool_contract() {
 }
 
 #[test]
-fn compact_orient_preserves_semantic_rerank_audit_metadata() {
-    let compact = compact_orient(&json!({
-        "snapshot":{"repo_revision":"abc","working_tree_digest":"00","graph_generation":1},
-        "compiled":{
-            "status":"PARTIAL",
-            "packed":{"records":[]},
-            "obligations":{"uncertainties":[]},
-            "residual":[]
-        },
-        "semantic_rerank":{
-            "backend":"local_unix_socket",
-            "status":"applied",
-            "candidates_scored":8
-        }
-    }));
-    assert_eq!(compact["semantic_rerank"]["status"], "applied");
-    assert_eq!(compact["semantic_rerank"]["candidates_scored"], 8);
-
-    let without_sidecar = compact_orient(&json!({
-        "snapshot":{},
-        "compiled":{
-            "status":"PARTIAL",
-            "packed":{"records":[]},
-            "obligations":{"uncertainties":[]},
-            "residual":[]
-        }
-    }));
-    assert!(without_sidecar["semantic_rerank"].is_null());
-}
-
-#[test]
 fn change_gate_never_turns_partial_evidence_into_a_pass() {
     let scan = json!({
         "snapshot":{"repo_revision":"abc","working_tree_digest":"00","graph_generation":1},
@@ -251,13 +216,13 @@ fn repository_gate_separates_architecture_failures_warnings_and_uncertainty() {
         "cycles":[{"packages":["a","b"]}],"totals":{"cycles":1},
         "import_resolution":{"unresolved_local":0},
         "reference_resolution":{"unresolved_local":0},
-        "coverage_gap_count":0,"coverage_gaps":[],"partial":false,
-        "architecture_plan":{"algorithm":"architecture_futures_v1"}
+        "coverage_gap_count":0,"coverage_gaps":[],"partial":false
     });
     let failed = evaluate_repository_gates(&architecture, "error", [0, 20, 50, 0, 0]);
     assert_eq!(failed["verdict"], "FAIL");
     assert_eq!(failed["would_block"], true);
     assert_eq!(failed["agent_handoff"]["cycle_indexes"], json!([0]));
+    assert!(failed["agent_handoff"].get("architecture_plan").is_none());
 
     let warning = evaluate_repository_gates(&architecture, "error", [1, 2, 50, 0, 0]);
     assert_eq!(warning["verdict"], "WARN");
@@ -488,7 +453,7 @@ fn symbol_selection_schema_keeps_legacy_arguments_and_optional_references() {
 fn compact_refactors_reports_exact_payload_tokens() {
     let structured = json!({
         "snapshot":{"repo_revision":"abc123","working_tree_digest":"00","graph_generation":9},
-        "status":"hypothetical",
+        "status":"review_required",
         "total":1,
         "truncated":false,
         "coverage_gap_count":0,
@@ -498,13 +463,8 @@ fn compact_refactors_reports_exact_payload_tokens() {
             "right":{"symbol":"right","path":"src/lib.rs"},
             "similarity":{"total":900},
             "shared_callees":[{"target":{"symbol":"save"}}],
-            "projection":{"id":"refactor1.abc","status":"hypothetical"},
-            "strategies":[{
-                "strategy_id":"strategy1.best",
-                "policy":"consolidate",
-                "recommended":true,
-                "counterfactual":{"score":812,"reasons":["structural_duplication_reduction"]}
-            }]
+            "id":"refactor1.abc",
+            "incoming_calls":[{"source":{"symbol":"caller","path":"src/main.rs"}}]
         }]
     });
 
@@ -517,18 +477,16 @@ fn compact_refactors_reports_exact_payload_tokens() {
             "language",
             "score",
             "shared_callees",
-            "projection_id",
-            "recommended_policy",
-            "counterfactual_score",
-            "reason_codes",
-            "strategy_id",
+            "candidate_id",
+            "callers",
+            "incoming_calls_count",
             "quality_checks"
         ])
     );
-    assert_eq!(compact["status"], "hypothetical");
-    assert_eq!(compact["rows"][0][6], "consolidate");
-    assert_eq!(compact["rows"][0][7], 812);
-    assert_eq!(compact["rows"][0][9], "strategy1.best");
+    assert_eq!(compact["status"], "review_required");
+    assert_eq!(compact["rows"][0][5], "refactor1.abc");
+    assert_eq!(compact["rows"][0][6], json!([["caller", 1]]));
+    assert_eq!(compact["rows"][0][7], 1);
     let mut counted = compact.clone();
     counted.as_object_mut().unwrap().remove("payload_tokens");
     let expected = Tokenizer::o200k_base()
@@ -576,12 +534,6 @@ fn compact_architecture_keeps_agent_payload_bounded_without_losing_evidence_poin
         "community_detection":{"method":"DETERMINISTIC_WEIGHTED_MODULARITY","relation_weights":{"CALLS":4,"IMPLEMENTS":4,"IMPORTS":2,"REFERENCES":1},"modularity":0.25,"iterations":2},
         "symbol_communities":symbol_communities,
         "symbol_community_detection":{"method":"DETERMINISTIC_WEIGHTED_MODULARITY","relation_weights":{"CALLS":4,"IMPLEMENTS":4},"modularity":0.25,"iterations":2,"unclustered_symbols":1},
-        "architecture_plan":{"algorithm":"architecture_futures_v1","llm_used":false,"totals":{"issues":1,"future_graphs":3},"issues":[{
-            "issue_id":"architecture-issue1.abc","kind":"PACKAGE_DEPENDENCY_CYCLE","packages":["api","core"],
-            "selected_boundary":{"source":"api","target":"core","edges":2,"relations":["CALLS"]},
-            "strategies":[{"strategy_id":"architecture-strategy1.best","policy":"invert_dependency","recommended":true,"counterfactual":{"score":820,"reasons":["package_cycle_detected"]},"predicted_graph":{"cycles_removed":1}}],
-            "agent_handoff":{"schema_version":"cgrx.agent.architecture-future.v1","strategy_id":"architecture-strategy1.best","llm_used":false}
-        }]},
         "totals":{"packages":2,"boundaries":1,"hotspots":1,"cycles":1,"communities":1,"symbol_communities":13},
         "import_resolution":{"proven":1,"external":2,"out_of_scope":0,"unresolved_local":0},
         "reference_resolution":{"proven":2,"external":1,"out_of_scope":0,"unresolved_local":0},
@@ -617,16 +569,8 @@ fn compact_architecture_keeps_agent_payload_bounded_without_losing_evidence_poin
     assert_eq!(compact["symbol_communities"][0][5], "core/store_0.ts");
     assert_eq!(compact["symbol_communities"][0][6][0], "save_0");
     assert_eq!(compact["totals"]["symbol_communities"], 13);
-    assert_eq!(compact["architecture_planner"]["llm_used"], false);
-    assert_eq!(
-        compact["architecture_futures"][0]["policy"],
-        "invert_dependency"
-    );
-    assert_eq!(compact["architecture_futures"][0]["score"], 820);
-    assert_eq!(
-        compact["architecture_futures"][0]["agent_handoff"]["llm_used"],
-        false
-    );
+    assert!(compact.get("architecture_futures").is_none());
+    assert!(compact.get("architecture_planner").is_none());
     assert_eq!(
         compact["symbol_community_detection"]["unclustered_symbols"],
         1

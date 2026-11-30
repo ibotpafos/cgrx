@@ -11,8 +11,6 @@ use std::{
     path::Path,
 };
 mod continuous;
-mod fast_anything;
-mod profile_jobs;
 mod project_checks;
 mod verification;
 pub use continuous::QualityWorker;
@@ -95,6 +93,7 @@ impl Runtime {
                         && c["finding_id"].is_string()
                         && c["content_fingerprint"].is_string()
                         && c["evidence"].is_object()
+                        && c["evidence"].get("strategies").is_none()
                         && matches!(
                             c["kind"].as_str(),
                             Some("hardcode" | "duplicate" | "dead_code")
@@ -238,8 +237,8 @@ impl Runtime {
                 .collect::<Vec<_>>();
             add(
                 "duplicate",
-                c["projection"]["id"].to_string(),
-                json!({"left":c["left"],"right":c["right"],"similarity":c["similarity"],"strategies":c["strategies"]}),
+                c["id"].to_string(),
+                json!({"left":c["left"],"right":c["right"],"similarity":c["similarity"],"shared_callees":c["shared_callees"],"incoming_calls":c["incoming_calls"]}),
                 ids,
                 c["similarity"]["total"].as_u64().unwrap_or(760) as u16,
             );
@@ -553,7 +552,7 @@ impl Runtime {
             return Err(error("cgrx.invalid_arguments", "kind must be a string"));
         }
         if operation == "get_quality_index_status" {
-            return self.quality_worker_status(root);
+            return self.quality_worker_status();
         }
         if args.get("status").is_some_and(|v| !v.is_string())
             || ["include_resolved", "include_inactive"]

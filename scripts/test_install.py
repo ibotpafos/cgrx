@@ -165,16 +165,4 @@ class HermesInstallerTests(InstallerTests):
         self.assertFalse((self.root / 'hermes-args').exists())
 
 
-class SwiftCompatibilityCiTests(unittest.TestCase):
-    def test_alias_has_compile_check_not_duplicate_suites(self):
-        ci = (ROOT / '.github/workflows/ci.yml').read_text()
-        swift_commands = [line.strip() for line in ci.splitlines()
-                          if '--features cgrx-cli/experimental-swift' in line]
-        self.assertEqual(swift_commands, [
-            'run: cargo check --locked -p cgrx-cli --features cgrx-cli/experimental-swift'])
-        self.assertIn('cargo clippy --locked --workspace --all-targets -- -D warnings', ci)
-        self.assertIn('cargo test --locked --workspace --no-fail-fast', ci)
-        self.assertIn('cargo build --locked --release -p cgrx-cli', ci)
-
-
 if __name__ == '__main__': unittest.main()

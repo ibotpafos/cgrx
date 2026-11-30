@@ -143,32 +143,7 @@ fn architecture_projects_proven_package_boundaries_cycles_and_hotspots() {
         serde_json::json!(["api", "core"])
     );
     assert_eq!(result["partial"], false);
-    assert_eq!(
-        result["architecture_plan"]["algorithm"],
-        "architecture_futures_v1"
-    );
-    assert_eq!(result["architecture_plan"]["llm_used"], false);
-    assert_eq!(
-        result["architecture_plan"]["issues"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let issue = &result["architecture_plan"]["issues"][0];
-    assert_eq!(issue["kind"], "PACKAGE_DEPENDENCY_CYCLE");
-    assert_eq!(issue["selected_boundary"]["source"], "api");
-    assert_eq!(issue["selected_boundary"]["target"], "core");
-    assert_eq!(issue["strategies"].as_array().unwrap().len(), 3);
-    assert_eq!(issue["strategies"][0]["policy"], "invert_dependency");
-    assert_eq!(issue["strategies"][0]["recommended"], true);
-    assert_eq!(issue["strategies"][0]["counterfactual"]["rank"], 1);
-    assert_eq!(issue["strategies"][0]["counterfactual"]["llm_used"], false);
-    assert_eq!(
-        issue["strategies"][0]["predicted_graph"]["cycles_removed"],
-        1
-    );
-    assert_eq!(issue["agent_handoff"]["llm_used"], false);
+    assert!(result.get("architecture_plan").is_none());
     assert_eq!(result["truncated"], false);
     assert!(result["snapshot"]["repo_revision"].is_string());
     assert_eq!(
@@ -188,14 +163,8 @@ fn architecture_projects_proven_package_boundaries_cycles_and_hotspots() {
     assert!(bounded["packages"].as_array().unwrap().len() <= 1);
     assert!(bounded["boundaries"].as_array().unwrap().len() <= 1);
     assert_eq!(bounded["truncated"], true);
-    assert_eq!(
-        bounded["architecture_plan"]["issues"][0]["strategies"][0]["policy"],
-        "preserve_and_monitor"
-    );
-    assert_eq!(
-        bounded["architecture_plan"]["issues"][0]["strategies"][1]["status"],
-        "blocked_by_gaps"
-    );
+    assert_eq!(bounded["partial"], true);
+    assert!(bounded.get("architecture_plan").is_none());
 }
 
 #[test]
@@ -364,8 +333,8 @@ fn architecture_finds_deterministic_weighted_semantic_communities() {
 }
 
 #[test]
-fn architecture_plans_high_fan_in_hotspot_futures_without_a_model() {
-    let repository = TestDirectory::new("architecture-hotspot-planner-repository");
+fn architecture_preserves_high_fan_in_hotspots() {
+    let repository = TestDirectory::new("architecture-hotspot-repository");
     git(repository.path(), &["init", "-q"]);
     git(
         repository.path(),
@@ -390,20 +359,16 @@ fn architecture_plans_high_fan_in_hotspot_futures_without_a_model() {
     }
     git(repository.path(), &["add", "."]);
     git(repository.path(), &["commit", "-qm", "fixture"]);
-    let state = TestDirectory::new("architecture-hotspot-planner-state");
+    let state = TestDirectory::new("architecture-hotspot-state");
     Runtime::index(repository.path(), state.path()).unwrap();
     let runtime = Runtime::open(state.path()).unwrap();
 
     let result = runtime.get_architecture(&scope(), 1, 20, 0).unwrap();
-    let issues = result["architecture_plan"]["issues"].as_array().unwrap();
-    assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0]["kind"], "HIGH_FAN_IN_HOTSPOT");
-    assert_eq!(issues[0]["symbol"]["symbol"], "hot");
-    assert_eq!(issues[0]["symbol"]["fan_in"], 5);
-    assert_eq!(issues[0]["strategies"][0]["policy"], "introduce_facade");
-    assert_eq!(issues[0]["strategies"][0]["recommended"], true);
-    assert_eq!(issues[0]["agent_handoff"]["llm_used"], false);
-    assert_eq!(result["architecture_plan"]["totals"]["future_graphs"], 3);
+    let hotspots = result["hotspots"].as_array().unwrap();
+    assert_eq!(hotspots.len(), 1);
+    assert_eq!(hotspots[0]["symbol"], "hot");
+    assert_eq!(hotspots[0]["fan_in"], 5);
+    assert!(result.get("architecture_plan").is_none());
 }
 
 #[test]

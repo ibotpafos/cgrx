@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { graphEvidenceQuery, runtimeAgentHandoff, runtimeEdgePresentation } from "../vendor/runtime-evidence.js";
+import { graphEvidenceQuery, runtimeAgentHandoff, runtimeEdgePresentation } from "../runtime-evidence.ts";
 
 test("runtime edge presentation is deterministic and bounded", () => {
   const style = runtimeEdgePresentation({ evidence: "observed", count: 1024, last_seen_unix_nanos: 1, environments: ["prod"] }, 60 * 86_400_000_000_000);
