@@ -112,6 +112,7 @@ impl Mcp {
             .env("CGRX_MEMORY_EMBEDDINGS", mode)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
+            .env_remove("CGRX_PAPR_SOCKET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
