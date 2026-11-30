@@ -2688,9 +2688,21 @@ fn brief_navigation_keeps_graph_evidence_and_full_output() {
 
 #[test]
 fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence() {
+    use std::os::unix::fs::PermissionsExt;
+
     let d = Dir::new();
     let a = d.repo("a", "fn Same() -> u32 { 111 }\n");
     let b = d.repo("b", "fn Same() -> u32 { 222 }\n");
+    let bridge = d.0.join("examples-bridge");
+    fs::write(
+        &bridge,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"protocol":"cgrx.github-examples.v1","candidates":[]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o700)).unwrap();
     for (env, flag, profile) in [
         (None, None, "token-efficient"),
         (None, Some("full"), "full"),
@@ -2700,11 +2712,13 @@ fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command
-            .args(["serve", "--multi-repo", "--toolset", "minimal"])
+            .args(["serve", "--multi-repo", "--toolset", "full"])
             .current_dir(&d.0)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
             .env_remove("CGRX_FAST_ANYTHING_CONFIG")
+            .env("CGRX_GITHUB_MCP_BRIDGE", &bridge)
+            .env_remove("CGRX_GITHUB_MCP_TIMEOUT_MS")
             .env("CGRX_MEMORY_EMBEDDINGS", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2731,6 +2745,22 @@ fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence
                 .contains(&format!("response profile: {profile}.")),
             "{init}"
         );
+        let examples = m.tool(
+            "find_examples",
+            json!({"repo":a,"task":"Find example callers","queries":["SomeIdentifier"]}),
+        );
+        let result = &examples["result"];
+        assert_eq!(
+            result["structuredContent"]["schema"], "cgrx.github-examples.v1",
+            "{examples}"
+        );
+        if profile == "structured-only" {
+            assert_eq!(result["content"], json!([]));
+        } else {
+            let text: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, result["structuredContent"]);
+        }
         for (repo, yes, no) in [(&a, "111", "222"), (&b, "222", "111"), (&a, "111", "222")] {
             let response = snippet(&mut m, repo);
             let result = &response["result"];

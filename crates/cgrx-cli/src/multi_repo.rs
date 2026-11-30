@@ -537,8 +537,13 @@ impl Router {
             validate_root(&root)?;
             let report = cgrx_cli::github_examples::find_examples(&root, json!(args))
                 .map_err(JsonRpcError::from)?;
+            let content = if self.response_profile == ResponseProfile::StructuredOnly {
+                json!([])
+            } else {
+                json!([{"type":"text","text":report.to_string()}])
+            };
             return Ok(json!({"jsonrpc":"2.0","id":request.id,"result":{
-                "content":[{"type":"text","text":report.to_string()}],
+                "content":content,
                 "structuredContent":report
             }}));
         }
