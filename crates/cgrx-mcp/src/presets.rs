@@ -294,8 +294,9 @@ mod tests {
         assert!(names.contains(&"ingest_runtime_evidence"));
         assert!(!names.contains(&"find_similar"));
         assert!(!names.contains(&"detect_dead_code"));
+        assert!(!names.contains(&"prepare_candidate_patch"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 27);
     }
 
     #[test]
