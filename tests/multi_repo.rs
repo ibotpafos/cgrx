@@ -2655,7 +2655,7 @@ fn papr_is_advertised_only_when_configured() {
                 json!({"repo":repo,"query":"Find target"}),
             );
             let code = if configured {
-                "cgrx.papr_unavailable"
+                "cgrx.papr_provider"
             } else {
                 "cgrx.tool_not_found"
             };

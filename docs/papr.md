@@ -12,7 +12,7 @@ session, set `CGRX_PAPR_ROOT` to the associated local worktree explicitly.
 No model or provider is started by CGRX and no network access is needed.
 Restart the server after setting the socket. CGRX advertises the tool when
 `CGRX_PAPR_SOCKET` is set to a nonempty value. If the configured provider
-cannot be reached, the call returns `cgrx.papr_unavailable`.
+cannot be reached, the call returns `cgrx.papr_provider`.
 
 Protocol: one newline-terminated JSON request
 `{schema, model, repo, revision, generation, query}` on the socket. The
