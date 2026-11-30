@@ -45,6 +45,36 @@ These paths are live Git observations, not snapshot-bound graph evidence. The
 structured path list is bounded to 20 (12 in the compact MCP response); use
 the count to detect truncation.
 
+## Incoming call chains
+
+When the target symbol and its defining file are known, run `status`, then
+call `find_usages` directly with `symbol`, repository-relative `path`,
+`scope.relation_kinds: ["CALLS"]` and the required `depth`. Match
+`source_ref` and `via_ref` in the compact rows to assemble the incoming
+chains. Check index coverage for the files used as evidence. Read the source
+when coverage is partial or an edge needs verification.
+
+Use `search_graph` to resolve an unknown or ambiguous definition. Use
+`trace_path` to find reachable symbols by hop. For example, when two handlers
+reach the same storage function through separate services, the usage edges
+identify which handler calls each service.
+
+## Shorter navigation responses
+
+Set `brief: true` on a navigation call when the task needs less context:
+
+- `status` keeps revision, freshness, running-server identity and coverage.
+  It omits refresh timing and process resource diagnostics.
+- `search_graph` may return a `path_id` column and a `paths` array when
+  indexing repeated paths reduces the response. Resolve `path_id` as a
+  zero-based index into `paths`. Symbol references, spans and paging stay
+  available. If indexing would increase the response, the `path` column stays.
+- `explain_symbol` keeps the declaration, span and graph evidence. Use
+  `get_code_snippet` to fetch the source body when you need to read it.
+
+These options affect the compact result. The `full` profile still includes
+the complete structured result.
+
 ## Small agent A/B protocol
 
 Use a fixed task set with independently specified acceptance tests and expected

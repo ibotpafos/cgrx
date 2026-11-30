@@ -76,7 +76,7 @@ roadmap. The four phases toward competitive parity are:
 ## Install with one command
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.23/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.24/install.sh | sh
 ~~~
 
 Installs to `$HOME/.local/bin/cgrx`, without sudo. Apple Silicon macOS downloads
@@ -109,7 +109,7 @@ Native Windows is not supported.
 ~~~sh
 git clone https://github.com/ibotpafos/cgrx.git
 cd cgrx
-git checkout v0.1.0-alpha.23
+git checkout v0.1.0-alpha.24
 cargo install --locked --path crates/cgrx-cli
 ~~~
 
@@ -147,9 +147,10 @@ remains an explicit coverage gap; the bounded prefix follows filesystem order.
 See [installation](docs/installation.md) for OpenCode, binary installation,
 updates, uninstalling and troubleshooting.
 
-The MCP server defaults to the `token-efficient` response profile: it returns
-only the compact text result and omits the optional `structuredContent`, avoiding
-both the full report and a duplicate compact report in model context. Use `--response-profile full` or
+The MCP server defaults to `token-efficient`, which returns the compact result
+as both text and `structuredContent` for client compatibility. Use
+`--response-profile structured-only` for clients that read `structuredContent`
+to receive the compact result once. Use `--response-profile full` or
 `CGRX_RESPONSE_PROFILE=full` for programmatic clients that need every internal
 field. `orient` accepts `quick`, `standard`, and `deep` budget presets; when its
 budget is omitted, CGRX chooses a 400-1000 token first-pass budget from the mode,

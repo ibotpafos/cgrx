@@ -180,6 +180,27 @@ fn token_efficient_profile_returns_compact_structured_content() {
 }
 
 #[test]
+fn structured_only_profile_sends_compact_payload_once() {
+    let request = json!({
+        "jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params":{"name":"status","arguments":{}}
+    });
+    let mut standard =
+        Server::new(snapshot()).with_response_profile(ResponseProfile::TokenEfficient);
+    let standard = dispatch(&mut standard, request.clone());
+    let mut structured = Server::new(snapshot())
+        .with_response_profile("structured-only".parse().expect("structured-only profile"));
+    let structured = dispatch(&mut structured, request);
+
+    assert_eq!(structured["result"]["content"], json!([]));
+    assert_eq!(
+        structured["result"]["structuredContent"],
+        standard["result"]["structuredContent"]
+    );
+    assert!(structured.to_string().len() < standard.to_string().len());
+}
+
+#[test]
 fn initialized_notification_has_no_response_frame() {
     let mut server = Server::new(snapshot());
     let response = server

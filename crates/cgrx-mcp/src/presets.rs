@@ -21,6 +21,8 @@ pub enum ResponseProfile {
     Full,
     /// Return the compact model-visible projection in both result channels.
     TokenEfficient,
+    /// Return the compact projection only as structured content.
+    StructuredOnly,
 }
 
 impl Default for ResponseProfile {
@@ -35,6 +37,7 @@ impl ResponseProfile {
         match self {
             Self::Full => "full",
             Self::TokenEfficient => "token-efficient",
+            Self::StructuredOnly => "structured-only",
         }
     }
 }
@@ -46,6 +49,7 @@ impl FromStr for ResponseProfile {
         match input.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Full),
             "token-efficient" | "token_efficient" | "compact" => Ok(Self::TokenEfficient),
+            "structured-only" => Ok(Self::StructuredOnly),
             other => Err(format!("unknown response profile: {other}")),
         }
     }
