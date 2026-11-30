@@ -59,7 +59,6 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"update_quality_candidate_status","description":"Persist a user-reported finding status with compare-and-swap versioning and bounded history. Dismissed/fixed require a reason; source is never modified.","inputSchema":{"type":"object","required":["status","expected_version"],"properties":{"finding_id":{"type":"string","maxLength":64},"candidate_id":{"type":"string"},"status":{"enum":["new","confirmed","dismissed","fixed"]},"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":1000}}}},
         {"name":"list_quality_candidates","description":"Snapshot-bound inventory of duplicate, possible dead-code and hardcoded literal candidates with global graph usage evidence and bounded reverse impact. Values are redacted; partial coverage never proves safety.","inputSchema":{"type":"object","properties":{"kind":{"enum":["duplicate","dead_code","hardcode"]},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0},"expected_snapshot":{"type":"object"}}}},
         {"name":"get_candidate_details","description":"Resolve a quality candidate ID against the current snapshot; stale IDs are rejected.","inputSchema":{"type":"object","required":["candidate_id"],"properties":{"candidate_id":{"type":"string","maxLength":64}}}},
-        {"name":"prepare_candidate_patch","description":"Return a review-only TypeScript literal-extraction diff, apply it in an isolated temporary copy and compare baseline/modified Node syntax checks. Opt in with run_project_checks to trusted format/typecheck/tests from .cgrx/quality-checks.json (copies, not a security sandbox).","inputSchema":{"type":"object","required":["candidate_id"],"properties":{"candidate_id":{"type":"string","maxLength":64},"run_project_checks":{"type":"boolean","default":false}}}},
         {"name":"suggest_refactors","description":"Similar functions with proven calls and coverage","inputSchema":{"type":"object","properties":{"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"min_score":{"type":"integer","minimum":0,"maximum":1000},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"max_documents":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_pairs":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
         {"name":"get_code_snippet","description":"Source","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"}}}},
         {"name":"check_index_coverage","description":"Coverage","inputSchema":{"type":"object","additionalProperties":false,"properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
@@ -120,18 +119,17 @@ pub(super) fn model_visible_schema() -> Value {
             props["include_inactive"] = json!({"type":"boolean","default":false});
         }
         let name = tool["name"].as_str().expect("tool name is static");
-        if matches!(name, "status" | "search_graph" | "explain_symbol") {
-            let description = match name {
-                "status" => "Omit runtime diagnostics from the compact result.",
-                "search_graph" => "Use path_id indexes into paths when smaller.",
-                _ => "Omit the source body from the compact result.",
+        if matches!(name, "status" | "search_graph") {
+            let description = if name == "status" {
+                "Omit runtime diagnostics from the compact result."
+            } else {
+                "Use path_id indexes into paths when smaller."
             };
             tool["inputSchema"]["properties"]["brief"] =
                 json!({"type":"boolean","default":false,"description":description});
         }
         let name = tool["name"].as_str().expect("tool name is static");
-        let destructive = matches!(name, "memory_forget" | "prepare_candidate_patch");
-        let open_world = name == "prepare_candidate_patch";
+        let destructive = name == "memory_forget";
         let (title, description) = tool_metadata(name)
             .unwrap_or_else(|| panic!("missing OpenAI metadata for tool {name}"));
         tool["title"] = json!(title);
@@ -139,7 +137,7 @@ pub(super) fn model_visible_schema() -> Value {
         // All managed calls may refresh persistent indexes and session state.
         // Conservative hints describe actual behavior, not just source-file writes.
         tool["annotations"] =
-            json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":open_world});
+            json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":false});
         tool["outputSchema"] = json!({"type":"object","additionalProperties":true});
     }
     let status = tools
@@ -213,10 +211,6 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         "get_candidate_details" => (
             "Inspect a quality candidate",
             "Retrieve current evidence and graph context for an opaque candidate_id returned by list_quality_candidates. Reject IDs from stale snapshots.",
-        ),
-        "prepare_candidate_patch" => (
-            "Prepare a review-only patch",
-            "Prepare a source-hash-pinned TypeScript patch. run_project_checks=true runs trusted format/typecheck/tests from .cgrx/quality-checks.json on baseline and modified copies. Returns the formatted diff and stage results. Not a security sandbox; dependencies must exist. Secrets and dead-code deletion blocked.",
         ),
         "suggest_refactors" => (
             "Suggest refactors",

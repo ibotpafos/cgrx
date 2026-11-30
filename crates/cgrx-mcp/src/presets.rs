@@ -154,7 +154,6 @@ impl Toolset {
                 "suggest_refactors",
                 "list_quality_candidates",
                 "get_candidate_details",
-                "prepare_candidate_patch",
                 "get_quality_index_status",
                 "update_quality_candidate_status",
                 "check_framework_gates",

@@ -79,8 +79,6 @@ jobs:
       - name: Validate every MCP tool in full and token-efficient profiles
         run: |
           node scripts/mcp-contract/run.mjs target/release/cgrx
-          node scripts/mcp-contract/project-checks.mjs target/release/cgrx full
-          node scripts/mcp-contract/project-checks.mjs target/release/cgrx token-efficient
       - run: python3 scripts/smoke_mcp.py target/release/cgrx
       - name: Native MCP resource lifecycle and 24-session regression
         run: CGRX_TEST_BINARY=target/release/cgrx python3 -m unittest discover -s scripts -p test_mcp_resources.py

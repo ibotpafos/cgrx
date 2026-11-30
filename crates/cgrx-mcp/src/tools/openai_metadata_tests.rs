@@ -57,15 +57,9 @@ fn openai_tool_contract() {
         assert_eq!(tool["annotations"]["readOnlyHint"], false);
         assert_eq!(
             tool["annotations"]["destructiveHint"],
-            matches!(
-                tool["name"].as_str(),
-                Some("memory_forget" | "prepare_candidate_patch")
-            )
+            tool["name"] == "memory_forget"
         );
-        assert_eq!(
-            tool["annotations"]["openWorldHint"],
-            matches!(tool["name"].as_str(), Some("prepare_candidate_patch"))
-        );
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
         assert_eq!(tool["outputSchema"]["type"], "object");
     }
     let scope = bounded_scope_schema();

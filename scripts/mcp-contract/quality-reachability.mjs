@@ -14,6 +14,6 @@ try {
  const list=await call('list_quality_candidates',{limit:100});
  const dead=list.candidates.filter(c=>c.kind==='dead_code');
  const c=list.candidates.find(c=>c.kind==='hardcode');
- const patch=await call('prepare_candidate_patch',{candidate_id:c.id});
- console.log(JSON.stringify({private_cycle_detected:dead.some(c=>c.evidence.members?.length===2),public_chain_reported:dead.some(c=>['entry','retained'].includes(c.evidence.symbol?.symbol)),patch_status:patch.status,diff_applied:patch.patch_verification?.diff_applied??false,syntax_status:patch.patch_verification?.status??'unavailable',source_unchanged:fs.readFileSync(file,'utf8')===source}));
+ const detail=await call('get_candidate_details',{candidate_id:c.id});
+ console.log(JSON.stringify({private_cycle_detected:dead.some(c=>c.evidence.members?.length===2),public_chain_reported:dead.some(c=>['entry','retained'].includes(c.evidence.symbol?.symbol)),hardcode_candidate_confirmed:detail.candidate.id===c.id,source_unchanged:fs.readFileSync(file,'utf8')===source}));
 } finally {if(client)await client.close();fs.rmSync(repo,{recursive:true,force:true});}

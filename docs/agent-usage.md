@@ -71,8 +71,6 @@ Set `brief: true` on a navigation call when the task needs less context:
   indexing repeated paths reduces the response. Resolve `path_id` as a
   zero-based index into `paths`. Symbol references, spans and paging stay
   available. If indexing would increase the response, the `path` column stays.
-- `explain_symbol` keeps the declaration, span and graph evidence. Use
-  `get_code_snippet` to fetch the source body when you need to read it.
 
 These options affect the compact result. The `full` profile still includes
 the complete structured result.

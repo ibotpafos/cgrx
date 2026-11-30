@@ -374,7 +374,7 @@ impl Router {
         if request.method == "tools/list" {
             let mut schema: Vec<_> = tool_schema()
                 .iter()
-                .filter(|tool| self.toolset.allows(tool["name"].as_str().unwrap()))
+                .filter(|tool| self.transport.allows_tool(tool["name"].as_str().unwrap()))
                 .cloned()
                 .collect();
             for tool in &mut schema {
@@ -404,7 +404,7 @@ impl Router {
         let id = request.id.clone().unwrap();
         // Reject invalid memory input without loading a graph, queuing behind
         // inference work, or starting any repository mutation.
-        let validation = if !is_public_tool(&name) || !self.toolset.allows(&name) {
+        let validation = if !is_public_tool(&name) || !self.transport.allows_tool(&name) {
             Err(error("cgrx.tool_not_found", "unknown or disabled tool"))
         } else {
             cgrx_mcp::validate_memory_arguments(&name, &request.params["arguments"])

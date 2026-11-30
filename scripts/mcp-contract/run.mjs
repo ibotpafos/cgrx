@@ -31,11 +31,11 @@ try {
   };
   try {
    ({tools}=await client.listTools());assert.equal(new Set(tools.map(t=>t.name)).size,tools.length);
-   for(const name of ['explain_symbol','find_examples']) {
+   for(const name of ['explain_symbol','find_examples','prepare_candidate_patch','papr_search_calls']) {
     assert.ok(!tools.some(t=>t.name===name),'retired tool is advertised: '+name);
     await assert.rejects(client.callTool({name,arguments:{repo}}),e=>e.data?.code==='cgrx.tool_not_found');
    }
-   for(const name of ['list_quality_candidates','get_candidate_details','prepare_candidate_patch','get_quality_index_status','update_quality_candidate_status'])assert.ok(tools.some(t=>t.name===name),`missing required ${name}`);
+   for(const name of ['list_quality_candidates','get_candidate_details','get_quality_index_status','update_quality_candidate_status'])assert.ok(tools.some(t=>t.name===name),`missing required ${name}`);
    for(const t of tools){assert.equal(t.outputSchema?.type,'object');assert.ok(t.inputSchema.required?.includes('repo'));}
    await invoke('status');await invoke('search_graph',{query:'alpha',language:'typescript'});await invoke('get_outline',{path:'service.ts'});
    const architecture=await invoke('get_architecture',{scope:'**',limit:10});
@@ -64,7 +64,9 @@ try {
    await invoke('expand',{handle:handle??'missing',budget:2000},handle?null:e=>/handle/i.test(String(e))&&[-32602,-32004].includes(e.code));
    await invoke('ingest_runtime_evidence',{input_path:'missing-contract-trace.ndjson',format:'ndjson'},e=>[-32602,-32020].includes(e.code)&&e.data?.code==='cgrx.invalid_runtime_path');
    const list=await invoke('list_quality_candidates',{limit:100});const c=list.raw.candidates.find(c=>c.kind==='hardcode');assert.ok(c);
-   await invoke('get_candidate_details',{candidate_id:c.id});const before=fs.readFileSync(path.join(repo,'service.ts'),'utf8');const prepared=await invoke('prepare_candidate_patch',{candidate_id:c.id});assert.equal(prepared.raw.patch_verification.diff_applied,true);assert.equal(prepared.raw.patch_verification.source_modified,false);assert.equal(prepared.raw.patch_verification.tests.status,'not_run');assert.equal(fs.readFileSync(path.join(repo,'service.ts'),'utf8'),before);
+   const detail=await invoke('get_candidate_details',{candidate_id:c.id});
+   assert.equal(detail.raw.candidate.id,c.id);
+   const before=fs.readFileSync(path.join(repo,'service.ts'),'utf8');
    await invoke('update_quality_candidate_status',{candidate_id:c.id,status:'confirmed',expected_version:0,reason:'CI contract fixture'});
    let background;for(let i=0;i<50;i++){background=(await invoke('get_quality_index_status')).raw;if(background.phase==='ready'&&background.fresh)break;await new Promise(r=>setTimeout(r,100));}assert.equal(background.phase,'ready');assert.equal(background.fresh,true);
    const record={fact:'Contract test fixture decision',confidence:700,source_kind:'user',source_ref:'contract://fixture/user-note',memory_kind:'semantic'};
@@ -88,7 +90,6 @@ try {
    await invoke('memory_recall',{query:'Contract test fixture',limit:5});
    await invoke('memory_update',{id,expected_version:1,reason:'contract update',record:{...record,fact:'Updated contract fixture decision'}});
    await invoke('memory_forget',{id,expected_version:2});
-   await invoke('papr_search_calls',{query:'Find alpha callers'},e=>e.data?.code==='cgrx.papr_unavailable');
    fs.writeFileSync(path.join(repo,'service.ts'),before.replace('https://example.invalid/api','configured-at-runtime'));
    await invoke('list_quality_candidates',{include_inactive:true});
    const resolved=await invoke('update_quality_candidate_status',{finding_id:c.finding_id,status:'fixed',expected_version:1,reason:'fixture endpoint removed after review'});assert.equal(resolved.raw.still_detected,false);

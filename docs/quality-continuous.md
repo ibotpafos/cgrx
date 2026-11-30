@@ -2,7 +2,7 @@
 
 ## Contract gate
 
-`npm ci --prefix scripts/mcp-contract --ignore-scripts` followed by `node scripts/mcp-contract/run.mjs target/release/cgrx`. The pinned official MCP SDK 1.25.2 validates every advertised tool in full and token-efficient profiles. Unknown/new tools without a fixture case fail the gate. Successful compact responses must have equal structuredContent and text JSON. Explicit negatives cover a missing runtime-evidence file and the intentionally unconfigured optional Papr provider. Temporary repositories and lexical-only memory keep the test local and isolated. The integration CI job runs this on Linux and macOS; local execution does not claim a remote CI run.
+`npm ci --prefix scripts/mcp-contract --ignore-scripts` followed by `node scripts/mcp-contract/run.mjs target/release/cgrx`. The pinned official MCP SDK 1.25.2 validates every advertised tool in full and token-efficient profiles. Unknown/new tools without a fixture case fail the gate. Successful compact responses must have equal structuredContent and text JSON. The suite checks a missing runtime-evidence file and verifies that an unconfigured Papr tool is omitted and rejected. Temporary repositories and lexical-only memory keep the test local and isolated. The integration CI job runs this on Linux and macOS; local execution does not claim a remote CI run.
 
 ## Producer and incremental work
 
@@ -39,7 +39,7 @@ layout benchmark, install the profiler separately, run `npm ci`, then run
 
 `list_quality_candidates` hides dismissed/fixed by default. Use status, include_resolved and include_inactive to inspect decisions/history. A finding absent from a bounded/partial index is not automatically proved fixed. `fixed` is an explicit user-reported resolution, with still_detected=true while it remains in current detection. A substantive change reopens even a manually fixed finding. Pagination snapshot describes code; restart pagination after mutating triage.
 
-Triage state is quality-finding-states-v1.json, separate from disposable graph caches. No source literals are retained: site facts carry offsets, identifiers and content hashes. Patch preparation remains review-only and never deletes unproven dead code or changes source automatically.
+Triage state is quality-finding-states-v1.json, separate from disposable graph caches. No source literals are retained: site facts carry offsets, identifiers and content hashes. Use [candidate details](quality-mvp.md) to inspect evidence before editing source.
 
 For dead-code triage, start CGRX with `--toolset full`, then call
 `list_quality_candidates` with the worktree's `repo` and `kind: "dead_code"`.

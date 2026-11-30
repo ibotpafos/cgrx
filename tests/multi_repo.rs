@@ -310,12 +310,8 @@ fn multi_repo_lazy_schema_and_notifications() {
     );
     let r = m.rpc("tools/list", json!({}));
     let ts = r["result"]["tools"].as_array().unwrap();
-    assert_eq!(ts.len(), cgrx_mcp::Toolset::Full.names().len());
-    for name in [
-        "list_quality_candidates",
-        "get_candidate_details",
-        "prepare_candidate_patch",
-    ] {
+    assert_eq!(ts.len(), 26);
+    for name in ["list_quality_candidates", "get_candidate_details"] {
         assert!(ts.iter().any(|t| t["name"] == name));
     }
     for t in ts {
@@ -2373,6 +2369,7 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
             .current_dir(&d.0)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
+            .env_remove("CGRX_PAPR_SOCKET")
             .env("CGRX_USAGE_LOG", &log)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2401,16 +2398,16 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
         );
         let listed = m.rpc("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().unwrap();
+        let advertised = |name: &str| selected.allows(name) && name != "papr_search_calls";
         let expected: Vec<_> = schema
             .iter()
-            .filter(|t| selected.allows(t["name"].as_str().unwrap()))
+            .filter(|t| advertised(t["name"].as_str().unwrap()))
             .map(|t| &t["name"])
             .collect();
         assert_eq!(
             tools.iter().map(|t| &t["name"]).collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(tools.len(), selected.names().len());
         for tool in schema.iter().chain([
             &json!({"name":"find_similar"}),
             &json!({"name":"detect_dead_code"}),
@@ -2421,7 +2418,7 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
                 name,
                 json!({"repo": d.0.join("PRIVATE_SENTINEL"), "fact": ""}),
             );
-            if selected.allows(name) {
+            if advertised(name) {
                 assert!(
                     response["error"]["data"]["code"].is_string(),
                     "{name}: {response}"
@@ -2481,10 +2478,6 @@ fn brief_navigation_keeps_graph_evidence_and_full_output() {
             "search_graph",
             json!({"repo":repo,"query":"route","limit":10}),
         ),
-        (
-            "explain_symbol",
-            json!({"repo":repo,"symbol":"finish","scope":{"include":["**/*"]},"depth":2}),
-        ),
     ] {
         let default = m.tool(name, args.clone());
         args["brief"] = json!(true);
@@ -2525,16 +2518,6 @@ fn brief_navigation_keeps_graph_evidence_and_full_output() {
                 }
                 assert_eq!(json!(rows), standard["rows"]);
                 assert_eq!(compact["page"], standard["page"]);
-            }
-            "explain_symbol" => {
-                assert!(full["definition"]["source"].is_string());
-                assert!(compact["definition"].get("source").is_none());
-                assert_eq!(
-                    compact["definition"]["span"],
-                    standard["definition"]["span"]
-                );
-                assert_eq!(compact["callers"], standard["callers"]);
-                assert_eq!(compact["usages"], standard["usages"]);
             }
             _ => unreachable!(),
         }
@@ -2628,15 +2611,65 @@ fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence
 }
 
 #[test]
+fn papr_is_advertised_only_when_configured() {
+    let dir = Dir::new();
+    let repo = dir.repo(
+        "papr",
+        "fn target() {}
+",
+    );
+    for args in [vec!["--multi-repo"], vec!["--root", repo.to_str().unwrap()]] {
+        for configured in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
+            command
+                .args(["serve", "--toolset", "standard"])
+                .args(&args)
+                .env_remove("CGRX_TOOLSET")
+                .env_remove("CGRX_PAPR_SOCKET")
+                .env("CGRX_MEMORY_EMBEDDINGS", "off")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if configured {
+                command.env("CGRX_PAPR_SOCKET", dir.0.join("provider.sock"));
+            }
+            let mut child = command.spawn().unwrap();
+            let input = child.stdin.take().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            let mut client = Mcp {
+                child,
+                input,
+                output,
+            };
+            let list = client.rpc("tools/list", json!({}));
+            assert_eq!(
+                list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "papr_search_calls"),
+                configured
+            );
+            let result = client.tool(
+                "papr_search_calls",
+                json!({"repo":repo,"query":"Find target"}),
+            );
+            let code = if configured {
+                "cgrx.papr_unavailable"
+            } else {
+                "cgrx.tool_not_found"
+            };
+            error(&result, code);
+        }
+    }
+}
+
+#[test]
 fn single_repo_presets_match_the_wire_schema_and_reject_unadvertised_tools() {
     use cgrx_core::{Hash32, RepoSnapshot};
     use cgrx_mcp::{Server, Toolset};
     let schema: Vec<Value> = serde_json::from_str(&cgrx_mcp::model_visible_schema_json()).unwrap();
-    for (preset, count) in [
-        (Toolset::Minimal, 10),
-        (Toolset::Standard, 18),
-        (Toolset::Full, 28),
-    ] {
+    for preset in [Toolset::Minimal, Toolset::Standard, Toolset::Full] {
         let mut server = Server::new(RepoSnapshot {
             repo_revision: String::new(),
             working_tree_digest: Hash32([0; 32]),
@@ -2653,17 +2686,22 @@ fn single_repo_presets_match_the_wire_schema_and_reject_unadvertised_tools() {
         )
         .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), count);
-        assert_eq!(tools.len(), preset.names().len());
-        for name in preset.names() {
-            assert!(tools.iter().any(|tool| tool["name"] == *name), "{name}");
+        let expected: Vec<_> = preset
+            .names()
+            .iter()
+            .copied()
+            .filter(|name| server.allows_tool(name))
+            .collect();
+        assert_eq!(tools.len(), expected.len());
+        for name in expected {
+            assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
         }
         for tool in schema.iter().chain([
             &json!({"name":"find_similar"}),
             &json!({"name":"detect_dead_code"}),
         ]) {
             let name = tool["name"].as_str().unwrap();
-            if preset.allows(name) {
+            if server.allows_tool(name) {
                 continue;
             }
             let response: Value = serde_json::from_str(

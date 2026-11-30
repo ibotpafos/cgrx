@@ -470,5 +470,3 @@ Versions and declared licenses from Cargo.lock / Cargo metadata.
 | zune-jpeg-0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
 
 | ast-grep-core-0.45.2 | MIT | https://github.com/ast-grep/ast-grep |
-
-| similar-2.7.0 | Apache-2.0 | https://github.com/mitsuhiko/similar |

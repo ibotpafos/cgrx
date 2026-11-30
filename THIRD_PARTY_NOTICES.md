@@ -53,7 +53,3 @@ Their ISC license notices are retained in [licenses/d3-ISC.txt](licenses/d3-ISC.
 
 Syntax-only review hints use ast-grep-core 0.45.2 (MIT).
 Upstream: https://github.com/ast-grep/ast-grep .
-
-## similar
-
-Review-only patches use similar 2.7.0 (Apache-2.0), https://github.com/mitsuhiko/similar .

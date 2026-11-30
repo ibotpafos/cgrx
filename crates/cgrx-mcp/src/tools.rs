@@ -387,6 +387,14 @@ impl Server {
         self
     }
 
+    /// Check the active preset and the optional local provider configuration.
+    #[must_use]
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.toolset.allows(name)
+            && (name != "papr_search_calls"
+                || std::env::var_os("CGRX_PAPR_SOCKET").is_some_and(|value| !value.is_empty()))
+    }
+
     /// Select whether MCP responses contain full or compact structured output.
     #[must_use]
     pub fn with_response_profile(mut self, response_profile: ResponseProfile) -> Self {
@@ -594,7 +602,7 @@ impl Server {
                 schema
                     .as_array_mut()
                     .unwrap()
-                    .retain(|tool| self.toolset.allows(tool["name"].as_str().unwrap()));
+                    .retain(|tool| self.allows_tool(tool["name"].as_str().unwrap()));
                 Ok(json!({"tools": schema}))
             }
             "tools/call" => self.call_tool(request.params),
@@ -613,7 +621,7 @@ impl Server {
     fn call_tool(&mut self, params: Value) -> Result<Value, JsonRpcError> {
         let call: ToolCall = from_value(params)?;
         // Gate disabled tools: clients may only call tools in the active toolset.
-        if !self.toolset.allows(call.name.as_str()) {
+        if !self.allows_tool(call.name.as_str()) {
             return Err(JsonRpcError::typed(
                 -32602,
                 "cgrx.tool_not_found",
@@ -625,16 +633,14 @@ impl Server {
             ));
         }
         validate_memory_arguments(&call.name, &call.arguments)?;
-        let brief = matches!(
-            call.name.as_str(),
-            "status" | "search_graph" | "explain_symbol"
-        ) && call
-            .arguments
-            .get("brief")
-            .cloned()
-            .map(from_value::<bool>)
-            .transpose()?
-            .unwrap_or(false);
+        let brief = matches!(call.name.as_str(), "status" | "search_graph")
+            && call
+                .arguments
+                .get("brief")
+                .cloned()
+                .map(from_value::<bool>)
+                .transpose()?
+                .unwrap_or(false);
         if call.name == "memory_record_batch" {
             validate_memory_repo(self.memory_store()?, call.arguments["repo"].as_str())?;
         }
@@ -858,7 +864,6 @@ impl Server {
             "find_usages" => self.find_usages(from_value(call.arguments)?)?,
             "list_quality_candidates"
             | "get_candidate_details"
-            | "prepare_candidate_patch"
             | "get_quality_index_status"
             | "update_quality_candidate_status" => self
                 .backend

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use cgrx_capsule::Tokenizer;
 use cgrx_cli::{Runtime, RuntimeEvidenceFormat};
-use cgrx_core::{Hash32, QueryRequest, RelationKind, RepoSnapshot, Scope};
+use cgrx_core::{Hash32, QueryRequest, RelationKind, Scope};
 use cgrx_mcp::{
     Server, Toolset, gate_to_sarif, model_visible_schema_json, resolve_response_profile,
     resolve_toolset,
@@ -33,7 +33,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected init, index, observe, serve, visualize, search, orient, status, check-gates, schema, skill, usage-report, or bench"
+            "expected index, observe, serve, visualize, search, orient, status, check-gates, schema, skill, usage-report, or bench"
                 .to_owned(),
         );
     };
@@ -44,7 +44,6 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             println!("cgrx {}", env!("CARGO_PKG_VERSION"));
         }
-        "init" => init(args.get(1).map(PathBuf::from))?,
         "index" => index(&args[1..])?,
         "observe" => observe(&args[1..])?,
         "serve" => serve(&args[1..])?,
@@ -742,17 +741,6 @@ fn query_request(args: &[String]) -> Result<QueryRequest, String> {
     })
 }
 
-fn init(path: Option<PathBuf>) -> Result<(), String> {
-    let root = path.unwrap_or_else(|| PathBuf::from("."));
-    let state = root.join(".cgrx");
-    fs::create_dir_all(&state).map_err(|error| error.to_string())?;
-    let snapshot = current_snapshot(&root)?;
-    let bytes = serde_json::to_vec_pretty(&snapshot).map_err(|error| error.to_string())?;
-    fs::write(state.join("snapshot.json"), bytes).map_err(|error| error.to_string())?;
-    println!("initialized={}", state.display());
-    Ok(())
-}
-
 fn serve(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--multi-repo") {
         if optional_flag(args, "--scip").is_some() {
@@ -1324,23 +1312,6 @@ fn parse_u32(value: &str, name: &str) -> Result<u32, String> {
     value
         .parse()
         .map_err(|_| format!("{name} must be an integer"))
-}
-
-fn current_snapshot(root: &Path) -> Result<RepoSnapshot, String> {
-    let revision = git(root, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "unborn".to_owned());
-    let status =
-        git(root, &["status", "--porcelain=v1", "--untracked-files=all"]).unwrap_or_default();
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(blake3::hash(status.as_bytes()).as_bytes());
-    let graph_generation = env::var("CGRX_GRAPH_GENERATION")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    Ok(RepoSnapshot {
-        repo_revision: revision,
-        working_tree_digest: Hash32(digest),
-        graph_generation,
-    })
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {

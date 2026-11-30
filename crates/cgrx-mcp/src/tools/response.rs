@@ -33,11 +33,6 @@ pub(super) fn shorten_navigation_result(tool: &str, result: &mut Value) {
                 status.remove("refresh_timing");
             }
         }
-        "explain_symbol" => {
-            if let Some(definition) = result["definition"].as_object_mut() {
-                definition.remove("source");
-            }
-        }
         "search_graph" => {
             let Some(column) = result["cols"]
                 .as_array()

@@ -3,7 +3,6 @@
 MCP tools (full toolset; repo is an absolute Git root):
 - list_quality_candidates {repo, kind?: duplicate|dead_code|hardcode, offset?: 0, limit?: 20, expected_snapshot?: <snapshot returned by previous page>}.
 - get_candidate_details {repo, candidate_id}.
-- prepare_candidate_patch {repo, candidate_id}.
 
 The index is built lazily on first request, cached in runtime memory and persisted in the managed state directory as quality-candidates-v1.json. Every refreshed graph/source snapshot invalidates candidate IDs. This is not an independent always-running background scanner.
 
@@ -13,6 +12,9 @@ Hardcodes: AST string assignments in Rust, Python and TypeScript, with credentia
 
 Graph context: global incoming evidence plus reverse impact depth 2, at most 50 affected symbols. Partial coverage and traversal truncation are exposed, never treated as proof of safety.
 
-Patch preparation: review-only unified diff with BLAKE3 source precondition, maximum 16 KiB output. Only extraction of non-sensitive TypeScript endpoint/path literals to a uniquely named module constant is automatic. It does not externalize configuration. Directives/shebang/BOM, multiline literals, credential-containing files and ambiguous remediation are blocked. Dead-code deletion and duplicate consolidation require manual semantics-aware planning. Source is never changed by any of the three tools.
+Use the candidate details to locate the finding and assess graph impact.
+Edit the source in the worktree and run the project's checks for the affected
+scope. Re-list candidates and record the decision with
+`update_quality_candidate_status`.
 
-Dependencies: existing ast-grep/Tree-sitter for syntax and BLAKE3 for fingerprints; similar =2.7.0 for standard unified diffs (https://github.com/mitsuhiko/similar). No model or cloud service required. Each candidate kind is capped at 300 records; omissions are explicit CANDIDATE_LIMIT gaps. Similar 2.7.0 is Apache-2.0 licensed.
+Dependencies: existing ast-grep/Tree-sitter for syntax and BLAKE3 for fingerprints. No model or cloud service required. Each candidate kind is capped at 300 records; omissions are explicit CANDIDATE_LIMIT gaps.
