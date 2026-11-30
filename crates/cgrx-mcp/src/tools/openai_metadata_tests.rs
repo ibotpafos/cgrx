@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn graph_tool_descriptions_distinguish_call_edges_from_reachability() {
+    let tools = model_visible_schema();
+    let describe = |name| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+
+    assert!(describe("find_usages").contains("call chains"));
+    assert!(describe("find_usages").contains("exact path"));
+    assert!(describe("trace_path").contains("reachable"));
+}
+
+#[test]
 fn graph_tools_advertise_dependency_and_containment_scopes() {
     let tools = model_visible_schema();
     for (name, kinds) in [

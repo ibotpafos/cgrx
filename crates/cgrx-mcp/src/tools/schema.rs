@@ -123,6 +123,16 @@ pub(super) fn model_visible_schema() -> Value {
             props["include_inactive"] = json!({"type":"boolean","default":false});
         }
         let name = tool["name"].as_str().expect("tool name is static");
+        if matches!(name, "status" | "search_graph" | "explain_symbol") {
+            let description = match name {
+                "status" => "Omit runtime diagnostics from the compact result.",
+                "search_graph" => "Use path_id indexes into paths when smaller.",
+                _ => "Omit the source body from the compact result.",
+            };
+            tool["inputSchema"]["properties"]["brief"] =
+                json!({"type":"boolean","default":false,"description":description});
+        }
+        let name = tool["name"].as_str().expect("tool name is static");
         let destructive = matches!(name, "memory_forget" | "prepare_candidate_patch");
         let open_world = matches!(name, "find_examples" | "prepare_candidate_patch");
         let (title, description) = tool_metadata(name)
@@ -185,7 +195,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "trace_path" => (
             "Trace relations",
-            "Trace selected relations; path or symbol_ref selects definitions.",
+            "List reachable symbols by hop. Use find_usages for incoming edges. Select by path or symbol_ref.",
         ),
         "papr_search_calls" => (
             "Find calls with local Papr",
@@ -193,7 +203,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "find_usages" => (
             "Find usages",
-            "Find proven calls, imports, references and implementations; scope selects relations, symbol_ref selects definitions.",
+            "Proven incoming edges for call chains, imports, references and implementations. Select by symbol and exact path, or symbol_ref. Scope selects relations.",
         ),
         "get_quality_index_status" => (
             "Check background quality index",

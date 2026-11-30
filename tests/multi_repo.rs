@@ -2592,15 +2592,111 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
 }
 
 #[test]
+fn brief_navigation_keeps_graph_evidence_and_full_output() {
+    let d = Dir::new();
+    let repo = d.repo(
+        "brief",
+        concat!(
+            "fn finish() -> u32 { 7 }\n",
+            "fn route_blue() -> u32 { finish() }\n",
+            "fn route_green() -> u32 { finish() }\n",
+            "fn route_red() -> u32 { finish() }\n",
+            "fn route_yellow() -> u32 { finish() }\n",
+            "fn route_orange() -> u32 { finish() }\n",
+        ),
+    );
+    let mut m = Mcp::new(&d.0, "1", &d.0.join("usage.jsonl"));
+    for (name, mut args) in [
+        ("status", json!({"repo":repo})),
+        (
+            "search_graph",
+            json!({"repo":repo,"query":"route","limit":10}),
+        ),
+        (
+            "explain_symbol",
+            json!({"repo":repo,"symbol":"finish","scope":{"include":["**/*"]},"depth":2}),
+        ),
+    ] {
+        let default = m.tool(name, args.clone());
+        args["brief"] = json!(true);
+        let brief = m.tool(name, args);
+        let text = |response: &Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        let standard = text(&default);
+        let compact = text(&brief);
+        assert!(
+            compact.to_string().len() < standard.to_string().len(),
+            "{name}"
+        );
+        assert_eq!(compact["repo"], standard["repo"]);
+        let full = &brief["result"]["structuredContent"];
+        match name {
+            "status" => {
+                assert!(full["resource_control"].is_object());
+                assert!(compact.get("resource_control").is_none());
+                for key in ["server", "freshness", "gaps", "at"] {
+                    assert_eq!(compact[key], standard[key]);
+                }
+            }
+            "search_graph" => {
+                assert!(full["matches"].is_array());
+                let old = standard["cols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|v| v == "path")
+                    .unwrap();
+                assert_eq!(compact["cols"][old], "path_id");
+                let mut rows = compact["rows"].as_array().unwrap().clone();
+                for row in &mut rows {
+                    let id = row[old].as_u64().unwrap() as usize;
+                    row[old] = compact["paths"][id].clone();
+                }
+                assert_eq!(json!(rows), standard["rows"]);
+                assert_eq!(compact["page"], standard["page"]);
+            }
+            "explain_symbol" => {
+                assert!(full["definition"]["source"].is_string());
+                assert!(compact["definition"].get("source").is_none());
+                assert_eq!(
+                    compact["definition"]["span"],
+                    standard["definition"]["span"]
+                );
+                assert_eq!(compact["callers"], standard["callers"]);
+                assert_eq!(compact["usages"], standard["usages"]);
+            }
+            _ => unreachable!(),
+        }
+    }
+    let single = m.tool(
+        "search_graph",
+        json!({"repo":repo,"query":"finish","limit":1,"brief":true}),
+    );
+    let compact: Value =
+        serde_json::from_str(single["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        compact["cols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "path")
+    );
+    assert!(compact.get("paths").is_none());
+}
+
+#[test]
 fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence() {
     let d = Dir::new();
     let a = d.repo("a", "fn Same() -> u32 { 111 }\n");
     let b = d.repo("b", "fn Same() -> u32 { 222 }\n");
-    for (env, flag, full) in [
-        (None, None, false),
-        (None, Some("full"), true),
-        (Some("compact"), Some("full"), false),
-        (Some("full"), Some("token-efficient"), true),
+    for (env, flag, profile) in [
+        (None, None, "token-efficient"),
+        (None, Some("full"), "full"),
+        (Some("compact"), Some("full"), "token-efficient"),
+        (Some("full"), Some("token-efficient"), "full"),
+        (None, Some("structured-only"), "structured-only"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command
@@ -2628,7 +2724,6 @@ fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence
             output,
         };
         let init = m.rpc("initialize", json!({}));
-        let profile = if full { "full" } else { "token-efficient" };
         assert!(
             init["result"]["instructions"]
                 .as_str()
@@ -2640,13 +2735,17 @@ fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence
             let response = snippet(&mut m, repo);
             let result = &response["result"];
             assert!(result["structuredContent"].is_object(), "{response}");
-            let visible: Value =
-                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            let visible: Value = if profile == "structured-only" {
+                assert_eq!(result["content"], json!([]));
+                result["structuredContent"].clone()
+            } else {
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+            };
             assert_eq!(visible["repo"], json!(repo));
             let source = visible["source"].as_str().unwrap();
             assert!(source.contains(yes), "{response}");
             assert!(!source.contains(no), "{response}");
-            if full {
+            if profile == "full" {
                 assert!(
                     result["structuredContent"]["source"]
                         .as_str()
