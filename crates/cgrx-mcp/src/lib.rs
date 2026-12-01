@@ -12,6 +12,6 @@ pub use sarif::{
     LineResolver, SarifResult, gate_to_sarif, severity_level, to_sarif, verdict_level,
 };
 pub use tools::{
-    BackendError, Server, ToolBackend, model_visible_schema_json, revision_bound_handle,
-    validate_memory_arguments,
+    BackendError, SHARED_MEMORY_REPO, Server, ToolBackend, model_visible_schema_json,
+    revision_bound_handle, validate_memory_arguments,
 };

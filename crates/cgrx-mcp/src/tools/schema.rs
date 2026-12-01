@@ -67,7 +67,7 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"status","description":"Check repository revision, index freshness and gaps; paths_or_scope defaults to the full repository.","inputSchema":{"type":"object","properties":{"paths_or_scope":{}}}},
         {"name":"memory_record","inputSchema":memory_record_schema.clone()},
         {"name":"memory_record_batch","inputSchema":{"type":"object","additionalProperties":false,
-            "required":["repo","records"],"properties":{"repo":{"type":"string","description":"Absolute Git worktree root."},
+            "required":["repo","records"],"properties":{"repo":{"type":"string"},
             "records":{"type":"array","minItems":1,"maxItems":max_batch,"items":{
                 "description":"Use memory_record fields except repo. Invalid items receive an individual error."
             }}}}},
@@ -117,6 +117,13 @@ pub(super) fn model_visible_schema() -> Value {
             props["status"] = json!({"enum":["new","confirmed","dismissed","fixed"]});
             props["include_resolved"] = json!({"type":"boolean","default":false});
             props["include_inactive"] = json!({"type":"boolean","default":false});
+        }
+        if tool["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("memory_"))
+        {
+            tool["inputSchema"]["properties"]["repo"]["description"] =
+                json!("Absolute Git worktree root or @shared for explicit local shared memory.");
         }
         let name = tool["name"].as_str().expect("tool name is static");
         if matches!(name, "status" | "search_graph") {
@@ -250,7 +257,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "memory_record_batch" => (
             "Record agent memories in a batch",
-            "Save separate memory_record items for one worktree. Returns created/duplicate/error in input order without echoing note text. Invalid items do not stop the batch. Reconcile cgrx.memory_write_uncertain before retrying.",
+            "Save separate memory_record items in one worktree or @shared. Returns created/duplicate/error in input order without echoing note text. Invalid items do not stop the batch. Reconcile cgrx.memory_write_uncertain before retrying.",
         ),
         "memory_recall" => (
             "Recall agent memory",

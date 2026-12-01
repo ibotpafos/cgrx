@@ -2,8 +2,29 @@
 
 Use only memory tools advertised by the current CGRX server. `standard` and
 `full` expose record, recall, update and forget; `minimal` exposes recall only.
-Pass the canonical absolute Git worktree root as `repo`. Memory is isolated
-by worktree: another clone or worktree does not automatically share it.
+Pass the canonical absolute Git worktree root as `repo` for project memory.
+For explicitly shared, local notes use `repo: "@shared"` on servers that
+advertise it. It needs no Git root or `status`. Use a non-code `source_kind`
+and `source_ref` for shared writes, omitting `rev` and code fields.
+
+Project recalls search their own worktree only. Recall shared notes separately
+when they are relevant, using a sanitized query. Save only general, sanitized
+notes in `@shared`. Keep private facts, references and source in their project.
+
+## Learn from repeated failures
+
+1. Before repeating a failed approach, recall `procedural` with the symptom
+   and what you already know. Recall `episodic` separately for past outcomes
+   when no procedure fits. Verify scope and evidence before acting.
+2. After recovering, save a short `episodic` note with a distinct `event_id`,
+   the symptom, what helped and the confirming test or source. Use `source_ref`
+   for that evidence with a non-code source, or bind to the verifying code.
+3. When at least two independent verified episodes support the same resolution,
+   propose a short procedure with its preconditions and a verification step.
+   Verify it against those episodes and current evidence before saving or
+   correcting a `procedural` record. In `source_ref`, cite the supporting
+   episode IDs and the test or evidence used to verify it. Use the same scope
+   for the procedure and its episodes so each reference can be recalled by ID.
 
 ## Recall relevant context
 

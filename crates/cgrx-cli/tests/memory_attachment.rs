@@ -11,7 +11,7 @@ impl Drop for Fixture {
     }
 }
 
-fn check_attachment_failure(multi: bool, blocked: bool) {
+fn temp_fixture() -> Fixture {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -23,7 +23,11 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
             .as_nanos()
     ));
     fs::create_dir_all(&dir).unwrap();
-    let fixture = Fixture(dir.canonicalize().unwrap());
+    Fixture(dir.canonicalize().unwrap())
+}
+
+fn project_fixture() -> Fixture {
+    let fixture = temp_fixture();
     let root = &fixture.0;
     fs::write(root.join("main.rs"), "fn graph_survives() {}\n").unwrap();
     for args in [
@@ -45,6 +49,12 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
     }
+    fixture
+}
+
+fn check_attachment_failure(multi: bool, blocked: bool) {
+    let fixture = project_fixture();
+    let root = &fixture.0;
     if blocked {
         fs::create_dir(root.join(".cgrx")).unwrap();
         fs::write(root.join(".cgrx/memory"), "PRIVATE_STORE_VALUE").unwrap();
@@ -142,6 +152,89 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
     ] {
         assert!(!usage.contains(private), "{usage}");
         assert!(!stderr.contains(private), "{stderr}");
+    }
+}
+
+#[test]
+fn shared_memory_recalls_repeated_failure_from_symptoms_and_isolates_project_notes() {
+    for multi in [true, false] {
+        let project = project_fixture();
+        let data = temp_fixture();
+        let data_dir = &data.0;
+        let shared = "@shared";
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
+        command.args(["serve", "--toolset", "full", "--response-profile", "full"]);
+        if multi {
+            command.arg("--multi-repo");
+        } else {
+            command.arg("--root").arg(&project.0);
+        }
+        let mut child = command
+            .current_dir(&project.0)
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("CGRX_TOOLSET")
+            .env_remove("CGRX_RESPONSE_PROFILE")
+            .env_remove("CGRX_USAGE_LOG")
+            .env("XDG_DATA_HOME", data_dir)
+            .env("CGRX_MEMORY_EMBEDDINGS", "off")
+            .env("CGRX_RESOURCE_DIR", project.0.join("resources"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let source = "7091b1f04381f668537cda96923cf73e0915eda6: journal_replay_reopens_frame_bounds_before_reading_history";
+        // The query describes only the failure observed with the pending-journal fixture.
+        let symptom = "Memvid cannot read record history after opening a snapshot with pending journal entries";
+        let mut input = child.stdin.take().unwrap();
+        for (id, (name, args)) in [
+            ("memory_recall", json!({"repo":shared})),
+            ("memory_record", json!({"repo":project.0,"fact":"Memvid record history private project note","confidence":900,"source_kind":"tool","source_ref":"private-project-check"})),
+            ("memory_record", json!({"repo":shared,"fact":"Memvid record history with pending journal entries: reopen the replayed snapshot to refresh stale frame bounds, then verify every historical and pending record.","confidence":900,"memory_kind":"episodic","event_id":"journal-replay-regression","source_kind":"tool","source_ref":source})),
+            ("memory_record", json!({"repo":shared,"fact":"Fix separate Memvid lexical query parsing","confidence":950,"memory_kind":"episodic","event_id":"other","source_kind":"tool","source_ref":"unrelated-control"})),
+            ("memory_recall", json!({"repo":shared,"query":symptom,"limit":1,"memory_kind":"episodic"})),
+            ("memory_recall", json!({"repo":project.0})),
+            ("memory_recall", json!({"repo":shared})),
+            ("memory_record", json!({"repo":shared,"fact":"Code evidence belongs to a project","confidence":900,"path":"main.rs"})),
+            ("status", json!({"repo":shared})),
+        ].into_iter().enumerate() {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let replies: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 9, "{stdout}");
+        let result = |i: usize| {
+            assert!(replies[i].get("error").is_none(), "{}", replies[i]);
+            &replies[i]["result"]["structuredContent"]
+        };
+        assert_eq!(result(0)["results"], json!([]));
+        assert_eq!(result(4)["results"][0]["id"], result(2)["record"]["id"]);
+        assert_eq!(result(4)["results"][0]["source_ref"], source);
+        assert!(
+            result(4)["results"][0]["fact"]
+                .as_str()
+                .unwrap()
+                .contains("reopen the replayed snapshot")
+        );
+        assert_eq!(result(5)["results"].as_array().unwrap().len(), 1);
+        assert_eq!(result(5)["results"][0]["id"], result(1)["record"]["id"]);
+        assert_eq!(result(6)["results"].as_array().unwrap().len(), 2);
+        assert!(!result(6).to_string().contains("private-project-check"));
+        assert_eq!(
+            replies[7]["error"]["data"]["code"],
+            "cgrx.invalid_arguments"
+        );
+        assert_eq!(
+            replies[8]["error"]["data"]["code"],
+            "cgrx.invalid_repository"
+        );
+        assert!(!data_dir.join("cgrx/shared-memory/.git").exists());
     }
 }
 

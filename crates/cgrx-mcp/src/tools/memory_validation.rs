@@ -9,12 +9,12 @@ fn validate_batch(value: &Value) -> Result<(), JsonRpcError> {
     if !arguments
         .get("repo")
         .and_then(Value::as_str)
-        .is_some_and(|repo| Path::new(repo).is_absolute())
+        .is_some_and(|repo| repo == SHARED_MEMORY_REPO || Path::new(repo).is_absolute())
     {
         return Err(JsonRpcError::typed(
             -32602,
             "cgrx.invalid_repository",
-            "repo must be an absolute Git worktree root",
+            "repo must be an absolute Git worktree root or @shared",
         ));
     }
     if arguments
