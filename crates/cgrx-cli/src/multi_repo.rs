@@ -6,8 +6,8 @@ use crate::resources::{self, Limits};
 use cgrx_capsule::Tokenizer;
 use cgrx_core::{Hash32, RepoSnapshot};
 use cgrx_mcp::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResponseProfile, Server, Toolset,
-    model_visible_schema_json, resolve_response_profile, resolve_toolset,
+    JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResponseProfile, SHARED_MEMORY_REPO, Server,
+    Toolset, model_visible_schema_json, resolve_response_profile, resolve_toolset,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -378,7 +378,9 @@ impl Router {
                 .cloned()
                 .collect();
             for tool in &mut schema {
-                tool["inputSchema"]["properties"]["repo"] = json!({"type":"string","description":"Absolute local Git worktree root. Required on every call."});
+                if tool["inputSchema"]["properties"].get("repo").is_none() {
+                    tool["inputSchema"]["properties"]["repo"] = json!({"type":"string","description":"Absolute local Git worktree root. Required on every call."});
+                }
                 let s = &mut tool["inputSchema"];
                 if s.get("required").is_none() {
                     s["required"] = json!([]);
@@ -437,7 +439,14 @@ impl Router {
                     }
                     error
                 })
-                .and_then(|_| self.call(request, &mut repo_id, &mut cache))
+                .and_then(|_| {
+                    if request.params["arguments"]["repo"] == SHARED_MEMORY_REPO {
+                        serde_json::from_str(&self.transport.dispatch_line(line))
+                            .map_err(|_| error("cgrx.internal", "invalid shared memory response"))
+                    } else {
+                        self.call(request, &mut repo_id, &mut cache)
+                    }
+                })
         });
         let mut value = result.unwrap_or_else(|e| {
             serde_json::to_value(JsonRpcResponse::error(id, e)).expect("error response")

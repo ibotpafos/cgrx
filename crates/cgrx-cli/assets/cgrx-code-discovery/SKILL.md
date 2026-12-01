@@ -13,8 +13,11 @@ Routine commands and self-contained edits do not require CGRX or project memory.
 ## Bind every request
 
 Resolve the absolute canonical Git worktree root with
-`git rev-parse --show-toplevel`. Pass that root as `repo` on every CGRX call.
+`git rev-parse --show-toplevel`. Pass that root as `repo` on every project call.
 Never pass a subdirectory or another repository's root.
+
+For explicitly shared local memory, use `repo: "@shared"` on memory tools
+when their schema advertises it. This scope needs no Git root or `status`.
 
 Start with `status(repo, paths_or_scope=[relevant_path])`. Confirm the revision,
 graph generation, freshness, changed paths, and coverage state. Repeat after
@@ -25,7 +28,7 @@ For a checkpoint-only resume in a known worktree with a known task ID, you may
 skip `status` and call
 `memory_recall(repo=..., memory_kind="working", task_id=..., include_code=false)`.
 Omit `query` and `id`, and leave `include_history` false. All other memory
-operations and graph work follow the status-first workflow.
+operations in a worktree and graph work follow the status-first workflow.
 
 When checking a server update, inspect `status.server`: its `pid` and optional
 `build_id` identify the running process. Compare the build ID with the installed
@@ -128,7 +131,8 @@ Bind code-backed records to the discovered `symbol`, `path`, and current
 `symbol_ref`; CGRX saves the source fingerprint and exact ranges. Rediscover
 the symbol before updating a record after source changes.
 Read [agent memory](references/agent-memory.md) when recalling or saving context
-for provenance, expiry, version checks and supported arguments.
+for provenance, expiry, version checks and the repeated-failure workflow. When
+a symptom looks familiar, recall procedures before the next attempt.
 On `cgrx.memory_write_uncertain`, reconcile the returned ID and expected version
 before repeating a mutation; a failed commit may already be durable.
 Semantic recall indexes only eligible current records; backfill preserves

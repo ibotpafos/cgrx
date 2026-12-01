@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResponseProfile, Toolset};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SHARED_MEMORY_REPO: &str = "@shared";
 
 pub struct Server {
     snapshot: RepoSnapshot,
@@ -588,12 +589,12 @@ impl Server {
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "cgrx", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": format!(
-                    "Use status first. Skip only for memory_recall with a known worktree and task_id, \
+                    "Use status first for repos. Skip only for memory_recall with a known worktree and task_id, \
                      memory_kind=working, include_code=false, no query, id or history. \
-                     Pass repo as absolute Git root. Recall memory when prior context helps. \
-                     Save verified outcomes. Memory is worktree-local. Facts <=4000 chars. Details in source_ref. \
+                     Project repo: absolute Git root. Shared memory: repo=@shared, skip status. \
+                     Recall memory when prior context helps. Save verified facts. Details in source_ref. \
                      Updates replace all fields. Use orient narrowly. Handles are repo/session-bound. \
-                     Refresh symbol_ref after changes. Check coverage and source. Toolset: {}; response profile: {}.",
+                     Refresh symbol_ref after edits. Check coverage and source. Toolset: {}; response profile: {}.",
                     self.toolset.label(), self.response_profile.label()
                 )
             })),
@@ -633,6 +634,40 @@ impl Server {
             ));
         }
         validate_memory_arguments(&call.name, &call.arguments)?;
+        if call.arguments["repo"] == SHARED_MEMORY_REPO {
+            if !call.name.starts_with("memory_") {
+                return Err(JsonRpcError::typed(
+                    -32602,
+                    "cgrx.invalid_repository",
+                    "@shared is only available to memory tools",
+                ));
+            }
+            let mut call = call;
+            call.arguments
+                .as_object_mut()
+                .expect("validated shared memory arguments")
+                .remove("repo");
+            let root = shared_memory_root().ok_or_else(|| {
+                JsonRpcError::typed(
+                    -32020,
+                    "cgrx.memory_unavailable",
+                    "shared memory requires an absolute XDG_DATA_HOME or HOME",
+                )
+            })?;
+            let mut shared = Self::new(RepoSnapshot {
+                repo_revision: SHARED_MEMORY_REPO.to_owned(),
+                working_tree_digest: Hash32([0; 32]),
+                graph_generation: 0,
+            })
+            .with_response_profile(self.response_profile)
+            .with_toolset(self.toolset);
+            shared.attach_memory_store(root);
+            return shared.call_tool_in_scope(call);
+        }
+        self.call_tool_in_scope(call)
+    }
+
+    fn call_tool_in_scope(&mut self, call: ToolCall) -> Result<Value, JsonRpcError> {
         let brief = matches!(call.name.as_str(), "status" | "search_graph")
             && call
                 .arguments
@@ -1345,6 +1380,15 @@ impl Server {
         &mut self,
         mut arguments: MemoryRecordArguments,
     ) -> Result<AgentMemoryInput, JsonRpcError> {
+        if self.snapshot.repo_revision == SHARED_MEMORY_REPO
+            && (arguments.source_kind == MemorySourceKind::Code || arguments.repo.is_some())
+        {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "shared memory requires a non-code source_ref and repo only at the top level",
+            ));
+        }
         let repo = {
             let store = self.memory_store()?;
             validate_memory_repo(store, arguments.repo.as_deref())?;
@@ -1636,6 +1680,17 @@ impl Server {
         bound_memory_recall(&mut value, budget, &tokenizer).map_err(internal_error)?;
         Ok(value)
     }
+}
+
+fn shared_memory_root() -> Option<PathBuf> {
+    let absolute_env_path = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute_env_path("XDG_DATA_HOME")
+        .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local/share")))
+        .map(|data| data.join("cgrx/shared-memory"))
 }
 
 fn validate_memory_repo(store: &MemoryStore, repo: Option<&str>) -> Result<(), JsonRpcError> {
