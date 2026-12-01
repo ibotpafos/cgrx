@@ -1133,8 +1133,6 @@ fn memory_batch_preserves_order_and_reuses_single_record_identities() {
                 task_id: None,
                 path: None,
                 symbol: None,
-                updated_since_unix_nanos: None,
-                updated_before_unix_nanos: None,
                 include_stale: true,
                 id: None,
                 include_history: false,
