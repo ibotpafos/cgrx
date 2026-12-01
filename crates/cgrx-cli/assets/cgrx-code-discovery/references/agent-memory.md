@@ -7,11 +7,16 @@ by worktree: another clone or worktree does not automatically share it.
 
 ## Recall relevant context
 
-Use `memory_recall` with a specific `query`, `limit` (1–50) and `budget`
-(256–16000 tokens). `token_budget` is a compatibility alias for `budget`; pass
-only one of them. Both enforce the same limits. Russian queries can retrieve English facts through local
-multilingual embeddings. Omit `query` to browse. Narrow with `memory_kind`,
-`task_id`, `min_confidence`, `privacy_tag` or exact `revision` when appropriate.
+Start with `memory_recall` in the current worktree, a specific `query`,
+`limit: 3` and `include_code: false`. Use the returned facts, provenance and
+freshness to decide which record matters. Query `repo: "@shared"` separately
+only when seeking a cross-project lesson and the server supports that scope.
+
+The API accepts `limit` from 1 to 50 and `budget` from 256 to 16000 tokens.
+`token_budget` is an alias for `budget`; pass only one. Russian queries can
+retrieve English facts through local multilingual embeddings. Omit `query`
+to browse. Narrow with `memory_kind`, `task_id`, `min_confidence`,
+`privacy_tag` or exact `revision` when appropriate.
 For code context, use exact, case-sensitive `path` and `symbol` filters;
 `path` is repository-relative and does not accept globs, while `symbol` matches
 the linked name from code discovery. Combine them when names repeat. Filters
@@ -25,8 +30,13 @@ describes optional source. Retry with `budget` at least `minimum_budget` (up to
 do not mean the project has no memory. The budget excludes the transport wrapper
 and multi-repository routing metadata.
 
-Add `include_code: true` when you need the implementation behind a memory.
-Each hit can include `code` with a status, path, symbol, actual line span and
+If source evidence could change the decision, call `memory_recall` again in
+the same scope with the selected `id` and `include_code: true`, omitting
+`query`. Add `include_stale: true` when explicitly checking a stale or missing
+link. When the saved source needs review, inspect current source before relying
+on the assertion.
+
+The ID lookup can return `code` with a status, path, symbol, actual line span and
 source. Source is returned only when the stored fingerprint still matches.
 `needs_review` withholds changed or missing source; `file_only` means no symbol
 or line range was saved; `not_code` identifies an external assertion. Fragments

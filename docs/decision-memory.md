@@ -102,17 +102,33 @@ retry an uncertain identity during the same batch.
 
 ### Recall
 
-Call `memory_recall`:
+Start with a short search in the current worktree. Review the returned facts,
+provenance and freshness before requesting source:
 
 ~~~json
 {
   "repo": "/absolute/path/to/project",
   "query": "Когда сбрасывать кеш парсера?",
-  "limit": 10,
+  "limit": 3,
   "budget": 2048,
+  "include_code": false
+}
+~~~
+
+If source evidence could change your decision, use the selected result's ID in a
+second call in the same scope:
+
+~~~json
+{
+  "repo": "/absolute/path/to/project",
+  "id": "0123456789abcdef0123456789abcdef",
   "include_code": true
 }
 ~~~
+
+For an explicit freshness check, add `include_stale: true` to the ID lookup.
+A changed or missing source returns `code.status: needs_review` and withholds
+the saved code excerpt.
 
 Optional filters: `memory_kind`, `task_id`, `min_confidence`, `privacy_tag`, exact `revision`, `path`, `symbol`, and `include_stale`. `path` is an exact, case-sensitive repository-relative source path without traversal or globs; it may refer to a missing file when recalling stale context. `symbol` is the exact linked name returned by code discovery. Combine them for repeated names. Filters apply before ranking and the final limit, including to ID/history reads. `limit` is 1–50, default 20. Omit `query` to browse; use `id` to read a specific record and `include_history: true` for its versions. History requires `id`. All recall modes exclude expired records.
 

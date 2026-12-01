@@ -109,9 +109,8 @@ without treating it as empty, and continue without inventing saved results.
 
 When recall is useful, use `memory_recall` for relevant decisions, failed
 approaches, procedures or task checkpoints when the server advertises it.
-Keep the query, kind/task filters and token budget specific to the task.
-Use `include_code: true` only when source fragments are needed with memories.
-Narrow code context with exact `path` and `symbol` filters when available.
+Follow [Recall relevant context](references/agent-memory.md#recall-relevant-context)
+for the initial search and any source lookup.
 An available fragment can return a current `code.symbol_ref`; carry it with
 `code.symbol` and `code.path` into tracing, usage lookup or a full snippet.
 For changed or moved code, inspect any returned `code.candidates` using their
