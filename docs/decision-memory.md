@@ -157,6 +157,13 @@ the saved code excerpt.
 
 Optional filters: `memory_kind`, `task_id`, `min_confidence`, `privacy_tag`, exact `revision`, `path`, `symbol`, and `include_stale`. `path` is an exact, case-sensitive repository-relative source path without traversal or globs; it may refer to a missing file when recalling stale context. `symbol` is the exact linked name returned by code discovery. Combine them for repeated names. Filters apply before ranking and the final limit, including to ID/history reads. `limit` is 1–50, default 20. Omit `query` to browse; use `id` to read a specific record and `include_history: true` for its versions. History requires `id`. All recall modes exclude expired records.
 
+To review recent changes in project or shared memory, pass
+`updated_since_unix_nanos` (inclusive), `updated_before_unix_nanos`
+(exclusive), or both to `memory_recall`. Both accept Unix nanosecond integers.
+If you supply both, the lower bound must be earlier than the upper bound.
+Without `query`, bounded results appear newest first by logical update time.
+With `query`, the matching records are ranked by relevance.
+
 In multi-repo mode, recall a checkpoint with its exact `task_id`, without
 `query` or `include_code`. If the graph is not loaded,
 CGRX can verify the published index and refresh the snapshot without building
@@ -218,6 +225,12 @@ Usage and metrics logs contain tool names, timings and counts, without memory fa
 
 
 ## Migration and maintenance
+
+Run `cgrx memory verify --root /absolute/path/to/worktree --json` to check an
+existing `agent.mv2`. Omit `--root` when running from the worktree root. The
+command checks Memvid's indexes, frames, and pending journal entries. Disabled
+indexes appear as `skipped`. A missing or damaged store exits with code 2.
+Verification leaves the memory file unchanged and needs no embedding model.
 
 The first memory operation validates `.cgrx/memory/decisions/*.json` envelopes and imports them, preserving IDs. JSON files are renamed to `.json.migrated` only after committing the import. Invalid envelopes fail the operation and remain untouched. Migration is retry-safe. Imported memories stay `unverified` until explicitly corrected with a current source.
 

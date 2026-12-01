@@ -1640,6 +1640,8 @@ impl Server {
         validate_memory_repo(store, arguments.repo.as_deref())?;
         let mut recalled = store
             .agent_recall(&AgentMemoryQuery {
+                updated_since_unix_nanos: arguments.updated_since_unix_nanos,
+                updated_before_unix_nanos: arguments.updated_before_unix_nanos,
                 recall: MemoryRecallQuery {
                     query: arguments.query,
                     min_confidence,

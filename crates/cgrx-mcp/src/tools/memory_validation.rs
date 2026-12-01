@@ -54,6 +54,16 @@ pub fn validate_memory_arguments(name: &str, value: &Value) -> Result<(), JsonRp
         }
         "memory_recall" => {
             let args: MemoryRecallArguments = from_value(value.clone())?;
+            if args
+                .updated_since_unix_nanos
+                .zip(args.updated_before_unix_nanos)
+                .is_some_and(|(since, before)| since >= before)
+            {
+                return Err(invalid(
+                    "updated_before_unix_nanos",
+                    "updated_before_unix_nanos must exceed updated_since_unix_nanos",
+                ));
+            }
             if args.include_history && args.id.is_none() {
                 return Err(invalid("include_history", "include_history requires id"));
             }

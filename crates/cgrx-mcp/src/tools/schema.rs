@@ -99,6 +99,8 @@ pub(super) fn model_visible_schema() -> Value {
             tool["inputSchema"]["properties"]["include_code"] = json!({"type":"boolean","default":false,"description":"Include verified code and current navigation hints for stale links. Code context is reduced before facts to fit the recall budget; changed source is withheld."});
             tool["inputSchema"]["properties"]["path"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact repository-relative path, including removed files with include_stale. No globs."});
             tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact linked symbol name returned by code discovery. Combine with path for repeated names."});
+            tool["inputSchema"]["properties"]["updated_since_unix_nanos"] = json!({"type":"integer","minimum":0,"description":"Inclusive Unix nanosecond lower bound on logical record updates. With either time bound and no query, browse newest first."});
+            tool["inputSchema"]["properties"]["updated_before_unix_nanos"] = json!({"type":"integer","minimum":0,"description":"Exclusive Unix nanosecond upper bound on logical record updates. Must exceed the lower bound when both are set."});
         }
         if tool["name"] == "find_usages" {
             let mut scope = bounded_scope.clone();

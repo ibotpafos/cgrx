@@ -109,6 +109,9 @@ their source separately. This optimization does not renew a stale assertion.
 
 Use `id` to inspect a specific record; add `include_history: true` for its
 versions. History requires `id`. Expired memories are excluded in every mode.
+Browse recent lessons with `updated_since_unix_nanos` (inclusive) and
+`updated_before_unix_nanos` (exclusive). With either bound and no `query`,
+the newest updates appear first. With `query`, results are ranked by relevance.
 Check source evidence before reusing engineering conclusions, including
 unchanged records. Treat a past failed attempt as an event with its recorded
 conditions rather than a universal rule.
