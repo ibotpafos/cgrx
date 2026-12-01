@@ -19,6 +19,7 @@ use cgrx_mcp::{
     Server, Toolset, gate_to_sarif, model_visible_schema_json, resolve_response_profile,
     resolve_toolset,
 };
+use cgrx_store::MemoryStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -33,7 +34,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, serve, visualize, search, orient, status, check-gates, schema, skill, usage-report, or bench"
+            "expected index, observe, memory, serve, visualize, search, orient, status, check-gates, schema, skill, usage-report, or bench"
                 .to_owned(),
         );
     };
@@ -46,6 +47,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "index" => index(&args[1..])?,
         "observe" => observe(&args[1..])?,
+        "memory" => memory(&args[1..])?,
         "serve" => serve(&args[1..])?,
         multi_repo::WORKER_COMMAND => multi_repo::serve_worker(&args[1..])?,
         "__memory-embed" if args.len() == 1 => {
@@ -72,6 +74,26 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "bench" => bench(&args[1..])?,
         other => return Err(format!("unknown command {other}")),
     }
+    Ok(())
+}
+
+fn memory(args: &[String]) -> Result<(), String> {
+    let Some((action, rest)) = args.split_first() else {
+        return Err("memory requires verify".to_owned());
+    };
+    if action != "verify" {
+        return Err(format!("unknown memory action {action}"));
+    }
+    validate_flags(rest, &["--root", "--json"])?;
+    if !rest.iter().any(|argument| argument == "--json") {
+        return Err("memory verify requires --json".to_owned());
+    }
+    let root = Path::new(optional_flag(rest, "--root").unwrap_or("."));
+    let report = MemoryStore::verify_existing(root).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string(&report).map_err(|error| error.to_string())?
+    );
     Ok(())
 }
 

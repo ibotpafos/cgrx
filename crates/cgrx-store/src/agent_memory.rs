@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use memvid_core::footer::{CommitFooter, FOOTER_SIZE};
 use memvid_core::io::header::HeaderCodec;
-use memvid_core::types::{SketchTrack, SketchVariant, Toc};
+use memvid_core::types::{SketchTrack, SketchVariant, Toc, VerificationReport, VerificationStatus};
 use memvid_core::{DocMetadata, EmbeddedWal, Memvid, MemvidError, PutOptions, TimelineQuery};
 use serde::{Deserialize, Serialize};
 
@@ -283,6 +283,10 @@ pub struct AgentMemoryHit {
 #[derive(Clone, Debug)]
 pub struct AgentMemoryQuery {
     pub recall: MemoryRecallQuery,
+    /// Inclusive lower bound on logical record updates.
+    pub updated_since_unix_nanos: Option<u64>,
+    /// Exclusive upper bound on logical record updates.
+    pub updated_before_unix_nanos: Option<u64>,
     pub memory_kind: Option<MemoryKind>,
     pub task_id: Option<String>,
     pub path: Option<String>,
@@ -298,6 +302,12 @@ impl AgentMemoryQuery {
         let decision = &record.decision;
         !decision.expired(self.recall.now_unix_nanos)
             && decision.confidence >= self.recall.min_confidence
+            && self
+                .updated_since_unix_nanos
+                .is_none_or(|since| record.updated_unix_nanos >= since)
+            && self
+                .updated_before_unix_nanos
+                .is_none_or(|before| record.updated_unix_nanos < before)
             && self
                 .recall
                 .privacy_tag
@@ -381,6 +391,40 @@ impl SourceFingerprints {
 }
 
 impl MemoryStore {
+    /// Check an existing worktree's Memvid file without initializing or repairing it.
+    pub fn verify_existing(root: impl AsRef<Path>) -> io::Result<VerificationReport> {
+        let root = root.as_ref().canonicalize()?;
+        let store = Self {
+            root,
+            embeddings: false,
+        };
+        let path = store.agent_path();
+        let canonical = path.canonicalize().map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot access agent.mv2: {error}"))
+        })?;
+        if canonical != path || !path.is_file() {
+            return Err(invalid_data(
+                "agent.mv2 must be a file in the native memory directory",
+            ));
+        }
+        let _lock = acquire_writer_lock(&store.root)?;
+        let report = Memvid::verify(&path, true).map_err(memvid_backend_error)?;
+        if report.overall_status == VerificationStatus::Failed {
+            let failed = report
+                .checks
+                .iter()
+                .filter_map(|check| {
+                    (check.status == VerificationStatus::Failed).then_some(check.name.as_str())
+                })
+                .collect::<Vec<_>>();
+            return Err(invalid_data(format!(
+                "agent.mv2 verification failed: {}",
+                failed.join(", ")
+            )));
+        }
+        Ok(report)
+    }
+
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
@@ -644,6 +688,15 @@ impl MemoryStore {
         if query.include_history && query.id.is_none() {
             return Err(invalid_input("include_history requires id"));
         }
+        if query
+            .updated_since_unix_nanos
+            .zip(query.updated_before_unix_nanos)
+            .is_some_and(|(since, before)| since >= before)
+        {
+            return Err(invalid_input(
+                "updated_before_unix_nanos must exceed updated_since_unix_nanos",
+            ));
+        }
         if let Some(id) = &query.id {
             validate_id(id)?;
         }
@@ -794,9 +847,21 @@ impl MemoryStore {
             hit.score = scores.get(&frame).copied().unwrap_or(0.0);
             results.push(hit);
         }
+        let newest_first = query.recall.query.is_none()
+            && (query.updated_since_unix_nanos.is_some()
+                || query.updated_before_unix_nanos.is_some());
         results.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
+                .then_with(|| {
+                    if newest_first {
+                        b.record
+                            .updated_unix_nanos
+                            .cmp(&a.record.updated_unix_nanos)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| {
                     b.record
                         .decision
@@ -2020,6 +2085,8 @@ mod tests {
 
         fn query(&self, text: Option<&str>) -> AgentMemoryQuery {
             AgentMemoryQuery {
+                updated_since_unix_nanos: None,
+                updated_before_unix_nanos: None,
                 recall: MemoryRecallQuery {
                     query: text.map(str::to_owned),
                     min_confidence: 0,
@@ -2100,6 +2167,8 @@ mod tests {
                 .map(|(_, record)| record)
                 .collect();
             let query = AgentMemoryQuery {
+                updated_since_unix_nanos: None,
+                updated_before_unix_nanos: None,
                 recall: MemoryRecallQuery {
                     query: Some("assertion".to_owned()),
                     min_confidence: 0,

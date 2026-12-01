@@ -98,6 +98,8 @@ fn write_during_forks<T>(
 
 fn query(id: Option<String>) -> AgentMemoryQuery {
     AgentMemoryQuery {
+        updated_since_unix_nanos: None,
+        updated_before_unix_nanos: None,
         recall: MemoryRecallQuery {
             query: None,
             min_confidence: 0,

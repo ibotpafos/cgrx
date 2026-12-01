@@ -161,6 +161,8 @@ impl MemoryStore {
 
     pub fn recall(&self, query: &MemoryRecallQuery) -> io::Result<(Vec<DecisionRecord>, bool)> {
         let result = self.agent_recall(&AgentMemoryQuery {
+            updated_since_unix_nanos: None,
+            updated_before_unix_nanos: None,
             recall: query.clone(),
             memory_kind: None,
             task_id: None,

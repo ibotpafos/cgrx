@@ -910,6 +910,68 @@ fn memory_rpc(server: &mut Server, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn memory_recall_filters_logical_updates_and_browses_newest_first() {
+    let (server, dir) = memory_server("rev-chronology");
+    let mut server = server.with_response_profile(ResponseProfile::Full);
+    let mut record = |fact, confidence| {
+        memory_rpc(
+            &mut server,
+            "memory_record",
+            record_arguments(fact, confidence),
+        )["result"]["structuredContent"]["record"]
+            .clone()
+    };
+    let old = record("Original parser lesson", 700);
+    record("Older parser lesson outside the period", 1000);
+    let lower = record("Independent parser lesson", 950);
+    let updated = memory_rpc(
+        &mut server,
+        "memory_update",
+        json!({"id": old["id"], "expected_version": 1, "reason": "verified recurrence",
+            "record": record_arguments("Updated parser lesson", 100)}),
+    );
+    let newest = &updated["result"]["structuredContent"]["record"];
+    assert_eq!(newest["version"], 2, "{updated}");
+    let upper = memory_rpc(
+        &mut server,
+        "memory_record",
+        record_arguments("Later parser lesson outside the period", 1000),
+    );
+    let since = &lower["updated_unix_nanos"];
+    let before = &upper["result"]["structuredContent"]["record"]["updated_unix_nanos"];
+    let mut args = json!({"updated_since_unix_nanos": since, "updated_before_unix_nanos": before});
+
+    let response = memory_rpc(&mut server, "memory_recall", args.clone());
+    let rows = response["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"));
+    assert_eq!(rows.len(), 2, "{response}");
+    assert_eq!(rows[0]["id"], old["id"]);
+    assert_eq!(rows[0]["version"], 2);
+    assert_eq!(rows[0]["recorded_unix_nanos"], old["recorded_unix_nanos"]);
+    assert_eq!(rows[1]["id"], lower["id"]);
+
+    args["query"] = json!("parser lesson");
+    let response = memory_rpc(&mut server, "memory_recall", args);
+    let rows = response["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"));
+    assert_eq!(rows.len(), 2, "{response}");
+    assert!(rows.iter().all(|row| row["score"].as_f64().unwrap() > 0.0));
+
+    let invalid = memory_rpc(
+        &mut server,
+        "memory_recall",
+        json!({"updated_since_unix_nanos": before, "updated_before_unix_nanos": since}),
+    );
+    assert_eq!(
+        invalid["error"]["data"]["field"],
+        "updated_before_unix_nanos"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn memory_rpc_updates_history_forgets_and_checks_versions() {
     let (server, dir) = memory_server("rev-current");
     let mut server = server.with_response_profile(ResponseProfile::Full);
@@ -1121,6 +1183,8 @@ fn memory_batch_preserves_order_and_reuses_single_record_identities() {
             .memory_store()
             .unwrap()
             .agent_recall(&AgentMemoryQuery {
+                updated_since_unix_nanos: None,
+                updated_before_unix_nanos: None,
                 recall: MemoryRecallQuery {
                     query: None,
                     min_confidence: 0,

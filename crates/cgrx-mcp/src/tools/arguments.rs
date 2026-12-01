@@ -424,6 +424,10 @@ pub(super) struct MemoryRecordArguments {
 #[serde(deny_unknown_fields)]
 pub(super) struct MemoryRecallArguments {
     #[serde(default)]
+    pub(super) updated_since_unix_nanos: Option<u64>,
+    #[serde(default)]
+    pub(super) updated_before_unix_nanos: Option<u64>,
+    #[serde(default)]
     pub(super) include_code: bool,
     #[serde(default)]
     pub(super) query: Option<String>,
