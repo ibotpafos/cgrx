@@ -1608,6 +1608,8 @@ impl Server {
                 task_id: arguments.task_id,
                 path: arguments.path,
                 symbol: arguments.symbol,
+                updated_since_unix_nanos: None,
+                updated_before_unix_nanos: None,
                 include_stale: arguments.include_stale,
                 id: arguments.id,
                 include_history: arguments.include_history,
