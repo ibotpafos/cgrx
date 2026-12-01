@@ -74,7 +74,7 @@ roadmap. The four phases toward competitive parity are:
 ## Install with one command
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.25/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.26/install.sh | sh
 ~~~
 
 Installs to `$HOME/.local/bin/cgrx`, without sudo. Apple Silicon macOS downloads
@@ -107,7 +107,7 @@ Native Windows is not supported.
 ~~~sh
 git clone https://github.com/ibotpafos/cgrx.git
 cd cgrx
-git checkout v0.1.0-alpha.25
+git checkout v0.1.0-alpha.26
 cargo install --locked --path crates/cgrx-cli
 ~~~
 
@@ -445,8 +445,8 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | orient | Budgeted task context |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
-| memory_record_batch | Record 1–16 independent notes in one worktree with ordered result statuses |
-| memory_recall | Retrieve project memory with local multilingual search and source freshness |
+| memory_record_batch | Record 1–16 independent notes in one scope with ordered result statuses |
+| memory_recall | Retrieve a worktree's memory or explicitly search `@shared` with local multilingual search |
 | memory_update | Correct a record with version checking and retained history |
 | memory_forget | Remove all versions of a memory from recall and search |
 | scan_risks | Candidate relationship risks, tests and deterministic parallel Change Missions |

@@ -1,6 +1,6 @@
 # Agent memory
 
-CGRX persists project context with [Memvid](https://github.com/memvid/memvid), embedded in the Rust executable. Records and lexical/vector indexes live in `<repo>/.cgrx/memory/agent.mv2`; no separate memory server, database service or API key is required.
+CGRX persists agent memory with [Memvid](https://github.com/memvid/memvid), embedded in the Rust executable. Each project keeps its records and lexical/vector indexes in `<repo>/.cgrx/memory/agent.mv2`. A separate local store holds explicitly shared memory.
 
 Memory contains caller-supplied assertions. It does not prove them true or add graph edges. Agents should recall context at task start, check current evidence, and save useful decisions or outcomes at task end. CGRX does not automatically ingest conversations or infer facts.
 
@@ -56,9 +56,34 @@ Set `CGRX_MEMORY_EMBEDDINGS=off` in the server environment for BM25-only operati
 
 Memvid core **2.0.140** and FastEmbed **5.2.0** are pinned to compatible ONNX Runtime ABIs. Both libraries use Apache-2.0; E5 uses MIT. CGRX enables Memvid's lexical/vector features and supplies its own embeddings and typed lifecycle.
 
+## Shared local memory
+
+Set the top-level `repo` to `"@shared"` on a memory tool to select the shared store. You can use it in single-repo and multi-repo MCP sessions without a preliminary `status` call for that scope. To use it outside a Git worktree, start `cgrx serve --multi-repo`.
+
+~~~json
+{
+  "repo": "@shared",
+  "query": "Memvid cannot read record history after opening a snapshot with pending journal entries",
+  "memory_kind": "episodic",
+  "limit": 5
+}
+~~~
+
+For shared writes, supply `source_kind: "tool"`, `"user"` or `"agent"` and a `source_ref` that others using the local memory can safely read. Omit `rev` and the code fields. A batch or update puts `repo` only on the outer request. Use the same scope to recall, update or forget an ID.
+
+The store lives at `$XDG_DATA_HOME/cgrx/shared-memory/.cgrx/memory/agent.mv2`. CGRX uses `$HOME/.local/share` as the data home when `XDG_DATA_HOME` is missing or relative. The MCP dispatcher routes this selector directly to a separate Memvid store before Git or graph lookup. It uses the same locking, version history, BM25 and optional E5 search as a project store. Project calls search only their own worktree. Old records remain accessible through their original project scope. CGRX performs no cross-scope copying, merging or migration. Keep private project material in its worktree and omit credentials from every record.
+
+## Learn from a repeated failure
+
+1. As soon as you recognize a symptom, recall applicable `procedural` records before retrying. If needed, look for `episodic` records using the symptom and facts already known. Use project memory first for project work. Query `@shared` separately only for eligible cross-project context, using a sanitized query. Check the returned evidence against the current failure.
+2. After verifying a recovery, record an `episodic` note with a distinct `event_id`, the symptom, what helped and the test or other source that confirmed it. Record genuinely separate attempts as separate episodes.
+3. If at least two independent verified episodes support the same fix, propose a short procedure with applicability conditions and a verification step. Validate it against the episodes and a current test or primary source before saving it as `procedural`. Put the episode IDs (and versions when relevant) and the verification reference in `source_ref`. Update an existing procedure when the evidence changes.
+
+For an example, the pending-journal regression fixture contains 20 history records and one pending record. The recovery test in commit `7091b1f04381f668537cda96923cf73e0915eda6` confirms that reopening the replayed snapshot allows CGRX to read all 21 records. The [MCP regression](../crates/cgrx-cli/tests/memory_attachment.rs) uses that test as provenance for the symptom-only query above.
+
 ## MCP commands
 
-Memory requires an attached repository backend. Multi-repo calls require the absolute Git worktree root in `repo`. Single-repo mode derives it and accepts `repo` only when it matches. The server refreshes its snapshot before memory operations. `standard` and `full` expose all five commands; `minimal` exposes only recall.
+Project memory requires an attached repository backend. Multi-repo calls require the absolute Git worktree root in `repo`. Single-repo mode derives it and accepts `repo` only when it matches. The server refreshes its snapshot before project memory operations. `standard` and `full` expose memory commands. `minimal` exposes only recall.
 
 ### Record
 
@@ -87,7 +112,7 @@ A task checkpoint can instead use `memory_kind: working`, `task_id: parser-fix`,
 
 ### Batch recording
 
-`memory_record_batch` takes one absolute worktree root as `repo` and a
+`memory_record_batch` takes one absolute worktree root or `"@shared"` as `repo` and a
 `records` array of 1–16 items. Each item uses the `memory_record` fields
 without its own `repo`. Records remain separate and use the same identity
 and revision checks as single writes.
@@ -102,17 +127,33 @@ retry an uncertain identity during the same batch.
 
 ### Recall
 
-Call `memory_recall`:
+Start with a short search in the current worktree. Review the returned facts,
+provenance and freshness before requesting source:
 
 ~~~json
 {
   "repo": "/absolute/path/to/project",
   "query": "Когда сбрасывать кеш парсера?",
-  "limit": 10,
+  "limit": 3,
   "budget": 2048,
+  "include_code": false
+}
+~~~
+
+If source evidence could change your decision, use the selected result's ID in a
+second call in the same scope:
+
+~~~json
+{
+  "repo": "/absolute/path/to/project",
+  "id": "0123456789abcdef0123456789abcdef",
   "include_code": true
 }
 ~~~
+
+For an explicit freshness check, add `include_stale: true` to the ID lookup.
+A changed or missing source returns `code.status: needs_review` and withholds
+the saved code excerpt.
 
 Optional filters: `memory_kind`, `task_id`, `min_confidence`, `privacy_tag`, exact `revision`, `path`, `symbol`, and `include_stale`. `path` is an exact, case-sensitive repository-relative source path without traversal or globs; it may refer to a missing file when recalling stale context. `symbol` is the exact linked name returned by code discovery. Combine them for repeated names. Filters apply before ranking and the final limit, including to ID/history reads. `limit` is 1–50, default 20. Omit `query` to browse; use `id` to read a specific record and `include_history: true` for its versions. History requires `id`. All recall modes exclude expired records.
 

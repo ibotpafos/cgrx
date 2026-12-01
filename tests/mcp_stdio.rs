@@ -519,7 +519,7 @@ fn initialize_advertises_compact_evidence_workflow() {
     );
     assert!(instructions.len() <= 512);
     assert!(instructions.contains("coverage"));
-    assert!(instructions.contains("repo"));
+    assert!(instructions.contains("repo=@shared"));
     assert!(instructions.contains("Recall memory when prior context helps"));
     assert!(!instructions.contains("mandatory"));
 }

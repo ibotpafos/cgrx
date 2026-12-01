@@ -2,16 +2,42 @@
 
 Use only memory tools advertised by the current CGRX server. `standard` and
 `full` expose record, recall, update and forget; `minimal` exposes recall only.
-Pass the canonical absolute Git worktree root as `repo`. Memory is isolated
-by worktree: another clone or worktree does not automatically share it.
+Pass the canonical absolute Git worktree root as `repo` for project memory.
+For explicitly shared, local notes use `repo: "@shared"` on servers that
+advertise it. It needs no Git root or `status`. Use a non-code `source_kind`
+and `source_ref` for shared writes, omitting `rev` and code fields.
+
+Project recalls search their own worktree only. Recall shared notes separately
+when they are relevant, using a sanitized query. Save only general, sanitized
+notes in `@shared`. Keep private facts, references and source in their project.
+
+## Learn from repeated failures
+
+1. Before repeating a failed approach, recall `procedural` with the symptom
+   and what you already know. Recall `episodic` separately for past outcomes
+   when no procedure fits. Verify scope and evidence before acting.
+2. After recovering, save a short `episodic` note with a distinct `event_id`,
+   the symptom, what helped and the confirming test or source. Use `source_ref`
+   for that evidence with a non-code source, or bind to the verifying code.
+3. When at least two independent verified episodes support the same resolution,
+   propose a short procedure with its preconditions and a verification step.
+   Verify it against those episodes and current evidence before saving or
+   correcting a `procedural` record. In `source_ref`, cite the supporting
+   episode IDs and the test or evidence used to verify it. Use the same scope
+   for the procedure and its episodes so each reference can be recalled by ID.
 
 ## Recall relevant context
 
-Use `memory_recall` with a specific `query`, `limit` (1–50) and `budget`
-(256–16000 tokens). `token_budget` is a compatibility alias for `budget`; pass
-only one of them. Both enforce the same limits. Russian queries can retrieve English facts through local
-multilingual embeddings. Omit `query` to browse. Narrow with `memory_kind`,
-`task_id`, `min_confidence`, `privacy_tag` or exact `revision` when appropriate.
+Start with `memory_recall` in the current worktree, a specific `query`,
+`limit: 3` and `include_code: false`. Use the returned facts, provenance and
+freshness to decide which record matters. Query `repo: "@shared"` separately
+only when seeking a cross-project lesson and the server supports that scope.
+
+The API accepts `limit` from 1 to 50 and `budget` from 256 to 16000 tokens.
+`token_budget` is an alias for `budget`; pass only one. Russian queries can
+retrieve English facts through local multilingual embeddings. Omit `query`
+to browse. Narrow with `memory_kind`, `task_id`, `min_confidence`,
+`privacy_tag` or exact `revision` when appropriate.
 For code context, use exact, case-sensitive `path` and `symbol` filters;
 `path` is repository-relative and does not accept globs, while `symbol` matches
 the linked name from code discovery. Combine them when names repeat. Filters
@@ -25,8 +51,13 @@ describes optional source. Retry with `budget` at least `minimum_budget` (up to
 do not mean the project has no memory. The budget excludes the transport wrapper
 and multi-repository routing metadata.
 
-Add `include_code: true` when you need the implementation behind a memory.
-Each hit can include `code` with a status, path, symbol, actual line span and
+If source evidence could change the decision, call `memory_recall` again in
+the same scope with the selected `id` and `include_code: true`, omitting
+`query`. Add `include_stale: true` when explicitly checking a stale or missing
+link. When the saved source needs review, inspect current source before relying
+on the assertion.
+
+The ID lookup can return `code` with a status, path, symbol, actual line span and
 source. Source is returned only when the stored fingerprint still matches.
 `needs_review` withholds changed or missing source; `file_only` means no symbol
 or line range was saved; `not_code` identifies an external assertion. Fragments

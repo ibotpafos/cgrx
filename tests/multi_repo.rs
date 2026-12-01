@@ -752,16 +752,25 @@ fn memory_links_select_exact_code_and_survive_unrelated_revisions() {
     let selected_source = selected["result"]["structuredContent"]["source"]
         .as_str()
         .unwrap();
-    let written = m.tool("memory_record", json!({"repo":repo,"symbol":chosen["symbol"],"symbol_ref":reference,"path":"main.rs","fact":fact,"confidence":800}));
+    let written = m.tool("memory_record", json!({"repo":repo,"memory_kind":"procedural","symbol":chosen["symbol"],"symbol_ref":reference,"path":"main.rs","fact":fact,"confidence":800}));
     let record = &written["result"]["structuredContent"]["record"];
     let id = record["id"]
         .as_str()
         .unwrap_or_else(|| panic!("{written}"))
         .to_owned();
     assert_eq!(record["code_link"]["symbol"], chosen["symbol"]);
+    let overview = m.tool(
+        "memory_recall",
+        json!({"repo":repo,"query":"parser state","memory_kind":"procedural","include_code":false,"limit":3}),
+    );
+    let overview_hit = &overview["result"]["structuredContent"]["results"][0];
+    assert_eq!(overview_hit["id"], id);
+    assert_eq!(overview_hit["fact"], fact);
+    assert_eq!(overview_hit["provenance"]["path"], "main.rs");
+    assert!(overview_hit.get("code").is_none());
     let recalled = m.tool(
         "memory_recall",
-        json!({"repo":repo,"query":"parser state","include_code":true,"budget":4000}),
+        json!({"repo":repo,"id":id,"include_code":true,"budget":4000}),
     );
     let hit = &recalled["result"]["structuredContent"]["results"][0];
     assert_eq!(hit["id"], id);
