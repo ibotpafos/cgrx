@@ -110,6 +110,8 @@ fn query(id: Option<String>) -> AgentMemoryQuery {
         task_id: None,
         path: None,
         symbol: None,
+        updated_since_unix_nanos: None,
+        updated_before_unix_nanos: None,
         include_stale: true,
         id,
         include_history: false,
