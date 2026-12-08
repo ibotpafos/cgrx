@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.0-alpha.28
+
+- Preserve TypeScript call edges when an installed config link points to the declared workspace package.
+
 ## v0.1.0-alpha.27
 
 - Check an existing worktree memory store with `cgrx memory verify --json`.

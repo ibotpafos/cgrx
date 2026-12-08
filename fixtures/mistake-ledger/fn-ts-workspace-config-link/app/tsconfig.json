@@ -1,0 +1,1 @@
+{"extends":"@fixture/tsconfig/nextjs.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["./*"]}}}

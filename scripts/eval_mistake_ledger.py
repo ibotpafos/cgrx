@@ -120,6 +120,11 @@ def main() -> int:
             git(repo, "-c", "user.name=CGRX Eval", "-c", "user.email=eval@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "-qm", "mistake ledger fixture")
             verify_fixture_commit(repo, case["fixture_sha256"])
+            if case["fixture"] == "fn-ts-workspace-config-link":
+                # Materialize the package manager link outside the pinned fixture.
+                installed = repo / "node_modules" / "@fixture" / "tsconfig"
+                installed.parent.mkdir(parents=True)
+                installed.symlink_to(repo / "packages" / "tsconfig", target_is_directory=True)
             relation_kind = case.get("relation_kind", "CALLS")
             observed = trace_callees(binary, repo, case["caller"]["symbol"],
                                      case["caller"]["path"], relation_kind)

@@ -1,0 +1,1 @@
+{"private":true,"workspaces":["app","packages/*"],"devDependencies":{"@fixture/tsconfig":"workspace:*"}}

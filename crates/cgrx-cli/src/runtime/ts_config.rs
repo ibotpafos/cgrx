@@ -1,4 +1,4 @@
-//! Bounded, pass-local TS configuration proof. No node_modules or name lookup.
+//! Bounded, pass-local TS configuration proof. No config reads from node_modules.
 use super::ts_helpers::TsDirectoryCache;
 use super::*;
 
@@ -208,26 +208,6 @@ impl Reader<'_> {
         }
         let package = parts[..n].join("/");
         let subpath = format!("./{}", parts[n..].join("/"));
-        // Installed package identity wins over a workspace declaration. Without
-        // verified link identity, abstain even for symlinked installed packages.
-        let mut dir = parent(from);
-        loop {
-            let candidate = if dir.is_empty() {
-                format!("node_modules/{package}")
-            } else {
-                format!("{dir}/node_modules/{package}")
-            };
-            self.witness.watch(self.root, &candidate);
-            match fs::symlink_metadata(self.root.join(&candidate)) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return None,
-            }
-            if dir.is_empty() {
-                break;
-            }
-            dir = parent(dir);
-        }
-
         if !subpath.ends_with(".json") || subpath.contains("..") || subpath.contains('*') {
             return None;
         }
@@ -302,12 +282,40 @@ impl Reader<'_> {
                 if !target.starts_with(&format!("{dir}/")) {
                     return None;
                 }
-                found.push(target);
+                found.push((dir, target));
             }
         }
-        let [target] = found.as_slice() else {
+        let [(workspace_dir, target)] = found.as_slice() else {
             return None;
         };
+
+        // A link to the proven workspace package is the same package identity.
+        // An installed copy or a link to another package still shadows it.
+        let mut dir = parent(from);
+        loop {
+            let candidate = if dir.is_empty() {
+                format!("node_modules/{package}")
+            } else {
+                format!("{dir}/node_modules/{package}")
+            };
+            self.witness.watch(self.root, &candidate);
+            match fs::symlink_metadata(self.root.join(&candidate)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let linked = self.root.join(&candidate).canonicalize().ok()?;
+                    let workspace = self.root.join(workspace_dir).canonicalize().ok()?;
+                    if linked != workspace {
+                        return None;
+                    }
+                    self.needed.insert(candidate);
+                }
+                _ => return None,
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent(dir);
+        }
         Some(target.clone())
     }
     fn options(&mut self, path: &str, seen: &mut BTreeSet<String>) -> Option<Options> {

@@ -74,7 +74,7 @@ roadmap. The four phases toward competitive parity are:
 ## Install with one command
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.27/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.28/install.sh | sh
 ~~~
 
 Installs to `$HOME/.local/bin/cgrx`, without sudo. Apple Silicon macOS downloads
@@ -107,7 +107,7 @@ Native Windows is not supported.
 ~~~sh
 git clone https://github.com/ibotpafos/cgrx.git
 cd cgrx
-git checkout v0.1.0-alpha.27
+git checkout v0.1.0-alpha.28
 cargo install --locked --path crates/cgrx-cli
 ~~~
 
@@ -638,12 +638,12 @@ Development builds resolve bounded TypeScript named imports through `baseUrl`
 and single-target `paths` mappings, including `@/*` and dotted basenames such as
 `time.utils`. Relative JSON `extends` and explicitly declared workspace-package
 config exports are supported. Config bytes, missing config paths and workspace
-membership are rechecked on refresh; ambiguity, local shadowing, reassignment,
-symlinks and competing installed config packages do not become guessed edges.
+membership are rechecked on refresh. A package-manager link may point to the
+verified workspace config package. Competing installed copies, links to a
+different package, ambiguity, local shadowing and reassignment remain unresolved.
 This is not a full TypeScript compiler resolver: JSONC, overlapping mappings,
 fallback arrays, unsupported compiler options and committed-HEAD-only inherited
-aliases can remain unresolved. Installed workspace-package links currently also
-cause abstention. Extraction revision 21 requires rebuilding older indexes;
+aliases can remain unresolved. Extraction revision 21 requires rebuilding older indexes;
 managed startup recognizes revision-18 config records and requests reindexing.
 
 External dependencies, reexports, custom module paths, macros and dynamic
