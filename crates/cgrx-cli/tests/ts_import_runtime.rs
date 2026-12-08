@@ -1396,6 +1396,18 @@ fn gd_config_alias_nearer_installed_config_package_abstains() {
     assert_eq!(gd_targets(&f), ["apps/CRM/utils/time.utils.ts"]);
     symlink(f.root.join("packages/tsconfig"), &dir).unwrap();
     f.refresh();
+    assert_eq!(gd_targets(&f), ["apps/CRM/utils/time.utils.ts"]);
+
+    fs::remove_file(&dir).unwrap();
+    let root_link = f.root.join("node_modules/@repo/tsconfig");
+    fs::create_dir_all(root_link.parent().unwrap()).unwrap();
+    symlink(f.root.join("packages/tsconfig"), &root_link).unwrap();
+    f.refresh();
+    assert_eq!(gd_targets(&f), ["apps/CRM/utils/time.utils.ts"]);
+
+    fs::remove_file(&root_link).unwrap();
+    symlink(f.root.join("apps/CRM"), &root_link).unwrap();
+    f.refresh();
     assert!(gd_targets(&f).is_empty());
 }
 
