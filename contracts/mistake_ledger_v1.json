@@ -89,6 +89,34 @@
         "path": "nested.rs",
         "symbol": "ledgerInner"
       }
+    },
+    {
+      "caller": {
+        "path": "app/main.ts",
+        "symbol": "caller"
+      },
+      "cgrx_version": "v0.1.0-alpha.26",
+      "date": "2026-12-08",
+      "extraction_revision": 253,
+      "fixture": "fn-ts-workspace-config-link",
+      "fixture_sha256": {
+        ".gitignore": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97",
+        "app/main.ts": "e38acb8441f6670eba251a955de7e72994278a29f67f577e74a2398c6dadd8dc",
+        "app/target.ts": "8cf6675ada084df255863850c5544a174e9f6433680fd480de827b264e8909ad",
+        "app/tsconfig.json": "608608f4208c1030cdb89fdb48ca07a134b7e44069509ea946d6ac69ff3d5b48",
+        "package.json": "70df70278a89de81a88132737efae98a632b4f0d90d42734eb1799ef54dd1000",
+        "packages/tsconfig/nextjs.json": "20f831562284b4d92cfe75db26aff88a36020f7371f068469b383a98eb951d15",
+        "packages/tsconfig/package.json": "dc90fe100355cfb2d92a4b53598dc76f215cf3be608748640940044a9212c11f"
+      },
+      "id": "fn-ts-workspace-config-link",
+      "kind": "false_negative",
+      "repo_kind": "synthetic",
+      "reported_from": "https://github.com/ibotpafos/cgrx/issues/157",
+      "rule_key": "ts_lexical",
+      "target": {
+        "path": "app/target.ts",
+        "symbol": "target"
+      }
     }
   ],
   "description": "Deterministic mistake ledger: every observed engine mistake becomes a permanent case. False positives must never resolve; false negatives must always resolve. Blocking gate lands in Slice B; Slice A validates and evaluates warn-only.",
