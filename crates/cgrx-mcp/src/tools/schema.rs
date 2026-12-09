@@ -1,21 +1,29 @@
 use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+static CACHED_SCHEMA: OnceLock<Value> = OnceLock::new();
 
 #[must_use]
 pub fn model_visible_schema_json() -> String {
-    serde_json::to_string(&model_visible_schema()).expect("static schema must serialize")
+    serde_json::to_string(model_visible_schema_ref()).expect("static schema must serialize")
+}
+
+pub(super) fn model_visible_schema_ref() -> &'static Value {
+    CACHED_SCHEMA.get_or_init(build_model_visible_schema)
 }
 
 fn memory_record_schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["fact","confidence"],
+    json!({"type":"object","additionalProperties":false,"required":["fact"],
         "properties": {
             "repo":{"type":"string"}, "fact":{"type":"string","minLength":1,"maxLength":4000,"description":"Detailed evidence: source_ref."},
-            "confidence":{"type":"integer","minimum":0,"maximum":1000,"description":"Integer 0..1000; 990 means 99%, not 0.99."},
+            "confidence":{"type":"integer","minimum":0,"maximum":1000,"default":800,"description":"Integer 0..1000 (default 800); 990 means 99%, not 0.99."},
             "rev":{"type":"string","description":"Omit for current revision; status.at is not a Git OID."}, "path":{"type":"string","maxLength":1024},
             "symbol":{"type":"string","minLength":1,"maxLength":1024,"description":"Bind to an indexed definition; derives path and line span."},
             "symbol_ref":{"type":"string","maxLength":128,"description":"Current opaque selector from search_graph or get_outline; use for repeated names."},
             "span":{"type":"object","additionalProperties":false,"required":["start_line","end_line"],
                 "properties":{"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}},
             "valid_until_unix_nanos":{"type":"integer","minimum":1},
+            "ttl_seconds":{"type":"integer","minimum":1,"description":"Relative expiry in seconds from now (alternative to valid_until_unix_nanos)."},
             "privacy_tag":{"type":"string","minLength":1,"maxLength":64},
             "memory_kind":{"enum":["semantic","episodic","procedural","working"],"default":"semantic"},
             "source_kind":{"enum":["code","user","agent","tool"],"default":"code"},
@@ -27,6 +35,10 @@ fn memory_record_schema() -> Value {
 }
 
 pub(super) fn model_visible_schema() -> Value {
+    model_visible_schema_ref().clone()
+}
+
+fn build_model_visible_schema() -> Value {
     let bounded_scope = bounded_scope_schema();
     let path_or_scope = path_or_scope_schema(&bounded_scope);
     let memory_record_schema = memory_record_schema();
@@ -49,8 +61,8 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"check_repository_gates","description":"Snapshot-bound architecture gate over package cycles, graph coupling, unresolved local dependencies and coverage; no LLM executed.","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4,"default":2},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_package_cycles":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_package_fan_out":{"type":"integer","minimum":0,"maximum":1000000,"default":20},"max_symbol_fan_in":{"type":"integer","minimum":0,"maximum":1000000,"default":50},"max_unresolved_local_dependencies":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
         {"name":"ingest_runtime_evidence","description":"Import revision-pinned runtime call evidence from a local file.","inputSchema":{"type":"object","required":["input_path"],"properties":{"input_path":{"type":"string"},"format":{"enum":["auto","ndjson","otlp-json"],"default":"auto"},"revision":{"type":"string"},"environment":{"type":"string"}}}},
         {"name":"orient","inputSchema":{"type":"object","required":["task"],"properties":{"task":{"type":"string","minLength":1},"budget":{"type":"integer","minimum":1,"description":"Explicit token budget; takes precedence over budget_preset."},"budget_preset":{"enum":["quick","standard","deep"]},"mode":{"enum":["FAST","PRECISE","BOUNDED"],"default":"BOUNDED"},"scope":path_or_scope.clone()}}},
-        {"name":"search_graph","description":"Paginated symbol and body discovery with identifier tokens","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"include_body":{"type":"boolean"},"match_mode":{"enum":["lexical","ast"]},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"expected_snapshot":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"First page.snapshot_id; rejects changed snapshots."}}}},
-        {"name":"get_outline","description":"File symbols and proven named imports","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
+        {"name":"search_graph","description":"Paginated symbol and body discovery with identifier tokens","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"include_body":{"type":"boolean"},"include_signature":{"type":"boolean","description":"Include compact 1-line signature preview per hit."},"match_mode":{"enum":["lexical","ast"]},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"expected_snapshot":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"First page.snapshot_id; rejects changed snapshots."}}}},
+        {"name":"get_outline","description":"File symbols and proven named imports","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Batch outline for multiple paths."},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
         {"name":"get_architecture","description":"Paginated packages, proven boundaries, cycles, hotspots and communities","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0,"maximum":1000000}}}},
         {"name":"trace_path","description":"Calls","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"direction":{"enum":["callers","callees","both"]},"depth":{"type":"integer","minimum":1,"maximum":4},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"evidence":{"enum":["static","observed","all"],"default":"static"}}}},
         {"name":"papr_search_calls","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":768}}}},
@@ -60,7 +72,7 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"list_quality_candidates","description":"Snapshot-bound inventory of duplicate, possible dead-code and hardcoded literal candidates with global graph usage evidence and bounded reverse impact. Values are redacted; partial coverage never proves safety.","inputSchema":{"type":"object","properties":{"kind":{"enum":["duplicate","dead_code","hardcode"]},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0},"expected_snapshot":{"type":"object"}}}},
         {"name":"get_candidate_details","description":"Resolve a quality candidate ID against the current snapshot; stale IDs are rejected.","inputSchema":{"type":"object","required":["candidate_id"],"properties":{"candidate_id":{"type":"string","maxLength":64}}}},
         {"name":"suggest_refactors","description":"Similar functions with proven calls and coverage","inputSchema":{"type":"object","properties":{"language":{"enum":["typescript","javascript","go","java","python","rust","c","cpp","csharp","ruby","php","swift","scala","elixir","kotlin"]},"min_score":{"type":"integer","minimum":0,"maximum":1000},"scope":path_or_scope.clone(),"limit":{"type":"integer","minimum":1,"maximum":50},"max_documents":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_pairs":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
-        {"name":"get_code_snippet","description":"Source","inputSchema":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"}}}},
+        {"name":"get_code_snippet","description":"Source","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"symbols":{"type":"array","minItems":1,"maxItems":16,"description":"Batch lookup: [{symbol, path?, symbol_ref?}].","items":{"type":"object","required":["symbol"],"properties":{"symbol":{"type":"string"},"path":{"type":"string"},"symbol_ref":{"type":"string"}}}}}}},
         {"name":"check_index_coverage","description":"Coverage","inputSchema":{"type":"object","additionalProperties":false,"properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}},
         {"name":"check_framework_gates","description":"Framework-aware detection gate for Django/FastAPI/Express with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"scopes":{"type":"array","items":{"type":"string"}},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_framework_confidence":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_false_positive_matches":{"type":"integer","minimum":0,"maximum":10000,"default":0}}}},
         {"name":"expand","description":"Expand","inputSchema":{"type":"object","required":["handle","budget"],"properties":{"handle":{"type":"string"},"budget":{"type":"integer","minimum":1}}}},
@@ -73,7 +85,7 @@ pub(super) fn model_visible_schema() -> Value {
             }}}}},
 
         {"name":"memory_recall","inputSchema":{"type":"object","additionalProperties":false,"properties":{"repo":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":4000},"min_confidence":{"type":"integer","minimum":0,"maximum":1000,"default":0},"privacy_tag":{"type":"string"},"revision":{"type":"string"},"memory_kind":{"enum":["semantic","episodic","procedural","working"]},"task_id":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"include_history":{"type":"boolean","default":false},"include_stale":{"type":"boolean","default":false},"budget":{"type":"integer","minimum":256,"maximum":16000,"default":2048},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
-        {"name":"memory_update","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version","reason","record"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1},"reason":{"type":"string","minLength":1,"maxLength":1024},"record":memory_record_schema.clone()}}},
+        {"name":"memory_update","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version","reason","record"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1},"reason":{"type":"string","minLength":1,"maxLength":1024},"record":{"type":"object","description":"Partial patch or full replacement; omitted fields inherit from current version."}}}},
         {"name":"memory_forget","inputSchema":{"type":"object","additionalProperties":false,"required":["id","expected_version"],"properties":{"repo":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"expected_version":{"type":"integer","minimum":1}}}},
         {"name":"check_security_gates","description":"Snapshot-bound security gate over working-tree secrets, Cargo.lock dependency hygiene and license allowlist with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_secret_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_dependency_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_license_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"allowlist_paths":{"type":"array","items":{"type":"string"}},"allowlist_licenses":{"type":"array","items":{"type":"string"}}}}}
     ]);
@@ -89,18 +101,14 @@ pub(super) fn model_visible_schema() -> Value {
             tool["inputSchema"]["properties"]["scope"] = path_or_scope_schema(&scope);
         }
         if tool["name"] == "memory_recall" {
-            let mut alias = tool["inputSchema"]["properties"]["budget"].clone();
-            alias
-                .as_object_mut()
-                .expect("budget schema")
-                .remove("default");
-            alias["description"] = json!("Alias of budget; supply only one.");
-            tool["inputSchema"]["properties"]["token_budget"] = alias;
-            tool["inputSchema"]["properties"]["include_code"] = json!({"type":"boolean","default":false,"description":"Include verified code and current navigation hints for stale links. Code context is reduced before facts to fit the recall budget; changed source is withheld."});
-            tool["inputSchema"]["properties"]["path"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact repository-relative path, including removed files with include_stale. No globs."});
-            tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact linked symbol name returned by code discovery. Combine with path for repeated names."});
-            tool["inputSchema"]["properties"]["updated_since_unix_nanos"] = json!({"type":"integer","minimum":0,"description":"Inclusive Unix nanosecond lower bound on logical record updates. With either time bound and no query, browse newest first."});
-            tool["inputSchema"]["properties"]["updated_before_unix_nanos"] = json!({"type":"integer","minimum":0,"description":"Exclusive Unix nanosecond upper bound on logical record updates. Must exceed the lower bound when both are set."});
+            let props = &mut tool["inputSchema"]["properties"];
+            props["include_code"] = json!({"type":"boolean","default":false,"description":"Include verified code snippets/selectors."});
+            props["include_shared"] = json!({"type":"boolean","default":false,"description":"Also search @shared memory and merge ranked hits."});
+            props["path"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact repo-relative path (no globs)."});
+            props["symbol"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact linked symbol name."});
+            props["updated_since_unix_nanos"] = json!({"type":"integer","minimum":0});
+            props["updated_before_unix_nanos"] = json!({"type":"integer","minimum":0});
+            props["updated_within_seconds"] = json!({"type":"integer","minimum":1,"description":"Filter to records updated within the last N seconds."});
         }
         if tool["name"] == "find_usages" {
             let mut scope = bounded_scope.clone();
@@ -147,7 +155,6 @@ pub(super) fn model_visible_schema() -> Value {
         // Conservative hints describe actual behavior, not just source-file writes.
         tool["annotations"] =
             json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":false});
-        tool["outputSchema"] = json!({"type":"object","additionalProperties":true});
     }
     let status = tools
         .as_array_mut()

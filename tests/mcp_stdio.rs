@@ -173,7 +173,10 @@ fn token_efficient_profile_returns_compact_structured_content() {
             .expect("compact text"),
     )
     .expect("compact JSON");
-    assert_eq!(response["result"]["structuredContent"], visible);
+    assert!(
+        response["result"].get("structuredContent").is_none(),
+        "token-efficient profile must not duplicate compact payload into structuredContent"
+    );
     assert_eq!(visible["budget"], 600);
     assert!(visible.get("rcc").is_none());
     assert!(visible.get("qbec").is_none());
@@ -192,12 +195,15 @@ fn structured_only_profile_sends_compact_payload_once() {
         .with_response_profile("structured-only".parse().expect("structured-only profile"));
     let structured = dispatch(&mut structured, request);
 
+    let standard_visible: Value = serde_json::from_str(
+        standard["result"]["content"][0]["text"]
+            .as_str()
+            .expect("compact text"),
+    )
+    .expect("compact JSON");
     assert_eq!(structured["result"]["content"], json!([]));
-    assert_eq!(
-        structured["result"]["structuredContent"],
-        standard["result"]["structuredContent"]
-    );
-    assert!(structured.to_string().len() < standard.to_string().len());
+    assert!(standard["result"].get("structuredContent").is_none());
+    assert_eq!(structured["result"]["structuredContent"], standard_visible);
 }
 
 #[test]
@@ -509,18 +515,14 @@ fn initialize_advertises_compact_evidence_workflow() {
         }),
     );
     let instructions = response["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.starts_with("Use status first"));
+    assert!(instructions.contains("Tools auto-refresh"));
+    assert!(instructions.contains("@shared"));
+    assert!(instructions.contains("symbols=[...]"));
     assert!(
-        instructions.contains(concat!(
-            "Skip only for memory_recall with a known worktree and task_id, ",
-            "memory_kind=working, include_code=false, no query, id or history."
-        )),
-        "initialize must scope the status exception to exact working checkpoint recall: {instructions}"
+        instructions.len() <= 300,
+        "instructions too verbose: {instructions}"
     );
-    assert!(instructions.len() <= 512);
-    assert!(instructions.contains("coverage"));
-    assert!(instructions.contains("repo=@shared"));
-    assert!(instructions.contains("Recall memory when prior context helps"));
+    assert!(!instructions.contains("Use status first"));
     assert!(!instructions.contains("mandatory"));
 }
 

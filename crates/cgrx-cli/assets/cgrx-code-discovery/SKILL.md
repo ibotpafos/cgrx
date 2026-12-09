@@ -19,16 +19,14 @@ Never pass a subdirectory or another repository's root.
 For explicitly shared local memory, use `repo: "@shared"` on memory tools
 when their schema advertises it. This scope needs no Git root or `status`.
 
-Start with `status(repo, paths_or_scope=[relevant_path])`. Confirm the revision,
-graph generation, freshness, changed paths, and coverage state. Repeat after
-switching repositories or after source changes when later evidence depends on
-the refreshed graph.
-
-For a checkpoint-only resume in a known worktree with a known task ID, you may
-skip `status` and call
-`memory_recall(repo=..., memory_kind="working", task_id=..., include_code=false)`.
-Omit `query` and `id`, and leave `include_history` false. All other memory
-operations in a worktree and graph work follow the status-first workflow.
+Tools automatically refresh the working tree and return snapshot identity (`at`)
+and coverage counts (`gaps`). Call `status(repo, paths_or_scope=[relevant_path])`
+only when you explicitly need freshness details, changed paths, server metadata,
+or coverage breakdowns — do not spend an extra turn on `status` before routine
+`search_graph`, `get_outline`, `trace_path`, `find_usages`, `get_code_snippet`,
+or `memory_recall` calls. Batch multiple definition reads with
+`get_code_snippet(symbols=[...])` (up to 16 items per call) instead of issuing
+separate calls per symbol.
 
 When checking a server update, inspect `status.server`: its `pid` and optional
 `build_id` identify the running process. Compare the build ID with the installed

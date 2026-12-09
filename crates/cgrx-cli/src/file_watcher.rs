@@ -1,13 +1,83 @@
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+/// Lightweight filesystem dirty-bit watcher for skipping redundant `git status`
+/// subprocesses when the worktree has not been modified.
+pub struct DirtyWatcher {
+    root: PathBuf,
+    dirty: Arc<AtomicBool>,
+    ready_at: Instant,
+    _watcher: RecommendedWatcher,
+}
+
+const WATCHER_WARMUP: Duration = Duration::from_millis(500);
+
+impl DirtyWatcher {
+    pub fn new(root: &Path) -> Option<Self> {
+        if std::env::var_os("CGRX_DISABLE_WATCHER").is_some() {
+            return None;
+        }
+        let dirty = Arc::new(AtomicBool::new(false));
+        let dirty_flag = Arc::clone(&dirty);
+        let mut watcher =
+            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                match result {
+                    Ok(event) => {
+                        let relevant = event.paths.is_empty()
+                            || event.paths.iter().any(|path| !is_noise_path(path));
+                        if relevant {
+                            dirty_flag.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(_) => {
+                        // Fail closed on watcher overflow/error by forcing a git status check.
+                        dirty_flag.store(true, Ordering::Release);
+                    }
+                }
+            })
+            .ok()?;
+        watcher.watch(root, RecursiveMode::Recursive).ok()?;
+        Some(Self {
+            root: root.to_path_buf(),
+            dirty,
+            ready_at: Instant::now() + WATCHER_WARMUP,
+            _watcher: watcher,
+        })
+    }
+
+    pub fn matches_root(&self, root: &Path) -> bool {
+        self.root == root
+    }
+
+    /// Returns `true` if the watcher has finished warming up and has observed no
+    /// filesystem changes since the last clean check.
+    pub fn is_clean(&self) -> bool {
+        Instant::now() >= self.ready_at && !self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Clear the dirty flag *before* running `git status` so concurrent edits
+    /// during the subprocess re-arm it.
+    pub fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Release);
+    }
+}
+
+fn is_noise_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some("target" | "node_modules" | ".cgrx")
+        )
+    })
+}
 
 /// Events produced by a file watcher after debounce and filtering.
 #[allow(dead_code)]

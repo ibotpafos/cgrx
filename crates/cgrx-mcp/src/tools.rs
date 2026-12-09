@@ -106,6 +106,9 @@ pub trait ToolBackend: Send + Sync {
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError>;
     fn expand(&mut self, handle: &str, budget: u32) -> Result<Value, BackendError>;
     fn status(&mut self, paths_or_scope: Value) -> Result<Value, BackendError>;
+    fn refresh_snapshot(&mut self) -> Result<(), BackendError> {
+        self.status(json!([])).map(|_| ())
+    }
     fn search_graph(
         &mut self,
         query: &str,
@@ -589,12 +592,10 @@ impl Server {
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "cgrx", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": format!(
-                    "Use status first for repos. Skip only for memory_recall with a known worktree and task_id, \
-                     memory_kind=working, include_code=false, no query, id or history. \
-                     Project repo: absolute Git root. Shared memory: repo=@shared, skip status. \
-                     Recall memory when prior context helps. Save verified facts. Details in source_ref. \
-                     Updates replace all fields. Use orient narrowly. Handles are repo/session-bound. \
-                     Refresh symbol_ref after edits. Check coverage and source. Toolset: {}; response profile: {}.",
+                    "Pass repo=<abs Git root> (or @shared for shared memory). \
+                     Tools auto-refresh; call status only when checking freshness/gaps. \
+                     Use orient narrowly; batch get_code_snippet with symbols=[...]; refresh symbol_ref after edits. \
+                     Toolset: {}; response profile: {}.",
                     self.toolset.label(), self.response_profile.label()
                 )
             })),
@@ -683,7 +684,7 @@ impl Server {
             && let Some(backend) = &mut self.backend
         {
             // Memory records must use today's managed snapshot, not the server's startup revision.
-            backend.status(json!([])).map_err(backend_error)?;
+            backend.refresh_snapshot().map_err(backend_error)?;
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
@@ -945,13 +946,17 @@ impl Server {
             "content": content,
             "isError": false
         });
-        // outputSchema is advertised in every profile. Strict MCP clients require
-        // structuredContent on successful calls.
-        result["structuredContent"] = if self.response_profile == ResponseProfile::Full {
-            structured
-        } else {
-            visible
-        };
+        match self.response_profile {
+            ResponseProfile::Full => {
+                result["structuredContent"] = structured;
+            }
+            ResponseProfile::StructuredOnly => {
+                result["structuredContent"] = visible;
+            }
+            ResponseProfile::TokenEfficient => {
+                // Avoid 2x wire & token duplication: text channel carries the compact JSON.
+            }
+        }
         Ok(result)
     }
 
@@ -1046,7 +1051,7 @@ impl Server {
                 "search_graph requires an indexed runtime backend",
             ));
         };
-        let result = match arguments.match_mode {
+        let mut result = match arguments.match_mode {
             SearchMatchMode::Lexical => backend.search_graph_page(
                 &arguments.query,
                 arguments.scope,
@@ -1074,6 +1079,9 @@ impl Server {
                 "cgrx.search_snapshot_changed",
                 "the search snapshot changed; restart at offset 0 and use its page.snapshot_id for continuation",
             ));
+        }
+        if arguments.include_signature {
+            result["include_signature"] = json!(true);
         }
         Ok(result)
     }
@@ -1107,8 +1115,38 @@ impl Server {
                 "get_outline requires an indexed runtime backend",
             ));
         };
+        if let Some(paths) = arguments.paths {
+            if paths.is_empty() || paths.len() > 16 {
+                return Err(JsonRpcError::typed(
+                    -32602,
+                    "cgrx.invalid_arguments",
+                    "paths must contain between 1 and 16 items",
+                ));
+            }
+            let mut items = Vec::with_capacity(paths.len());
+            for path in &paths {
+                match backend.get_outline(path, arguments.limit) {
+                    Ok(outline) => items.push(outline),
+                    Err(err) => items.push(json!({
+                        "path": path,
+                        "error": {"code": err.code, "message": err.detail}
+                    })),
+                }
+            }
+            return Ok(json!({
+                "snapshot": backend.snapshot(),
+                "items": items
+            }));
+        }
+        let Some(path) = arguments.path.as_deref() else {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "get_outline requires path or paths",
+            ));
+        };
         backend
-            .get_outline(&arguments.path, arguments.limit)
+            .get_outline(path, arguments.limit)
             .map_err(backend_error)
     }
 
@@ -1219,9 +1257,44 @@ impl Server {
                 "get_code_snippet requires an indexed runtime backend",
             ));
         };
+        if let Some(items) = arguments.symbols {
+            if items.is_empty() || items.len() > 16 {
+                return Err(JsonRpcError::typed(
+                    -32602,
+                    "cgrx.invalid_arguments",
+                    "symbols must contain between 1 and 16 items",
+                ));
+            }
+            let mut results = Vec::with_capacity(items.len());
+            for item in &items {
+                match backend.get_code_snippet_selected(SymbolSelector {
+                    symbol: &item.symbol,
+                    path: item.path.as_deref(),
+                    symbol_ref: item.symbol_ref.as_deref(),
+                }) {
+                    Ok(snippet) => results.push(snippet),
+                    Err(err) => results.push(json!({
+                        "symbol": item.symbol,
+                        "path": item.path,
+                        "error": {"code": err.code, "message": err.detail}
+                    })),
+                }
+            }
+            return Ok(json!({
+                "snapshot": backend.snapshot(),
+                "items": results
+            }));
+        }
+        let Some(symbol) = arguments.symbol.as_deref() else {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "get_code_snippet requires symbol or symbols",
+            ));
+        };
         backend
             .get_code_snippet_selected(SymbolSelector {
-                symbol: &arguments.symbol,
+                symbol,
                 path: arguments.path.as_deref(),
                 symbol_ref: arguments.symbol_ref.as_deref(),
             })
@@ -1486,6 +1559,14 @@ impl Server {
         } else {
             None
         };
+        let valid_until_unix_nanos = resolve_relative_nanos(
+            arguments.valid_until_unix_nanos,
+            arguments.ttl_seconds,
+            "valid_until_unix_nanos",
+            "ttl_seconds",
+            now_unix_nanos(),
+            true,
+        )?;
         Ok(AgentMemoryInput {
             decision: MemoryRecordInput {
                 fact: arguments.fact,
@@ -1499,7 +1580,7 @@ impl Server {
                         end_line: span.end_line,
                     }),
                 },
-                valid_until_unix_nanos: arguments.valid_until_unix_nanos,
+                valid_until_unix_nanos,
                 privacy_tag: arguments.privacy_tag,
             },
             memory_kind: arguments.memory_kind,
@@ -1594,8 +1675,104 @@ impl Server {
     }
 
     fn memory_update(&mut self, arguments: MemoryUpdateArguments) -> Result<Value, JsonRpcError> {
-        validate_memory_repo(self.memory_store()?, arguments.repo.as_deref())?;
-        let input = self.memory_input(arguments.record)?;
+        let store = self.memory_store()?;
+        validate_memory_repo(store, arguments.repo.as_deref())?;
+        let patch = arguments.record;
+        let current = store
+            .agent_recall(&AgentMemoryQuery {
+                updated_since_unix_nanos: None,
+                updated_before_unix_nanos: None,
+                recall: MemoryRecallQuery {
+                    query: None,
+                    min_confidence: 0,
+                    privacy_tag: None,
+                    revision: None,
+                    limit: 1,
+                    now_unix_nanos: now_unix_nanos(),
+                },
+                memory_kind: None,
+                task_id: None,
+                path: None,
+                symbol: None,
+                include_stale: true,
+                id: Some(arguments.id.clone()),
+                include_history: false,
+            })
+            .ok()
+            .and_then(|recalled| recalled.results.into_iter().next())
+            .map(|hit| hit.record);
+        let merged = if let Some(existing) = current {
+            let source_kind = patch.source_kind.unwrap_or(existing.source_kind);
+            let path = patch.path.or_else(|| {
+                (!existing.decision.provenance.path.is_empty())
+                    .then_some(existing.decision.provenance.path)
+            });
+            let span = patch.span.or_else(|| {
+                existing
+                    .decision
+                    .provenance
+                    .span
+                    .map(|s| MemorySpanArguments {
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                    })
+            });
+            let symbol = patch
+                .symbol
+                .or_else(|| existing.code_link.as_ref().map(|link| link.symbol.clone()));
+            let valid_until_unix_nanos = if patch.ttl_seconds.is_some() {
+                patch.valid_until_unix_nanos
+            } else {
+                patch
+                    .valid_until_unix_nanos
+                    .or(existing.decision.valid_until_unix_nanos)
+            };
+            MemoryRecordArguments {
+                fact: patch.fact.unwrap_or(existing.decision.fact),
+                confidence: patch.confidence.unwrap_or(existing.decision.confidence),
+                repo: patch.repo,
+                rev: patch.rev,
+                path,
+                span,
+                symbol,
+                symbol_ref: patch.symbol_ref,
+                valid_until_unix_nanos,
+                ttl_seconds: patch.ttl_seconds,
+                privacy_tag: patch.privacy_tag.or(Some(existing.decision.privacy_tag)),
+                memory_kind: patch.memory_kind.unwrap_or(existing.memory_kind),
+                source_kind,
+                source_ref: patch.source_ref.or(existing.source_ref),
+                task_id: patch.task_id.or(existing.task_id),
+                event_id: patch.event_id.or(existing.event_id),
+            }
+        } else {
+            let Some(fact) = patch.fact else {
+                return Err(JsonRpcError::typed(
+                    -32602,
+                    "cgrx.invalid_arguments",
+                    "record.fact is required when target memory id is not found",
+                ));
+            };
+            MemoryRecordArguments {
+                fact,
+                confidence: patch.confidence.unwrap_or(800),
+                repo: patch.repo,
+                rev: patch.rev,
+                path: patch.path,
+                span: patch.span,
+                symbol: patch.symbol,
+                symbol_ref: patch.symbol_ref,
+                valid_until_unix_nanos: patch.valid_until_unix_nanos,
+                ttl_seconds: patch.ttl_seconds,
+                privacy_tag: patch.privacy_tag,
+                memory_kind: patch.memory_kind.unwrap_or_default(),
+                source_kind: patch.source_kind.unwrap_or_default(),
+                source_ref: patch.source_ref,
+                task_id: patch.task_id,
+                event_id: patch.event_id,
+            }
+        };
+        let input = self.memory_input(merged)?;
         let publication = self
             .memory_store()?
             .agent_update(
@@ -1636,29 +1813,37 @@ impl Server {
                 "limit must be 1..50; min_confidence 0..1000; budget 256..16000",
             ));
         }
+        let now = now_unix_nanos();
+        let updated_since_unix_nanos = resolve_relative_nanos(
+            arguments.updated_since_unix_nanos,
+            arguments.updated_within_seconds,
+            "updated_since_unix_nanos",
+            "updated_within_seconds",
+            now,
+            false,
+        )?;
         let store = self.memory_store()?;
         validate_memory_repo(store, arguments.repo.as_deref())?;
-        let mut recalled = store
-            .agent_recall(&AgentMemoryQuery {
-                updated_since_unix_nanos: arguments.updated_since_unix_nanos,
-                updated_before_unix_nanos: arguments.updated_before_unix_nanos,
-                recall: MemoryRecallQuery {
-                    query: arguments.query,
-                    min_confidence,
-                    privacy_tag: arguments.privacy_tag,
-                    revision: arguments.revision,
-                    limit,
-                    now_unix_nanos: now_unix_nanos(),
-                },
-                memory_kind: arguments.memory_kind,
-                task_id: arguments.task_id,
-                path: arguments.path,
-                symbol: arguments.symbol,
-                include_stale: arguments.include_stale,
-                id: arguments.id,
-                include_history: arguments.include_history,
-            })
-            .map_err(memory_error)?;
+        let query_obj = AgentMemoryQuery {
+            updated_since_unix_nanos,
+            updated_before_unix_nanos: arguments.updated_before_unix_nanos,
+            recall: MemoryRecallQuery {
+                query: arguments.query,
+                min_confidence,
+                privacy_tag: arguments.privacy_tag,
+                revision: arguments.revision,
+                limit,
+                now_unix_nanos: now,
+            },
+            memory_kind: arguments.memory_kind,
+            task_id: arguments.task_id,
+            path: arguments.path,
+            symbol: arguments.symbol,
+            include_stale: arguments.include_stale,
+            id: arguments.id,
+            include_history: arguments.include_history,
+        };
+        let mut recalled = store.agent_recall(&query_obj).map_err(memory_error)?;
         if arguments.include_code {
             for hit in &mut recalled.results {
                 let mut excerpt = store.agent_code_excerpt(&hit.record);
@@ -1675,12 +1860,91 @@ impl Server {
                 hit.code = Some(excerpt);
             }
         }
-        let mut value = json!({"snapshot": self.snapshot, "results": recalled.results,
-            "truncated": recalled.truncated, "search_mode": recalled.search_mode,
+        let mut results_json: Vec<Value> = recalled
+            .results
+            .iter()
+            .map(|hit| {
+                let mut v = serde_json::to_value(hit).expect("memory hit serializes");
+                if arguments.include_shared
+                    && let Some(obj) = v.as_object_mut()
+                {
+                    obj.insert("scope".to_owned(), json!("project"));
+                }
+                v
+            })
+            .collect();
+        let mut truncated = recalled.truncated;
+        if arguments.include_shared
+            && arguments.repo.as_deref() != Some(SHARED_MEMORY_REPO)
+            && let Some(shared_root) = shared_memory_root()
+            && let Ok(shared_store) = MemoryStore::open(&shared_root)
+        {
+            let mut shared_query = query_obj;
+            shared_query.recall.revision = None;
+            shared_query.path = None;
+            shared_query.symbol = None;
+            if let Ok(shared_recalled) = shared_store.agent_recall(&shared_query) {
+                truncated |= shared_recalled.truncated;
+                for hit in &shared_recalled.results {
+                    let mut v = serde_json::to_value(hit).expect("shared memory hit serializes");
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("scope".to_owned(), json!("shared"));
+                    }
+                    results_json.push(v);
+                }
+                results_json.sort_by(|a, b| {
+                    let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                    let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                    sb.total_cmp(&sa).then_with(|| {
+                        let ca = a.get("confidence").and_then(Value::as_u64).unwrap_or(0);
+                        let cb = b.get("confidence").and_then(Value::as_u64).unwrap_or(0);
+                        cb.cmp(&ca)
+                    })
+                });
+                if results_json.len() > limit {
+                    truncated = true;
+                    results_json.truncate(limit);
+                }
+            }
+        }
+        let mut value = json!({"snapshot": self.snapshot, "results": results_json,
+            "truncated": truncated, "search_mode": recalled.search_mode,
             "embedding_model": recalled.embedding_model, "backend": "memvid", "llm_used": false});
         let tokenizer = Tokenizer::o200k_base().map_err(internal_error)?;
         bound_memory_recall(&mut value, budget, &tokenizer).map_err(internal_error)?;
         Ok(value)
+    }
+}
+
+fn resolve_relative_nanos(
+    absolute: Option<u64>,
+    relative_secs: Option<u64>,
+    abs_name: &str,
+    rel_name: &str,
+    now: u64,
+    add: bool,
+) -> Result<Option<u64>, JsonRpcError> {
+    match (absolute, relative_secs) {
+        (Some(_), Some(_)) => Err(JsonRpcError::typed(
+            -32602,
+            "cgrx.invalid_arguments",
+            format!("supply either {abs_name} or {rel_name}, not both"),
+        )),
+        (Some(ts), None) => Ok(Some(ts)),
+        (None, Some(0)) => Err(JsonRpcError::typed(
+            -32602,
+            "cgrx.invalid_arguments",
+            format!("{rel_name} must be at least 1"),
+        )),
+        (None, Some(secs)) => {
+            let delta = secs.saturating_mul(1_000_000_000);
+            Ok(Some(if add {
+                now.saturating_add(delta)
+            } else {
+                now.saturating_sub(delta)
+            }))
+        }
+        (None, None) => Ok(None),
     }
 }
 

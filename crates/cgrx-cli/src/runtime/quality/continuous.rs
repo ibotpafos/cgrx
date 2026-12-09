@@ -220,6 +220,8 @@ impl Runtime {
             base_traversal_truncated: false,
             untracked_scan_cache: None,
             swift_compiler: Default::default(),
+            dirty_watcher: None,
+            last_clean_git_state: None,
         }
     }
     pub(super) fn quality_worker_status(&self) -> Result<Value, RuntimeError> {

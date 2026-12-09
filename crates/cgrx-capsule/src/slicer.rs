@@ -32,16 +32,27 @@ impl SourceSlice {
 
 #[must_use]
 pub fn slice_source(source: &[u8], requested: ByteRange, window: ContextWindow) -> SourceSlice {
+    let Some(range) = expanded_range(source, requested, window) else {
+        let start = clamp_start_to_utf8(source, requested.start.min(source.len()));
+        return SourceSlice {
+            range: ByteRange::new(start, start),
+            bytes: Vec::new(),
+        };
+    };
+    SourceSlice {
+        range,
+        bytes: source[range.start..range.end].to_vec(),
+    }
+}
+
+fn expanded_range(source: &[u8], requested: ByteRange, window: ContextWindow) -> Option<ByteRange> {
     let mut start = requested.start.min(source.len());
     let mut end = requested.end.min(source.len()).max(start);
     start = clamp_start_to_utf8(source, start);
     end = clamp_end_to_utf8(source, end);
 
     if start == end {
-        return SourceSlice {
-            range: ByteRange::new(start, end),
-            bytes: Vec::new(),
-        };
+        return None;
     }
 
     start = line_start(source, start);
@@ -51,10 +62,7 @@ pub fn slice_source(source: &[u8], requested: ByteRange, window: ContextWindow) 
         end = next_line_end(source, end);
     }
 
-    SourceSlice {
-        range: ByteRange::new(start, end),
-        bytes: source[start..end].to_vec(),
-    }
+    Some(ByteRange::new(start, end))
 }
 
 #[must_use]
@@ -63,26 +71,30 @@ pub fn merge_slices(
     ranges: &[ByteRange],
     window: ContextWindow,
 ) -> Vec<SourceSlice> {
-    let mut expanded: Vec<_> = ranges
+    let mut expanded: Vec<ByteRange> = ranges
         .iter()
         .copied()
-        .map(|range| slice_source(source, range, window))
-        .filter(|slice| !slice.is_empty())
+        .filter_map(|range| expanded_range(source, range, window))
         .collect();
-    expanded.sort_by_key(|slice| (slice.range.start, slice.range.end));
+    expanded.sort_unstable_by_key(|range| (range.start, range.end));
 
-    let mut merged: Vec<SourceSlice> = Vec::new();
-    for slice in expanded {
-        if let Some(previous) = merged.last_mut()
-            && slice.range.start <= previous.range.end
+    let mut merged_ranges: Vec<ByteRange> = Vec::with_capacity(expanded.len());
+    for range in expanded {
+        if let Some(previous) = merged_ranges.last_mut()
+            && range.start <= previous.end
         {
-            previous.range.end = previous.range.end.max(slice.range.end);
-            previous.bytes = source[previous.range.start..previous.range.end].to_vec();
+            previous.end = previous.end.max(range.end);
             continue;
         }
-        merged.push(slice);
+        merged_ranges.push(range);
     }
-    merged
+    merged_ranges
+        .into_iter()
+        .map(|range| SourceSlice {
+            range,
+            bytes: source[range.start..range.end].to_vec(),
+        })
+        .collect()
 }
 
 fn clamp_start_to_utf8(source: &[u8], mut position: usize) -> usize {

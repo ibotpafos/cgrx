@@ -240,19 +240,21 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
             Ok(line) => line?,
             Err(RecvTimeoutError::Timeout) => {
                 server.maintain();
+                let _ = cgrx_store::release_memory_model();
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         if line.trim_end() == TRIM {
             server.relieve_backend_memory();
+            let _ = cgrx_store::release_memory_model();
             crate::resources::relieve();
             writeln!(stdout, "{TRIMMED}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
             continue;
         }
         let response = server.dispatch_line(&line);
-        let released = u8::from(cgrx_store::release_memory_model());
+        let released: u8 = 0;
         writeln!(stdout, "{released}\t{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
     }

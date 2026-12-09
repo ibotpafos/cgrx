@@ -738,15 +738,22 @@ impl MemoryStore {
         };
         let _lock = acquire_writer_lock(&self.root)?;
         let memory = self.open_agent_memory(&_lock)?;
-        let mut memory = if query_vector.is_some() {
-            self.ensure_vectors(memory, query, |text| {
+        let mut sources = SourceFingerprints::default();
+        let (mut memory, cached_versions) = if query_vector.is_some() {
+            self.ensure_vectors_cached(memory, query, &mut sources, |text| {
                 self.vector(text, false)?
                     .ok_or_else(|| invalid_data("semantic recall requires an embedding"))
             })?
         } else {
-            memory
+            (memory, None)
         };
-        let versions = read_versions(&mut memory)?;
+        let versions = match cached_versions {
+            Some(versions) => versions,
+            None => {
+                sources = SourceFingerprints::default();
+                read_versions(&mut memory)?
+            }
+        };
         let mut candidates = if query.include_history {
             // Reindexing replaces the storage frame, not the logical version.
             let mut unique = BTreeMap::new();
@@ -764,8 +771,6 @@ impl MemoryStore {
         candidates.retain(|(_, record)| query.matches(record));
         // Only visible records may occupy a rank in either retrieval channel.
         // Keep the resolved freshness with each hit, including explicit history.
-        // Recheck after embedding/backfill; their preflight observations have expired.
-        let mut sources = SourceFingerprints::default();
         let mut candidates: Vec<_> = candidates
             .into_iter()
             .filter_map(|(frame, record)| {
@@ -798,7 +803,13 @@ impl MemoryStore {
         {
             let terms = text
                 .split_whitespace()
-                .map(|term| format!("\"{}\"", term.replace('\\', "\\\\").replace('"', "\\\"")))
+                .map(|raw| {
+                    let trimmed = raw.trim_matches(|c: char| {
+                        !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '.'
+                    });
+                    let term = if trimmed.is_empty() { raw } else { trimmed };
+                    format!("\"{}\"", term.replace('\\', "\\\\").replace('"', "\\\""))
+                })
                 .collect::<Vec<_>>()
                 .join(" OR ");
             // Current Memvid commits Tantivy segments; search_lex only reads the
@@ -823,11 +834,16 @@ impl MemoryStore {
                 *scores.entry(hit.frame_id).or_default() += 1.0 / (61 + rank) as f64;
             }
             if let Some(vector) = query_vector {
+                // Filter out very distant vector noise so unrelated memories do
+                // not pollute recall when no strong semantic match exists.
+                const MAX_VECTOR_DISTANCE: f32 = 0.45;
                 for (rank, hit) in memory
                     .search_vec(&vector, memory.frame_count().max(1))
                     .map_err(memvid_backend_error)?
                     .into_iter()
-                    .filter(|hit| eligible.contains(&hit.frame_id))
+                    .filter(|hit| {
+                        eligible.contains(&hit.frame_id) && hit.distance <= MAX_VECTOR_DISTANCE
+                    })
                     .enumerate()
                 {
                     *scores.entry(hit.frame_id).or_default() += 1.0 / (61 + rank) as f64;
@@ -910,6 +926,7 @@ impl MemoryStore {
             dry_run,
             bytes_reclaimed: 0,
         };
+        let total_frames = versions.len();
         let mut removed_frames = Vec::new();
         let mut retained_versions = Vec::new();
         for (frame, record) in versions {
@@ -918,17 +935,26 @@ impl MemoryStore {
                     serde_json::to_vec(&record).map_err(memvid_error)?.len() as u64;
                 removed_frames.push(frame);
             } else {
-                retained_versions.push(record);
+                retained_versions.push((frame, record));
             }
         }
         if !dry_run && !removed_frames.is_empty() {
             drop(memory);
-            self.edit_agent_copy(&retained_versions, |memory| {
+            let retained_records: Vec<_> =
+                retained_versions.iter().map(|(_, r)| r.clone()).collect();
+            let mut updated = self.edit_agent_copy(&retained_records, |memory| {
                 for &frame in &removed_frames {
                     memory.delete_frame(frame).map_err(memvid_backend_error)?;
                 }
                 Ok(())
             })?;
+            let should_compact = removed_frames.len() >= 10
+                || removed_frames.len().saturating_mul(10) >= total_frames.saturating_mul(3);
+            if should_compact && !agent_journal_pending(&self.agent_path())? {
+                let current_versions = read_versions(&mut updated)?;
+                drop(updated);
+                let _ = self.compact_agent_memory(&current_versions)?;
+            }
             for id in expired {
                 self.remove_legacy_backup(&id)?;
             }
@@ -1492,19 +1518,31 @@ impl MemoryStore {
         Ok(copies)
     }
 
+    #[cfg(test)]
     fn ensure_vectors(
+        &self,
+        memory: Memvid,
+        query: &AgentMemoryQuery,
+        embed: impl FnMut(&str) -> io::Result<Vec<f32>>,
+    ) -> io::Result<Memvid> {
+        let mut sources = SourceFingerprints::default();
+        self.ensure_vectors_cached(memory, query, &mut sources, embed)
+            .map(|(memory, _)| memory)
+    }
+
+    fn ensure_vectors_cached(
         &self,
         mut memory: Memvid,
         query: &AgentMemoryQuery,
+        sources: &mut SourceFingerprints,
         mut embed: impl FnMut(&str) -> io::Result<Vec<f32>>,
-    ) -> io::Result<Memvid> {
+    ) -> io::Result<(Memvid, Option<VersionedRecords>)> {
         let versions = read_versions(&mut memory)?;
         let mut missing = Vec::new();
-        let mut sources = SourceFingerprints::default();
         for (frame, record) in latest(&versions).into_values() {
             if query.matches(&record)
                 && (query.include_stale
-                    || self.freshness(&record, &mut sources) != MemoryFreshness::NeedsReview)
+                    || self.freshness(&record, sources) != MemoryFreshness::NeedsReview)
                 && memory
                     .frame_embedding(frame)
                     .map_err(memvid_backend_error)?
@@ -1514,17 +1552,18 @@ impl MemoryStore {
             }
         }
         if missing.is_empty() {
-            return Ok(memory);
+            return Ok((memory, Some(versions)));
         }
         let expected: Vec<_> = versions.into_iter().map(|(_, record)| record).collect();
         drop(memory);
-        self.edit_agent_copy(&expected, |memory| {
+        let updated = self.edit_agent_copy(&expected, |memory| {
             for (frame, record) in &missing {
                 append(memory, record, Some(embed(&indexed_text(record))?))?;
                 memory.delete_frame(*frame).map_err(memvid_backend_error)?;
             }
             Ok(())
-        })
+        })?;
+        Ok((updated, None))
     }
 
     fn vector(&self, text: &str, query: bool) -> io::Result<Option<Vec<f32>>> {
@@ -1749,16 +1788,33 @@ fn append_with_options(
 }
 
 fn indexed_text(record: &AgentMemoryRecord) -> String {
-    match &record.code_link {
-        Some(link) => format!(
-            "{}\nCode symbol: {}\nSource: {}",
-            record.decision.fact, link.symbol, record.decision.provenance.path
-        ),
-        None => record.decision.fact.clone(),
+    let mut text = record.decision.fact.clone();
+    if let Some(link) = &record.code_link {
+        text.push_str("\nCode symbol: ");
+        text.push_str(&link.symbol);
     }
+    if !record.decision.provenance.path.is_empty() {
+        text.push_str("\nSource: ");
+        text.push_str(&record.decision.provenance.path);
+    }
+    if let Some(task_id) = &record.task_id
+        && !task_id.is_empty()
+    {
+        text.push_str("\nTask: ");
+        text.push_str(task_id);
+    }
+    if let Some(source_ref) = &record.source_ref
+        && !source_ref.is_empty()
+    {
+        text.push_str("\nRef: ");
+        text.push_str(source_ref);
+    }
+    text
 }
 
-fn read_versions(memory: &mut Memvid) -> io::Result<Vec<(u64, AgentMemoryRecord)>> {
+type VersionedRecords = Vec<(u64, AgentMemoryRecord)>;
+
+fn read_versions(memory: &mut Memvid) -> io::Result<VersionedRecords> {
     let mut records = Vec::new();
     for entry in memory
         .timeline(TimelineQuery::default())
@@ -2825,10 +2881,7 @@ mod tests {
                     Ok(vector)
                 })
                 .unwrap();
-            assert_eq!(
-                embedded.as_slice(),
-                std::slice::from_ref(&current.decision.fact)
-            );
+            assert_eq!(embedded.as_slice(), &[indexed_text(&current)]);
             let actual = read_versions(&mut memory).unwrap();
             assert_eq!(
                 record_inventory(actual.iter().map(|(_, record)| record)).unwrap(),

@@ -107,8 +107,6 @@ impl Toolset {
                 "find_usages",
                 "get_code_snippet",
                 "check_index_coverage",
-                "check_framework_gates",
-                "check_security_gates",
             ],
             Self::Standard => &[
                 "status",
@@ -127,8 +125,6 @@ impl Toolset {
                 "memory_forget",
                 "expand",
                 "get_architecture",
-                "check_framework_gates",
-                "check_security_gates",
             ],
             Self::Full => &[
                 "status",
@@ -259,7 +255,7 @@ mod tests {
         ] {
             assert!(!names.contains(&write));
         }
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 8);
     }
 
     #[test]
@@ -279,7 +275,7 @@ mod tests {
         ] {
             assert!(names.contains(&memory));
         }
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 16);
     }
 
     #[test]

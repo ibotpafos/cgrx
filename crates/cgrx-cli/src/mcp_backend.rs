@@ -907,47 +907,58 @@ impl ToolBackend for RuntimeMcpBackend {
             .map_err(runtime_backend_error)
     }
 
+    fn refresh_snapshot(&mut self) -> Result<(), BackendError> {
+        self.refresh()?;
+        Ok(())
+    }
+
     fn status(&mut self, paths_or_scope: Value) -> Result<Value, BackendError> {
         const COVERAGE_OUTPUT_LIMIT: usize = 8;
         let (lock_wait_us, refresh_us) = self.refresh_with_timing()?;
         let scope = status_scope(&paths_or_scope)?;
         let coverage = self.runtime.coverage_for_scope(&scope);
-        let mut coverage_gaps = Vec::new();
-        coverage_gaps.extend(
-            coverage
-                .excluded_paths
-                .iter()
-                .map(|path| json!({"code":"EXCLUDED_PATH","path":path})),
-        );
-        coverage_gaps.extend(coverage.parser_error_ranges.iter().map(|range| {
-            json!({
+        let coverage_gap_count = coverage.excluded_paths.len()
+            + coverage.parser_error_ranges.len()
+            + coverage.stale_paths.len()
+            + usize::from(coverage.traversal_truncated)
+            + coverage.dynamic_dispatch.len();
+        let coverage_gaps_truncated = coverage_gap_count > COVERAGE_OUTPUT_LIMIT;
+        let mut coverage_gaps = Vec::with_capacity(coverage_gap_count.min(COVERAGE_OUTPUT_LIMIT));
+        for path in &coverage.excluded_paths {
+            if coverage_gaps.len() >= COVERAGE_OUTPUT_LIMIT {
+                break;
+            }
+            coverage_gaps.push(json!({"code":"EXCLUDED_PATH","path":path}));
+        }
+        for range in &coverage.parser_error_ranges {
+            if coverage_gaps.len() >= COVERAGE_OUTPUT_LIMIT {
+                break;
+            }
+            coverage_gaps.push(json!({
                 "code":"PARSER_ERROR_RANGE",
                 "path":range.path,
                 "start":range.start,
                 "end":range.end
-            })
-        }));
-        coverage_gaps.extend(
-            coverage
-                .stale_paths
-                .iter()
-                .map(|path| json!({"code":"STALE_PATH","path":path})),
-        );
-        if coverage.traversal_truncated {
+            }));
+        }
+        for path in &coverage.stale_paths {
+            if coverage_gaps.len() >= COVERAGE_OUTPUT_LIMIT {
+                break;
+            }
+            coverage_gaps.push(json!({"code":"STALE_PATH","path":path}));
+        }
+        if coverage.traversal_truncated && coverage_gaps.len() < COVERAGE_OUTPUT_LIMIT {
             coverage_gaps.push(json!({
                 "code":"TRAVERSAL_TRUNCATED",
                 "scope":scope
             }));
         }
-        coverage_gaps.extend(
-            coverage
-                .dynamic_dispatch
-                .iter()
-                .map(|location| json!({"code":"DYNAMIC_DISPATCH","location":location})),
-        );
-        let coverage_gap_count = coverage_gaps.len();
-        let coverage_gaps_truncated = coverage_gap_count > COVERAGE_OUTPUT_LIMIT;
-        coverage_gaps.truncate(COVERAGE_OUTPUT_LIMIT);
+        for location in &coverage.dynamic_dispatch {
+            if coverage_gaps.len() >= COVERAGE_OUTPUT_LIMIT {
+                break;
+            }
+            coverage_gaps.push(json!({"code":"DYNAMIC_DISPATCH","location":location}));
+        }
         let dynamic_dispatch_paths = coverage
             .dynamic_dispatch
             .iter()

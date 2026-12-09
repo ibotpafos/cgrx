@@ -69,14 +69,36 @@ impl EvidencePacker {
     #[must_use]
     pub fn pack(input: PackInput<'_>) -> PackResult {
         let records = normalize_records(input.records);
-        let adjacency = adjacency(&records);
+        let tie_keys: BTreeMap<u64, (u64, usize, u64)> = records
+            .iter()
+            .map(|(node_id, record)| {
+                (
+                    *node_id,
+                    (path_id(&record.path), record.span_start, *node_id),
+                )
+            })
+            .collect();
+        let adjacency = adjacency(&records, &tie_keys);
+        let record_json: BTreeMap<u64, String> = records
+            .iter()
+            .filter_map(|(node_id, record)| {
+                to_canonical_json(record).ok().map(|json| (*node_id, json))
+            })
+            .collect();
+        let record_tokens: BTreeMap<u64, u32> = record_json
+            .iter()
+            .map(|(node_id, json)| (*node_id, input.tokenizer.count(json)))
+            .collect();
+        let empty_tokens = input.tokenizer.count("[]");
+        let mut json_buf = String::new();
+
         let required: BTreeSet<_> = input.obligations.into_iter().collect();
         let mut selected = BTreeSet::new();
         let mut residual = BTreeMap::<ObligationId, ResidualObligation>::new();
         let mut excluded = BTreeMap::<u64, String>::new();
 
         let mut anchors = input.required_anchors;
-        anchors.sort_by_key(|node_id| tie_key(*node_id, &records));
+        anchors.sort_by_key(|node_id| lookup_tie_key(*node_id, &tie_keys));
         anchors.dedup();
         for anchor in anchors {
             let Some(record) = records.get(&anchor) else {
@@ -92,7 +114,7 @@ impl EvidencePacker {
             let path = if selected.is_empty() || input.allow_disconnected_required_anchors {
                 Some(vec![anchor])
             } else {
-                shortest_path_to_set(anchor, &selected, &adjacency, &records)
+                shortest_path_to_set(anchor, &selected, &adjacency)
             };
             let Some(path) = path else {
                 excluded.insert(anchor, "disconnected_required_anchor".to_owned());
@@ -108,7 +130,17 @@ impl EvidencePacker {
                 continue;
             };
             let proposed = with_bundle(&selected, &path);
-            if fits_budget(input.tokenizer, &records, &proposed, input.budget) {
+            if proposed_tokens_if_fits(
+                input.tokenizer,
+                &record_json,
+                &record_tokens,
+                &proposed,
+                input.budget,
+                empty_tokens,
+                &mut json_buf,
+            )
+            .is_some()
+            {
                 selected = proposed;
                 for node_id in path {
                     excluded.remove(&node_id);
@@ -127,14 +159,15 @@ impl EvidencePacker {
             }
         }
 
+        let mut current_tokens =
+            packed_tokens_from_json(input.tokenizer, &record_json, &selected, &mut json_buf);
         loop {
-            let current_tokens = token_count(input.tokenizer, &records, &selected);
             let covered = covered_obligations(&selected, &records);
             let selected_paths: BTreeSet<_> = selected
                 .iter()
                 .filter_map(|node_id| records.get(node_id).map(|record| record.path.as_str()))
                 .collect();
-            let mut best: Option<Choice> = None;
+            let mut best: Option<(Choice, u32)> = None;
             for candidate in &input.candidates.candidates {
                 if selected.contains(&candidate.node_id)
                     || !records.contains_key(&candidate.node_id)
@@ -144,7 +177,7 @@ impl EvidencePacker {
                 let path = if selected.is_empty() {
                     Some(vec![candidate.node_id])
                 } else {
-                    shortest_path_to_set(candidate.node_id, &selected, &adjacency, &records)
+                    shortest_path_to_set(candidate.node_id, &selected, &adjacency)
                 };
                 let Some(path) = path else {
                     excluded
@@ -153,13 +186,20 @@ impl EvidencePacker {
                     continue;
                 };
                 let proposed = with_bundle(&selected, &path);
-                let proposed_tokens = token_count(input.tokenizer, &records, &proposed);
-                if !fits_budget(input.tokenizer, &records, &proposed, input.budget) {
+                let Some(proposed_tokens) = proposed_tokens_if_fits(
+                    input.tokenizer,
+                    &record_json,
+                    &record_tokens,
+                    &proposed,
+                    input.budget,
+                    empty_tokens,
+                    &mut json_buf,
+                ) else {
                     excluded
                         .entry(candidate.node_id)
                         .or_insert_with(|| "budget".to_owned());
                     continue;
-                }
+                };
                 let incremental = proposed_tokens.saturating_sub(current_tokens).max(1);
                 let numerator = utility(
                     candidate,
@@ -175,19 +215,20 @@ impl EvidencePacker {
                     path,
                     numerator,
                     denominator: incremental,
-                    tie: tie_key(candidate.node_id, &records),
+                    tie: lookup_tie_key(candidate.node_id, &tie_keys),
                 };
                 if best
                     .as_ref()
-                    .is_none_or(|current| choice.better_than(current))
+                    .is_none_or(|(current, _)| choice.better_than(current))
                 {
-                    best = Some(choice);
+                    best = Some((choice, proposed_tokens));
                 }
             }
-            let Some(choice) = best else {
+            let Some((choice, next_tokens)) = best else {
                 break;
             };
             selected = with_bundle(&selected, &choice.path);
+            current_tokens = next_tokens;
             for node_id in choice.path {
                 excluded.remove(&node_id);
             }
@@ -259,7 +300,10 @@ fn normalize_records(values: Vec<EvidenceRecord>) -> BTreeMap<u64, EvidenceRecor
     records
 }
 
-fn adjacency(records: &BTreeMap<u64, EvidenceRecord>) -> BTreeMap<u64, Vec<u64>> {
+fn adjacency(
+    records: &BTreeMap<u64, EvidenceRecord>,
+    tie_keys: &BTreeMap<u64, (u64, usize, u64)>,
+) -> BTreeMap<u64, Vec<u64>> {
     let mut adjacency = BTreeMap::<u64, BTreeSet<u64>>::new();
     for record in records.values() {
         adjacency.entry(record.node_id).or_default();
@@ -278,7 +322,11 @@ fn adjacency(records: &BTreeMap<u64, EvidenceRecord>) -> BTreeMap<u64, Vec<u64>>
     }
     adjacency
         .into_iter()
-        .map(|(node_id, values)| (node_id, values.into_iter().collect()))
+        .map(|(node_id, values)| {
+            let mut sorted: Vec<u64> = values.into_iter().collect();
+            sorted.sort_by_key(|neighbor| lookup_tie_key(*neighbor, tie_keys));
+            (node_id, sorted)
+        })
         .collect()
 }
 
@@ -286,7 +334,6 @@ fn shortest_path_to_set(
     start: u64,
     targets: &BTreeSet<u64>,
     adjacency: &BTreeMap<u64, Vec<u64>>,
-    records: &BTreeMap<u64, EvidenceRecord>,
 ) -> Option<Vec<u64>> {
     if targets.contains(&start) {
         return Some(Vec::new());
@@ -295,9 +342,10 @@ fn shortest_path_to_set(
     let mut visited = BTreeSet::from([start]);
     let mut parent = BTreeMap::<u64, u64>::new();
     while let Some(node) = queue.pop_front() {
-        let mut neighbors = adjacency.get(&node).cloned().unwrap_or_default();
-        neighbors.sort_by_key(|node_id| tie_key(*node_id, records));
-        for neighbor in neighbors {
+        let Some(neighbors) = adjacency.get(&node) else {
+            continue;
+        };
+        for &neighbor in neighbors {
             if !visited.insert(neighbor) {
                 continue;
             }
@@ -338,22 +386,92 @@ fn sorted_records(
     values
 }
 
-fn token_count(
+fn packed_tokens_from_json(
     tokenizer: &Tokenizer,
-    records: &BTreeMap<u64, EvidenceRecord>,
+    record_json: &BTreeMap<u64, String>,
     selected: &BTreeSet<u64>,
+    buf: &mut String,
 ) -> u32 {
-    packed_records_tokens(tokenizer, &sorted_records(records, selected))
+    buf.clear();
+    buf.push('[');
+    let mut first = true;
+    for node_id in selected {
+        let Some(json) = record_json.get(node_id) else {
+            continue;
+        };
+        if !first {
+            buf.push(',');
+        }
+        first = false;
+        buf.push_str(json);
+    }
+    buf.push(']');
+    tokenizer.count(buf)
 }
 
-fn fits_budget(
+fn proposed_tokens_if_fits(
     tokenizer: &Tokenizer,
-    records: &BTreeMap<u64, EvidenceRecord>,
+    record_json: &BTreeMap<u64, String>,
+    record_tokens: &BTreeMap<u64, u32>,
     selected: &BTreeSet<u64>,
     budget: u32,
-) -> bool {
-    let packed = sorted_records(records, selected);
-    (0..=packed.len()).all(|end| packed_records_tokens(tokenizer, &packed[..end]) <= budget)
+    empty_tokens: u32,
+    buf: &mut String,
+) -> Option<u32> {
+    if empty_tokens > budget {
+        return None;
+    }
+    if selected.is_empty() {
+        return Some(empty_tokens);
+    }
+    // Fast lower-bound rejection before BPE encoding: joining JSON objects in an
+    // array can merge at most ~2 tokens per boundary.
+    let mut sum_tokens: u32 = 0;
+    let mut count: u32 = 0;
+    for node_id in selected {
+        if let Some(&tokens) = record_tokens.get(node_id) {
+            sum_tokens = sum_tokens.saturating_add(tokens);
+            count += 1;
+        }
+    }
+    if sum_tokens.saturating_sub(count.saturating_mul(3)) > budget {
+        return None;
+    }
+    let total = packed_tokens_from_json(tokenizer, record_json, selected, buf);
+    if total > budget {
+        return None;
+    }
+    // Verify prefix monotonicity only when near the budget boundary where rare
+    // BPE merges could theoretically make a shorter prefix exceed budget.
+    if count > 1 && total.saturating_add(4) >= budget {
+        let ids: Vec<u64> = selected
+            .iter()
+            .copied()
+            .filter(|id| record_json.contains_key(id))
+            .collect();
+        for end in 1..ids.len() {
+            buf.clear();
+            buf.push('[');
+            for (idx, id) in ids[..end].iter().enumerate() {
+                if idx > 0 {
+                    buf.push(',');
+                }
+                buf.push_str(&record_json[id]);
+            }
+            buf.push(']');
+            if tokenizer.count(buf) > budget {
+                return None;
+            }
+        }
+    }
+    Some(total)
+}
+
+fn lookup_tie_key(node_id: u64, tie_keys: &BTreeMap<u64, (u64, usize, u64)>) -> (u64, usize, u64) {
+    tie_keys
+        .get(&node_id)
+        .copied()
+        .unwrap_or((u64::MAX, usize::MAX, node_id))
 }
 
 fn record_key(
@@ -406,14 +524,6 @@ fn utility(
         + candidate.scores.graph.min(50_000)
         + candidate.scores.rrf.min(9_999))
     .saturating_sub(redundancy + u64::from(record.uncertainty_penalty).min(9_999))
-}
-
-fn tie_key(node_id: u64, records: &BTreeMap<u64, EvidenceRecord>) -> (u64, usize, u64) {
-    records
-        .get(&node_id)
-        .map_or((u64::MAX, usize::MAX, node_id), |record| {
-            (path_id(&record.path), record.span_start, node_id)
-        })
 }
 
 fn path_id(path: &str) -> u64 {

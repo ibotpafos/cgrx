@@ -451,9 +451,8 @@ impl Router {
         let mut value = result.unwrap_or_else(|e| {
             serde_json::to_value(JsonRpcResponse::error(id, e)).expect("error response")
         });
-        // Reuse one inference child throughout a tool call, including memory
-        // backfill batches; reap it only after durable-write verification.
-        self.model_releases += u64::from(cgrx_store::release_memory_model());
+        // Keep the embedding worker warm across requests; idle reaping and
+        // memory-budget eviction (`reap_idle` / `reclaim_over_budget`) release it.
         self.reclaim_over_budget();
         if name == "status"
             && let Some(result) = value.get_mut("result")
@@ -462,7 +461,7 @@ impl Router {
                 "max_active_requests":self.limits.active,"max_repos":self.max_repos,"retained_repos":self.entries.len(),
                 "reclaimed_repos":self.reclaimed,"model_releases":self.model_releases,"process_footprint_bytes":self.footprint(),
                 "runtime_worker_repos": self.entries.values().filter(|entry| entry.backend.worker_pid().is_some()).count(),
-                "embedding_lifetime":"request-scoped native worker",
+                "embedding_lifetime":"idle-reaped native worker",
                 "memory_budget_kind":"post-request soft retention; active allocations are not interrupted"}));
             if let Some(structured) = result.get_mut("structuredContent") {
                 add_status_resources(structured, control.as_ref());
@@ -736,21 +735,32 @@ fn exact_task_recall(args: &serde_json::Map<String, Value>) -> bool {
 fn decorate_response(response: &mut Value, root: &Path, identity: &str, entry: Option<&Entry>) {
     // Only public continuation fields are rewritten, never sealed RCC/QBEC data.
     if let Some(result) = response.get_mut("result") {
+        let structured_before = result
+            .get("structuredContent")
+            .and_then(|value| serde_json::to_string(value).ok());
         if let Some(structured) = result.get_mut("structuredContent") {
             decorate(structured, root, identity, entry);
             if structured.get("payload_tokens").is_some() {
                 refresh_payload_tokens(structured);
             }
         }
+        let decorated_structured_text = result
+            .get("structuredContent")
+            .and_then(|value| serde_json::to_string(value).ok());
         if let Some(content) = result["content"].as_array_mut() {
             for item in content {
                 if item["type"] == "text"
                     && let Some(text) = item["text"].as_str()
-                    && let Ok(mut compact) = serde_json::from_str::<Value>(text)
                 {
-                    decorate(&mut compact, root, identity, entry);
-                    refresh_payload_tokens(&mut compact);
-                    item["text"] = json!(compact.to_string());
+                    if structured_before.as_deref() == Some(text)
+                        && let Some(ref updated) = decorated_structured_text
+                    {
+                        item["text"] = json!(updated);
+                    } else if let Ok(mut compact) = serde_json::from_str::<Value>(text) {
+                        decorate(&mut compact, root, identity, entry);
+                        refresh_payload_tokens(&mut compact);
+                        item["text"] = json!(compact.to_string());
+                    }
                 }
             }
         }

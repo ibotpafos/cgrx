@@ -188,7 +188,6 @@ impl GenerationWriter {
         };
         let bytes = serde_json::to_vec(&manifest).map_err(invalid_data)?;
         segment::write_synced(&self.temporary.join("manifest.json"), &bytes)?;
-        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation), None)?;
         self.validated = true;
         Ok(())
     }
@@ -213,17 +212,9 @@ impl GenerationWriter {
             ));
         }
 
-        for name in REQUIRED_SEGMENTS {
-            OpenOptions::new()
-                .read(true)
-                .open(self.temporary.join(name))?
-                .sync_all()?;
-        }
+        // Segments and manifest.json were already fsynced via segment::write_synced
+        // during write_segment() and validate().
         self.crash_at(CrashSite::SegmentsFsynced, None);
-        OpenOptions::new()
-            .read(true)
-            .open(self.temporary.join("manifest.json"))?
-            .sync_all()?;
         self.crash_at(CrashSite::ManifestFsynced, None);
         segment::sync_dir(&self.temporary)?;
         self.crash_at(CrashSite::GenerationTempDirectoryFsynced, None);
@@ -235,9 +226,11 @@ impl GenerationWriter {
         segment::sync_dir(self.final_path.parent().expect("generation has parent"))?;
         self.crash_at(CrashSite::GenerationsDirectoryFsynced, None);
 
+        let has_crash_injection = self.crash_injection.is_some();
         publish_current(
             &self.root,
             self.snapshot.graph_generation,
+            has_crash_injection,
             || {
                 check_input().inspect_err(|_| {
                     // This directory was created by this lock holder and never named by CURRENT.
@@ -313,9 +306,11 @@ impl GenerationWriter {
         // CURRENT may have been lost after the original generation rename.
         // Ensure directory durability before publishing a fresh pointer.
         segment::sync_dir(path.parent().expect("generation parent"))?;
+        let has_crash_injection = injection.is_some();
         publish_current(
             root,
             snapshot.graph_generation,
+            has_crash_injection,
             check_input,
             |site, boundary| {
                 if injection
@@ -398,6 +393,7 @@ pub(crate) fn acquire_writer_lock_with_timeout(
 fn publish_current(
     root: &Path,
     generation: u64,
+    byte_by_byte: bool,
     check_input: impl FnOnce() -> io::Result<()>,
     mut crash_at: impl FnMut(CrashSite, Option<usize>),
 ) -> io::Result<()> {
@@ -411,9 +407,13 @@ fn publish_current(
         .write(true)
         .open(&current_tmp)?;
     let pointer_bytes = format!("{:016}\n", generation);
-    for (index, byte) in pointer_bytes.bytes().enumerate() {
-        pointer.write_all(&[byte])?;
-        crash_at(CrashSite::CurrentByteWritten, Some(index + 1));
+    if byte_by_byte {
+        for (index, byte) in pointer_bytes.bytes().enumerate() {
+            pointer.write_all(&[byte])?;
+            crash_at(CrashSite::CurrentByteWritten, Some(index + 1));
+        }
+    } else {
+        pointer.write_all(pointer_bytes.as_bytes())?;
     }
     pointer.sync_all()?;
     crash_at(CrashSite::CurrentTempFsynced, None);

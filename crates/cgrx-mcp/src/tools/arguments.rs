@@ -189,6 +189,8 @@ pub(super) struct SearchGraphArguments {
     #[serde(default)]
     pub(super) include_body: bool,
     #[serde(default)]
+    pub(super) include_signature: bool,
+    #[serde(default)]
     pub(super) match_mode: SearchMatchMode,
 }
 
@@ -210,7 +212,10 @@ fn default_runtime_format() -> String {
 
 #[derive(Deserialize)]
 pub(super) struct GetOutlineArguments {
-    pub(super) path: String,
+    #[serde(default)]
+    pub(super) path: Option<String>,
+    #[serde(default)]
+    pub(super) paths: Option<Vec<String>>,
     #[serde(default = "default_outline_limit")]
     pub(super) limit: u32,
 }
@@ -293,12 +298,24 @@ const fn default_refactor_score() -> u16 {
 }
 
 #[derive(Deserialize)]
-pub(super) struct GetCodeSnippetArguments {
+pub(super) struct SnippetSelectorArgument {
     pub(super) symbol: String,
     #[serde(default)]
     pub(super) symbol_ref: Option<String>,
     #[serde(default)]
     pub(super) path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GetCodeSnippetArguments {
+    #[serde(default)]
+    pub(super) symbol: Option<String>,
+    #[serde(default)]
+    pub(super) symbol_ref: Option<String>,
+    #[serde(default)]
+    pub(super) path: Option<String>,
+    #[serde(default)]
+    pub(super) symbols: Option<Vec<SnippetSelectorArgument>>,
 }
 
 #[derive(Deserialize)]
@@ -387,10 +404,15 @@ pub(super) struct MemorySpanArguments {
     pub(super) end_line: u32,
 }
 
+fn default_memory_confidence() -> u16 {
+    800
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MemoryRecordArguments {
     pub(super) fact: String,
+    #[serde(default = "default_memory_confidence")]
     pub(super) confidence: u16,
     #[serde(default)]
     pub(super) repo: Option<String>,
@@ -406,6 +428,8 @@ pub(super) struct MemoryRecordArguments {
     pub(super) symbol_ref: Option<String>,
     #[serde(default)]
     pub(super) valid_until_unix_nanos: Option<u64>,
+    #[serde(default)]
+    pub(super) ttl_seconds: Option<u64>,
     #[serde(default)]
     pub(super) privacy_tag: Option<String>,
     #[serde(default)]
@@ -428,7 +452,11 @@ pub(super) struct MemoryRecallArguments {
     #[serde(default)]
     pub(super) updated_before_unix_nanos: Option<u64>,
     #[serde(default)]
+    pub(super) updated_within_seconds: Option<u64>,
+    #[serde(default)]
     pub(super) include_code: bool,
+    #[serde(default)]
+    pub(super) include_shared: bool,
     #[serde(default)]
     pub(super) query: Option<String>,
     #[serde(default)]
@@ -461,11 +489,48 @@ pub(super) struct MemoryRecallArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct MemoryPatchArguments {
+    #[serde(default)]
+    pub(super) fact: Option<String>,
+    #[serde(default)]
+    pub(super) confidence: Option<u16>,
+    #[serde(default)]
+    pub(super) repo: Option<String>,
+    #[serde(default)]
+    pub(super) rev: Option<String>,
+    #[serde(default)]
+    pub(super) path: Option<String>,
+    #[serde(default)]
+    pub(super) span: Option<MemorySpanArguments>,
+    #[serde(default)]
+    pub(super) symbol: Option<String>,
+    #[serde(default)]
+    pub(super) symbol_ref: Option<String>,
+    #[serde(default)]
+    pub(super) valid_until_unix_nanos: Option<u64>,
+    #[serde(default)]
+    pub(super) ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub(super) privacy_tag: Option<String>,
+    #[serde(default)]
+    pub(super) memory_kind: Option<MemoryKind>,
+    #[serde(default)]
+    pub(super) source_kind: Option<MemorySourceKind>,
+    #[serde(default)]
+    pub(super) source_ref: Option<String>,
+    #[serde(default)]
+    pub(super) task_id: Option<String>,
+    #[serde(default)]
+    pub(super) event_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct MemoryUpdateArguments {
     pub(super) id: String,
     pub(super) expected_version: u32,
     pub(super) reason: String,
-    pub(super) record: MemoryRecordArguments,
+    pub(super) record: MemoryPatchArguments,
     #[serde(default)]
     pub(super) repo: Option<String>,
 }

@@ -1,7 +1,6 @@
 //! Bounded, read-only structural discovery with the same parsers as the index.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path};
@@ -239,7 +238,7 @@ impl Runtime {
         });
         documents.sort_by_key(|document| (&document.path, document.span_start, document.node_id));
         let total_definitions = documents.len();
-        let mut sources = BTreeMap::<&str, Option<String>>::new();
+        let mut current_file: Option<(&str, Option<String>, IndexedLanguage)> = None;
         let mut read_bytes = 0_usize;
         let mut parsed_bytes = 0_usize;
         let mut searched = 0_usize;
@@ -253,29 +252,30 @@ impl Runtime {
             let Some(&hash) = self.stored.path_hashes.get(document.path.as_str()) else {
                 continue;
             };
-            let cached = match sources.entry(document.path.as_str()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(source(&root, &document.path, hash, &mut read_bytes)?)
-                }
-            };
-            let Some(text) = cached.as_deref() else {
+            let need_load = current_file
+                .as_ref()
+                .is_none_or(|(path, _, _)| *path != document.path.as_str());
+            if need_load {
+                let loaded = source(&root, &document.path, hash, &mut read_bytes)?;
+                let lang = IndexedLanguage::for_path(Path::new(&document.path))
+                    .expect("filtered language pack");
+                current_file = Some((document.path.as_str(), loaded, lang));
+            }
+            let Some((_, Some(text), file_language)) = current_file.as_ref() else {
                 continue;
             };
             let Some(body) = text.get(document.body_start..document.body_end) else {
                 continue;
             };
-            let language = IndexedLanguage::for_path(Path::new(&document.path))
-                .expect("filtered language pack");
             let selected_pattern = if document.path.ends_with(".tsx") {
                 if tsx_pattern.is_none() {
-                    tsx_pattern = Some(pattern(query, language.clone())?);
+                    tsx_pattern = Some(pattern(query, file_language.clone())?);
                 }
                 tsx_pattern.as_ref().expect("initialized TSX pattern")
             } else {
                 &default_pattern
             };
-            let tree = AstGrep::try_new(body, language).map_err(|_| {
+            let tree = AstGrep::try_new(body, file_language.clone()).map_err(|_| {
                 RuntimeError::new("cgrx.ast_parser", "structural parser is unavailable")
             })?;
             searched += 1;

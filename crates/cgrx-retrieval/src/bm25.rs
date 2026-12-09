@@ -1,7 +1,7 @@
 use crate::fusion::LaneHit;
 use crate::graph::RetrievalDocument;
 use crate::identifier::{identifier_tokens, visit_identifier_tokens};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -14,13 +14,13 @@ const TERM_OVERHEAD: usize = 128;
 struct PreparedDocument {
     fingerprint: blake3::Hash,
     length: usize,
-    frequencies: BTreeMap<String, usize>,
+    frequencies: HashMap<String, usize>,
     estimated_bytes: usize,
 }
 
 #[derive(Debug, Default)]
 struct CacheState {
-    documents: BTreeMap<u64, PreparedDocument>,
+    documents: HashMap<u64, PreparedDocument>,
     estimated_bytes: usize,
 }
 
@@ -44,11 +44,11 @@ impl Default for Bm25Cache {
 
 impl Bm25Cache {
     #[must_use]
-    pub const fn new(max_bytes: usize) -> Self {
+    pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             state: Mutex::new(CacheState {
-                documents: BTreeMap::new(),
+                documents: HashMap::new(),
                 estimated_bytes: 0,
             }),
         }
@@ -64,59 +64,96 @@ impl Bm25Cache {
         self.state.clear_poison();
     }
 
-    fn stats<D: RetrievalDocument>(
+    fn collect_corpus<D: RetrievalDocument>(
         &self,
         documents: &[D],
-        query_index: &BTreeMap<String, usize>,
-    ) -> Vec<DocumentStats> {
+        unique_terms: &[String],
+        query_index: &HashMap<&str, usize>,
+    ) -> CorpusStats {
         let Ok(mut state) = self.state.lock() else {
-            return streaming_stats(documents, query_index);
+            return streaming_corpus(documents, unique_terms.len(), query_index);
         };
         let mut token_buffer = String::new();
-        documents
-            .iter()
-            .map(|document| {
-                let fingerprint = document_fingerprint(document);
-                let node_id = document.node_id();
-                if state
+        let mut total_length = 0_usize;
+        let mut document_frequency = vec![0_usize; unique_terms.len()];
+        let mut matched = Vec::new();
+        let mut scratch_tf = vec![0_usize; unique_terms.len()];
+
+        for (doc_idx, document) in documents.iter().enumerate() {
+            let fingerprint = document_fingerprint(document);
+            let node_id = document.node_id();
+            if state
+                .documents
+                .get(&node_id)
+                .is_some_and(|cached| cached.fingerprint != fingerprint)
+            {
+                let old = state
                     .documents
-                    .get(&node_id)
-                    .is_some_and(|cached| cached.fingerprint != fingerprint)
-                {
-                    let old = state
-                        .documents
-                        .remove(&node_id)
-                        .expect("present cache entry");
-                    state.estimated_bytes -= old.estimated_bytes;
+                    .remove(&node_id)
+                    .expect("present cache entry");
+                state.estimated_bytes -= old.estimated_bytes;
+            }
+            if !state.documents.contains_key(&node_id) {
+                let available = self.max_bytes.saturating_sub(state.estimated_bytes);
+                if let Some(prepared) = prepare_document(
+                    document,
+                    fingerprint,
+                    available.min(MAX_DOCUMENT_CACHE_BYTES),
+                    &mut token_buffer,
+                ) {
+                    state.estimated_bytes += prepared.estimated_bytes;
+                    state.documents.insert(node_id, prepared);
                 }
-                if !state.documents.contains_key(&node_id) {
-                    let available = self.max_bytes.saturating_sub(state.estimated_bytes);
-                    if let Some(prepared) = prepare_document(
-                        document,
-                        fingerprint,
-                        available.min(MAX_DOCUMENT_CACHE_BYTES),
-                        &mut token_buffer,
-                    ) {
-                        state.estimated_bytes += prepared.estimated_bytes;
-                        state.documents.insert(node_id, prepared);
+            }
+            let length = if let Some(prepared) = state.documents.get(&node_id) {
+                let mut any_match = false;
+                for (index, term) in unique_terms.iter().enumerate() {
+                    let freq = prepared
+                        .frequencies
+                        .get(term.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    scratch_tf[index] = freq;
+                    if freq > 0 {
+                        any_match = true;
+                        document_frequency[index] = document_frequency[index].saturating_add(1);
                     }
                 }
-                match state.documents.get(&node_id) {
-                    Some(prepared) => {
-                        let mut term_frequency = vec![0; query_index.len()];
-                        for (term, index) in query_index {
-                            term_frequency[*index] =
-                                prepared.frequencies.get(term).copied().unwrap_or(0);
-                        }
-                        DocumentStats {
-                            length: prepared.length,
-                            term_frequency,
-                        }
-                    }
-                    None => document_stats(document, query_index, &mut token_buffer),
+                if any_match {
+                    matched.push(MatchedDocument {
+                        doc_idx,
+                        length: prepared.length,
+                        term_frequency: scratch_tf.clone(),
+                    });
                 }
-            })
-            .collect()
+                prepared.length
+            } else {
+                scratch_tf.fill(0);
+                let length =
+                    count_document_terms(document, query_index, &mut token_buffer, &mut scratch_tf);
+                let mut any_match = false;
+                for (index, &freq) in scratch_tf.iter().enumerate() {
+                    if freq > 0 {
+                        any_match = true;
+                        document_frequency[index] = document_frequency[index].saturating_add(1);
+                    }
+                }
+                if any_match {
+                    matched.push(MatchedDocument {
+                        doc_idx,
+                        length,
+                        term_frequency: scratch_tf.clone(),
+                    });
+                }
+                length
+            };
+            total_length = total_length.saturating_add(length);
+        }
+        CorpusStats {
+            total_length,
+            document_frequency,
+            matched,
+        }
     }
 }
 
@@ -142,7 +179,7 @@ fn prepare_document<D: RetrievalDocument>(
     let mut prepared = PreparedDocument {
         fingerprint,
         length: 0,
-        frequencies: BTreeMap::new(),
+        frequencies: HashMap::new(),
         estimated_bytes: DOCUMENT_OVERHEAD,
     };
     let mut oversized = false;
@@ -171,10 +208,16 @@ fn prepare_document<D: RetrievalDocument>(
     Some(prepared)
 }
 
-#[derive(Clone, Debug)]
-struct DocumentStats {
+struct MatchedDocument {
+    doc_idx: usize,
     length: usize,
     term_frequency: Vec<usize>,
+}
+
+struct CorpusStats {
+    total_length: usize,
+    document_frequency: Vec<usize>,
+    matched: Vec<MatchedDocument>,
 }
 
 pub(crate) fn rank<D: RetrievalDocument>(query: &str, documents: &[D]) -> Vec<LaneHit> {
@@ -191,47 +234,63 @@ pub(crate) fn rank_with_cache<D: RetrievalDocument>(
         return Vec::new();
     }
 
-    let mut query_index = BTreeMap::<String, usize>::new();
+    let mut unique_terms: Vec<String> = Vec::with_capacity(query_tokens.len());
+    let mut query_multiplicity: Vec<usize> = Vec::with_capacity(query_tokens.len());
+    let mut term_positions: HashMap<String, usize> = HashMap::with_capacity(query_tokens.len());
     for token in &query_tokens {
-        if !query_index.contains_key(token) {
-            let index = query_index.len();
-            query_index.insert(token.clone(), index);
+        if let Some(&idx) = term_positions.get(token) {
+            query_multiplicity[idx] += 1;
+        } else {
+            let idx = unique_terms.len();
+            unique_terms.push(token.clone());
+            query_multiplicity.push(1);
+            term_positions.insert(token.clone(), idx);
         }
     }
-    let stats = cache.map_or_else(
-        || streaming_stats(documents, &query_index),
-        |cache| cache.stats(documents, &query_index),
+    let query_index: HashMap<&str, usize> = unique_terms
+        .iter()
+        .enumerate()
+        .map(|(idx, term)| (term.as_str(), idx))
+        .collect();
+
+    let corpus = cache.map_or_else(
+        || streaming_corpus(documents, unique_terms.len(), &query_index),
+        |cache| cache.collect_corpus(documents, &unique_terms, &query_index),
     );
-    let mut document_frequency = vec![0_usize; query_index.len()];
-    let mut total_length = 0_usize;
-    for document in &stats {
-        for (index, frequency) in document.term_frequency.iter().enumerate() {
-            if *frequency > 0 {
-                document_frequency[index] = document_frequency[index].saturating_add(1);
-            }
-        }
-        total_length = total_length.saturating_add(document.length);
+    if corpus.matched.is_empty() {
+        return Vec::new();
     }
-    let average_length = total_length as f64 / stats.len().max(1) as f64;
+
+    let average_length = (corpus.total_length as f64 / documents.len().max(1) as f64).max(1.0);
     let count = documents.len() as f64;
-    let mut hits = Vec::new();
-    for (document, stats) in documents.iter().zip(&stats) {
+    let idf: Vec<f64> = corpus
+        .document_frequency
+        .iter()
+        .map(|&freq| {
+            let f = freq as f64;
+            (1.0 + (count - f + 0.5) / (f + 0.5)).ln()
+        })
+        .collect();
+
+    let mut hits = Vec::with_capacity(corpus.matched.len());
+    for matched_doc in &corpus.matched {
+        let norm_len = 1.2 * (1.0 - 0.75 + 0.75 * matched_doc.length as f64 / average_length);
         let mut score = 0.0_f64;
-        for query_token in &query_tokens {
-            let index = query_index[query_token];
-            let term_frequency = stats.term_frequency[index] as f64;
-            if term_frequency == 0.0 {
+        for (index, &tf) in matched_doc.term_frequency.iter().enumerate() {
+            if tf == 0 {
                 continue;
             }
-            let frequency = document_frequency[index] as f64;
-            let inverse = (1.0 + (count - frequency + 0.5) / (frequency + 0.5)).ln();
-            let denominator = term_frequency
-                + 1.2 * (1.0 - 0.75 + 0.75 * stats.length as f64 / average_length.max(1.0));
-            score += inverse * (term_frequency * 2.2 / denominator);
+            let term_frequency = tf as f64;
+            let denominator = term_frequency + norm_len;
+            let contribution = idf[index] * (term_frequency * 2.2 / denominator);
+            let repeats = query_multiplicity[index];
+            for _ in 0..repeats {
+                score += contribution;
+            }
         }
         if score > 0.0 {
             hits.push(LaneHit {
-                node_id: document.node_id(),
+                node_id: documents[matched_doc.doc_idx].node_id(),
                 raw_score: (score * 1_000_000.0).round() as u64,
             });
         }
@@ -245,35 +304,59 @@ pub(crate) fn rank_with_cache<D: RetrievalDocument>(
     hits
 }
 
-fn streaming_stats<D: RetrievalDocument>(
+fn streaming_corpus<D: RetrievalDocument>(
     documents: &[D],
-    query_index: &BTreeMap<String, usize>,
-) -> Vec<DocumentStats> {
+    term_count: usize,
+    query_index: &HashMap<&str, usize>,
+) -> CorpusStats {
     let mut token_buffer = String::new();
-    documents
-        .iter()
-        .map(|document| document_stats(document, query_index, &mut token_buffer))
-        .collect()
+    let mut total_length = 0_usize;
+    let mut document_frequency = vec![0_usize; term_count];
+    let mut matched = Vec::new();
+    let mut scratch_tf = vec![0_usize; term_count];
+    for (doc_idx, document) in documents.iter().enumerate() {
+        scratch_tf.fill(0);
+        let length =
+            count_document_terms(document, query_index, &mut token_buffer, &mut scratch_tf);
+        total_length = total_length.saturating_add(length);
+        let mut any_match = false;
+        for (index, &freq) in scratch_tf.iter().enumerate() {
+            if freq > 0 {
+                any_match = true;
+                document_frequency[index] = document_frequency[index].saturating_add(1);
+            }
+        }
+        if any_match {
+            matched.push(MatchedDocument {
+                doc_idx,
+                length,
+                term_frequency: scratch_tf.clone(),
+            });
+        }
+    }
+    CorpusStats {
+        total_length,
+        document_frequency,
+        matched,
+    }
 }
 
-fn document_stats<D: RetrievalDocument>(
+fn count_document_terms<D: RetrievalDocument>(
     document: &D,
-    query_index: &BTreeMap<String, usize>,
+    query_index: &HashMap<&str, usize>,
     token_buffer: &mut String,
-) -> DocumentStats {
-    let mut stats = DocumentStats {
-        length: 0,
-        term_frequency: vec![0; query_index.len()],
-    };
+    term_frequency: &mut [usize],
+) -> usize {
+    let mut length = 0_usize;
     for value in [document.qualified_name(), document.path(), document.text()] {
         visit_identifier_tokens(value, token_buffer, |token| {
-            stats.length = stats.length.saturating_add(1);
-            if let Some(index) = query_index.get(token) {
-                stats.term_frequency[*index] = stats.term_frequency[*index].saturating_add(1);
+            length = length.saturating_add(1);
+            if let Some(&index) = query_index.get(token) {
+                term_frequency[index] = term_frequency[index].saturating_add(1);
             }
         });
     }
-    stats
+    length
 }
 
 #[cfg(test)]

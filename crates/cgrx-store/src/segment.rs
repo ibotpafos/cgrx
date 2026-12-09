@@ -47,24 +47,50 @@ pub(crate) fn read_decompressed(path: &Path) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     let header_read = file.read(&mut header)?;
     if header_read == 4 && header == *COMPRESSED_MAGIC {
-        let mut compressed = Vec::new();
-        file.read_to_end(&mut compressed)?;
-        zstd::decode_all(&compressed[..]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        zstd::decode_all(io::BufReader::new(file))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     } else {
-        let mut bytes = Vec::with_capacity(header_read + 4096);
+        let len = file.metadata().map(|m| m.len() as usize).unwrap_or(4096);
+        let mut bytes = Vec::with_capacity(len.max(header_read));
         bytes.extend_from_slice(&header[..header_read]);
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 }
 
-/// Inspect a segment file: read it, decompress if needed, and return manifest.
+fn hash_reader(reader: &mut impl Read, hasher: &mut blake3::Hasher) -> io::Result<u64> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+/// Inspect a segment file: stream-decompress if needed and hash without buffering the full payload.
 pub(crate) fn inspect(path: &Path, name: &str) -> io::Result<SegmentManifest> {
-    let bytes = read_decompressed(path)?;
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 4];
+    let header_read = file.read(&mut header)?;
+    let mut hasher = blake3::Hasher::new();
+    let total_bytes = if header_read == 4 && header == *COMPRESSED_MAGIC {
+        let mut decoder = zstd::stream::read::Decoder::new(io::BufReader::new(file))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        hash_reader(&mut decoder, &mut hasher)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    } else {
+        hasher.update(&header[..header_read]);
+        header_read as u64 + hash_reader(&mut file, &mut hasher)?
+    };
     Ok(SegmentManifest {
         name: name.to_owned(),
-        size: bytes.len() as u64,
-        hash: Hash32(*blake3::hash(&bytes).as_bytes()),
+        size: total_bytes,
+        hash: Hash32(*hasher.finalize().as_bytes()),
     })
 }
 

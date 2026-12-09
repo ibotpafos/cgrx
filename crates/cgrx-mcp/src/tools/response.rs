@@ -21,6 +21,8 @@ pub(super) fn model_visible_result(tool: &str, structured: &Value) -> Value {
         "check_security_gates" => compact_security_gates(structured),
         "status" => compact_status(structured),
         "memory_record" | "memory_update" => compact_memory_record(structured),
+        "memory_record_batch" => compact_memory_batch(structured),
+        "memory_forget" => compact_memory_forget(structured),
         "memory_recall" => compact_memory_recall(structured),
         _ => structured.clone(),
     }
@@ -34,31 +36,7 @@ pub(super) fn shorten_navigation_result(tool: &str, result: &mut Value) {
             }
         }
         "search_graph" => {
-            let Some(column) = result["cols"]
-                .as_array()
-                .and_then(|columns| columns.iter().position(|col| col == "path"))
-            else {
-                return;
-            };
-            let mut packed = result.clone();
-            let mut paths = Vec::<String>::new();
-            for row in packed["rows"].as_array_mut().into_iter().flatten() {
-                if let Some(path) = row[column].as_str() {
-                    let id = paths
-                        .iter()
-                        .position(|known| known == path)
-                        .unwrap_or_else(|| {
-                            paths.push(path.to_owned());
-                            paths.len() - 1
-                        });
-                    row[column] = json!(id);
-                }
-            }
-            packed["cols"][column] = json!("path_id");
-            packed["paths"] = json!(paths);
-            if packed.to_string().len() < result.to_string().len() {
-                *result = packed;
-            }
+            pack_search_paths(result);
         }
         _ => {}
     }
@@ -486,6 +464,10 @@ pub(super) fn compact_expand(value: &Value) -> Value {
 
 pub(super) fn compact_search(value: &Value) -> Value {
     let include_ast = value.get("algorithm").and_then(Value::as_str) == Some("ast_grep_v1");
+    let include_signature = value
+        .get("include_signature")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let include_refs = value
         .get("matches")
         .and_then(Value::as_array)
@@ -513,6 +495,9 @@ pub(super) fn compact_search(value: &Value) -> Value {
                 row.push(item.get("symbol_ref").cloned().unwrap_or(Value::Null));
             }
             row.push(item.get("matched_by").cloned().unwrap_or(Value::Null));
+            if include_signature {
+                row.push(item.get("signature").cloned().unwrap_or(Value::Null));
+            }
             if include_ast {
                 row.push(item.get("ast_matches").cloned().unwrap_or(Value::Null));
             }
@@ -520,15 +505,31 @@ pub(super) fn compact_search(value: &Value) -> Value {
         })
         .collect();
     let mut compact = json!({
-        "q": value.get("query"),
         "at": snapshot_tag(snapshot),
         "cols": ["symbol", "path", "start", "end", "callers", "callees"],
         "rows": rows,
         "n": value.get("total"),
-        "gaps": value.get("coverage_gap_count"),
-        "page": value.get("page"),
-        "llm_used": value.get("llm_used"),
     });
+    if value
+        .get("coverage_gap_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|gaps| gaps > 0)
+    {
+        compact["gaps"] = value["coverage_gap_count"].clone();
+    }
+    let truncated = value
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let offset = value
+        .pointer("/page/offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if (truncated || offset > 0)
+        && let Some(page) = value.get("page")
+    {
+        compact["page"] = page.clone();
+    }
     if include_refs {
         compact["cols"]
             .as_array_mut()
@@ -539,6 +540,12 @@ pub(super) fn compact_search(value: &Value) -> Value {
         .as_array_mut()
         .expect("column array")
         .push(json!("matched_by"));
+    if include_signature {
+        compact["cols"]
+            .as_array_mut()
+            .expect("column array")
+            .push(json!("signature"));
+    }
     if include_ast {
         compact["cols"]
             .as_array_mut()
@@ -549,10 +556,86 @@ pub(super) fn compact_search(value: &Value) -> Value {
         }
     }
     insert_more_when_true(&mut compact, value.get("truncated"));
+    pack_search_paths(&mut compact);
     compact
 }
 
+fn pack_search_paths(result: &mut Value) {
+    let Some(column) = result["cols"]
+        .as_array()
+        .and_then(|columns| columns.iter().position(|col| col == "path"))
+    else {
+        return;
+    };
+    let Some(rows) = result.get("rows").and_then(Value::as_array) else {
+        return;
+    };
+    if rows.len() < 2 {
+        return;
+    }
+    let mut path_indices = std::collections::HashMap::<&str, usize>::new();
+    let mut paths = Vec::<String>::new();
+    let mut raw_bytes = 0_usize;
+    let mut table_bytes = 12_usize; // ,"paths":[]
+    for row in rows {
+        if let Some(path) = row.get(column).and_then(Value::as_str) {
+            raw_bytes += path.len() + 2;
+            if !path_indices.contains_key(path) {
+                let id = paths.len();
+                path_indices.insert(path, id);
+                paths.push(path.to_owned());
+                table_bytes += path.len() + 3;
+            }
+            table_bytes += 2;
+        }
+    }
+    if table_bytes >= raw_bytes {
+        return;
+    }
+    if let Some(rows_mut) = result.get_mut("rows").and_then(Value::as_array_mut) {
+        let mut owned_indices =
+            std::collections::HashMap::<String, usize>::with_capacity(paths.len());
+        for (id, path) in paths.iter().enumerate() {
+            owned_indices.insert(path.clone(), id);
+        }
+        for row in rows_mut {
+            if let Some(path) = row.get(column).and_then(Value::as_str)
+                && let Some(&id) = owned_indices.get(path)
+            {
+                row[column] = json!(id);
+            }
+        }
+    }
+    result["cols"][column] = json!("path_id");
+    result["paths"] = json!(paths);
+}
+
+fn compact_batch_items(value: &Value, compact_one: fn(&Value) -> Value) -> Option<Value> {
+    let items = value.get("items")?.as_array()?;
+    let compact_items: Vec<_> = items
+        .iter()
+        .map(|item| {
+            if item.get("error").is_some() {
+                item.clone()
+            } else {
+                let mut entry = compact_one(item);
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.remove("at");
+                }
+                entry
+            }
+        })
+        .collect();
+    Some(json!({
+        "at": snapshot_tag(value.get("snapshot")),
+        "items": compact_items,
+    }))
+}
+
 pub(super) fn compact_outline(value: &Value) -> Value {
+    if let Some(batch) = compact_batch_items(value, compact_outline) {
+        return batch;
+    }
     let include_refs = value
         .get("symbols")
         .and_then(Value::as_array)
@@ -1020,13 +1103,32 @@ pub(super) fn compact_status(value: &Value) -> Value {
         "freshness": value.get("freshness"),
         "server": value.get("server"),
         "graph": value.get("graph"),
-        "swift_compiler": value.get("swift_compiler"),
-        "changed": value.get("changed_paths"),
         "gaps_n": value.get("coverage_gap_count"),
-        "gap_kinds": value.get("coverage_summary"),
-        "gaps": gaps,
-        "more": value.get("coverage_gaps_truncated"),
     });
+    if let Some(swift) = value.get("swift_compiler")
+        && swift.get("enabled").and_then(Value::as_bool) == Some(true)
+    {
+        result["swift_compiler"] = swift.clone();
+    }
+    if let Some(changed) = value.get("changed_paths").and_then(Value::as_array)
+        && !changed.is_empty()
+    {
+        result["changed"] = json!(changed);
+    }
+    if let Some(summary) = value.get("coverage_summary").and_then(Value::as_object) {
+        let non_zero: serde_json::Map<String, Value> = summary
+            .iter()
+            .filter(|(_, count)| count.as_u64().is_none_or(|n| n > 0))
+            .map(|(key, count)| (key.clone(), count.clone()))
+            .collect();
+        if !non_zero.is_empty() {
+            result["gap_kinds"] = Value::Object(non_zero);
+        }
+    }
+    if !gaps.is_empty() {
+        result["gaps"] = json!(gaps);
+    }
+    insert_more_when_true(&mut result, value.get("coverage_gaps_truncated"));
     if let Some(timing) = value.get("refresh_timing") {
         result["refresh_timing"] = timing.clone();
     }
@@ -1050,6 +1152,9 @@ pub(super) fn compact_uncertainty_counts(uncertainties: Option<&Value>) -> Value
 }
 
 pub(super) fn compact_snippet(value: &Value) -> Value {
+    if let Some(batch) = compact_batch_items(value, compact_snippet) {
+        return batch;
+    }
     let mut compact = json!({
         "at":snapshot_tag(value.get("snapshot")),
         "symbol":value.get("symbol"),
@@ -1352,54 +1457,155 @@ fn trim_memory_code_context(row: &mut Value) -> bool {
 }
 
 pub(super) fn compact_memory_recall(value: &Value) -> Value {
-    let rows: Vec<_> = value
+    const ALL_COLS: [&str; 21] = [
+        "scope",
+        "id",
+        "version",
+        "memory_kind",
+        "confidence",
+        "fact",
+        "source_kind",
+        "provenance",
+        "source_ref",
+        "freshness",
+        "task_id",
+        "event_id",
+        "recorded_unix_nanos",
+        "updated_unix_nanos",
+        "valid_until_unix_nanos",
+        "update_reason",
+        "score",
+        "code_link",
+        "code",
+        "privacy_tag",
+        "source_hash",
+    ];
+    let items: Vec<&Value> = value
         .get("results")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .take(50)
+        .collect();
+    let any_distinct_recorded = items
+        .iter()
+        .any(|item| item.get("recorded_unix_nanos") != item.get("updated_unix_nanos"));
+    let any_custom_privacy = items.iter().any(|item| {
+        item.get("privacy_tag")
+            .and_then(Value::as_str)
+            .is_some_and(|tag| tag != "default")
+    });
+    let active_cols: Vec<&str> = if items.is_empty() {
+        Vec::new()
+    } else {
+        ALL_COLS
+            .into_iter()
+            .filter(|col| {
+                if *col == "recorded_unix_nanos" && !any_distinct_recorded {
+                    return false;
+                }
+                if *col == "privacy_tag" && !any_custom_privacy {
+                    return false;
+                }
+                items
+                    .iter()
+                    .any(|item| item.get(*col).is_some_and(|v| !v.is_null()))
+            })
+            .collect()
+    };
+    let rows: Vec<_> = items
+        .iter()
         .map(|item| {
-            json!([
-                item.get("id"),
-                item.get("version"),
-                item.get("memory_kind"),
-                item.get("confidence"),
-                item.get("fact"),
-                item.get("source_kind"),
-                item.get("provenance"),
-                item.get("source_ref"),
-                item.get("freshness"),
-                item.get("task_id"),
-                item.get("event_id"),
-                item.get("recorded_unix_nanos"),
-                item.get("updated_unix_nanos"),
-                item.get("valid_until_unix_nanos"),
-                item.get("update_reason"),
-                item.get("score"),
-                item.get("code_link"),
-                item.get("code"),
-                item.get("privacy_tag"),
-                item.get("source_hash")
-            ])
+            Value::Array(
+                active_cols
+                    .iter()
+                    .map(|col| {
+                        compact_memory_cell(col, item.get(*col).cloned().unwrap_or(Value::Null))
+                    })
+                    .collect(),
+            )
         })
         .collect();
     let mut compact = json!({
         "at": snapshot_tag(value.get("snapshot")),
-        "cols": ["id", "version", "memory_kind", "confidence", "fact", "source_kind",
-            "provenance", "source_ref", "freshness", "task_id", "event_id",
-            "recorded_unix_nanos", "updated_unix_nanos", "valid_until_unix_nanos", "update_reason", "score", "code_link", "code",
-            "privacy_tag", "source_hash"],
         "rows": rows,
         "backend": value.get("backend"),
         "search_mode": value.get("search_mode"),
-        "embedding_model": value.get("embedding_model"),
-        "truncated": value.get("truncated"),
-        "llm_used": false,
     });
+    if !active_cols.is_empty() {
+        compact["cols"] = json!(active_cols);
+    }
+    if let Some(model) = value.get("embedding_model")
+        && !model.is_null()
+    {
+        compact["embedding_model"] = model.clone();
+    }
+    if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+        compact["truncated"] = json!(true);
+    }
     for field in ["budget_omitted", "minimum_budget"] {
         if let Some(value) = value.get(field) {
             compact[field] = value.clone();
         }
+    }
+    compact
+}
+
+fn compact_memory_cell(col: &str, val: Value) -> Value {
+    match col {
+        "provenance" => {
+            let Some(obj) = val.as_object() else {
+                return val;
+            };
+            let mut slim = serde_json::Map::new();
+            if let Some(path) = obj.get("path")
+                && path.as_str().is_some_and(|s| !s.is_empty())
+            {
+                slim.insert("path".to_owned(), path.clone());
+            }
+            if let Some(span) = obj.get("span")
+                && !span.is_null()
+            {
+                slim.insert("span".to_owned(), span.clone());
+            }
+            if slim.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(slim)
+            }
+        }
+        "score" => val
+            .as_f64()
+            .map_or(val, |score| json!((score * 10_000.0).round() / 10_000.0)),
+        "code_link" => match val.as_object() {
+            Some(obj) => {
+                let mut slim = obj.clone();
+                slim.remove("source_hash");
+                Value::Object(slim)
+            }
+            None => val,
+        },
+        _ => val,
+    }
+}
+
+pub(super) fn compact_memory_batch(value: &Value) -> Value {
+    json!({
+        "at": snapshot_tag(value.get("snapshot")),
+        "backend": value.get("backend"),
+        "results": value.get("results"),
+    })
+}
+
+pub(super) fn compact_memory_forget(value: &Value) -> Value {
+    let mut compact = json!({
+        "at": snapshot_tag(value.get("snapshot")),
+        "id": value.get("id"),
+        "forgotten": value.get("forgotten"),
+        "backend": value.get("backend"),
+    });
+    if let Some(v) = value.get("tombstoned_versions") {
+        compact["tombstoned_versions"] = v.clone();
     }
     compact
 }

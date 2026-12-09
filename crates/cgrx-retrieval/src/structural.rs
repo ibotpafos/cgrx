@@ -40,9 +40,14 @@ pub(crate) fn rank<D: RetrievalDocument>(query: &str, documents: &[D]) -> Vec<La
 
         // Body-hash match: only when the query named a specific symbol whose
         // body we can propagate. Renamed symbols with identical bodies score.
-        let body_score = match (&matched_body_hash, structural_body(document.text())) {
-            (Some(target), Some(doc_hash)) if *target == doc_hash => 300_000.0,
-            _ => 0.0,
+        let body_score = if let Some(target) = &matched_body_hash {
+            if structural_body(document.text()).as_deref() == Some(target.as_str()) {
+                300_000.0
+            } else {
+                0.0
+            }
+        } else {
+            0.0
         };
 
         let total = name_score + body_score;

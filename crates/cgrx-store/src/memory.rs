@@ -142,9 +142,15 @@ impl MemoryStore {
     }
 
     fn open_mode(root: &Path, embeddings: bool) -> io::Result<Self> {
-        fs::create_dir_all(root.join(".cgrx/memory/decisions"))?;
+        let decisions = root.join(".cgrx/memory/decisions");
+        let created = !decisions.is_dir();
+        if created {
+            fs::create_dir_all(&decisions)?;
+        }
         let root = root.canonicalize()?;
-        sync_dir(&root.join(".cgrx/memory"))?;
+        if created {
+            sync_dir(&root.join(".cgrx/memory"))?;
+        }
         Ok(Self { root, embeddings })
     }
 

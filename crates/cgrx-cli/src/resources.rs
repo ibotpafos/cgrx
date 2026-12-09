@@ -71,6 +71,24 @@ pub(super) fn acquire(limits: &Limits) -> io::Result<Permit> {
     let waiter = loop {
         if let Some(_queue) = try_lease(open_lock(&root.join("queue.lock"), false)?)? {
             let waiting = waiting(&root, None)?;
+            // Fast path: when no waiter is queued, try acquiring an active slot
+            // directly under queue.lock without creating/unlinking a ticket file
+            // or doing a second directory scan.
+            if waiting.is_empty() {
+                for index in 0..limits.active {
+                    let file = open_lock(&root.join(format!("active-{index}.lock")), false)?;
+                    match file.try_lock() {
+                        Ok(()) => {
+                            return Ok(Permit {
+                                file,
+                                owner_pid: std::process::id(),
+                            });
+                        }
+                        Err(fs::TryLockError::WouldBlock) => {}
+                        Err(fs::TryLockError::Error(error)) => return Err(error),
+                    }
+                }
+            }
             let ticket = waiting
                 .last()
                 .map_or(Some(0), |(ticket, _)| ticket.checked_add(1))

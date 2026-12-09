@@ -28,16 +28,18 @@ const UNTRACKED_OPEN_DIRECTORY_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct QueryIndex {
-    ready: bool,
-    document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
-    import_document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
-    syntax_documents_by_node: BTreeMap<u64, Vec<usize>>,
-    syntax_documents_by_name: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
-    syntax_documents_by_folded_name: BTreeMap<String, Vec<usize>>,
-    syntax_document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
-    definitive_arc_indices: Vec<usize>,
-    incoming_definitive_arcs: BTreeMap<u64, Vec<usize>>,
-    outgoing_definitive_arcs: BTreeMap<u64, Vec<usize>>,
+    pub(super) ready: bool,
+    pub(super) document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
+    pub(super) import_document_indices_by_path:
+        BTreeMap<super::stored_text::StoredText, Vec<usize>>,
+    pub(super) syntax_documents_by_node: BTreeMap<u64, Vec<usize>>,
+    pub(super) syntax_documents_by_name: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
+    pub(super) syntax_documents_by_folded_name: BTreeMap<String, Vec<usize>>,
+    pub(super) syntax_document_indices_by_path:
+        BTreeMap<super::stored_text::StoredText, Vec<usize>>,
+    pub(super) definitive_arc_indices: Vec<usize>,
+    pub(super) incoming_definitive_arcs: BTreeMap<u64, Vec<usize>>,
+    pub(super) outgoing_definitive_arcs: BTreeMap<u64, Vec<usize>>,
 }
 
 pub(super) fn rebuild_query_index(stored: &mut StoredIndex) {
@@ -695,26 +697,32 @@ fn outermost_dynamic_sites<'a>(mut sites: Vec<(&'a str, usize, usize, &'a str)>)
 pub(super) struct ScopedQuery<'a, F> {
     scope: &'a Scope,
     paths: BTreeMap<&'a str, bool>,
-    // Endpoint eligibility only; document filtering must retain path identity
-    // even when distinct records share a node ID.
-    pub(super) live: BTreeSet<u64>,
+    // Endpoint eligibility only; lazily built when arc filtering runs so
+    // non-arc queries (e.g. get_outline, empty search_graph) avoid O(N) setup.
+    live: Option<std::collections::HashSet<u64>>,
     matches_scope: F,
 }
 
 impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
-    pub(super) fn new(stored: &'a StoredIndex, scope: &'a Scope, matches_scope: F) -> Self {
-        let mut query = Self {
+    pub(super) fn new(_stored: &'a StoredIndex, scope: &'a Scope, matches_scope: F) -> Self {
+        Self {
             scope,
             paths: BTreeMap::new(),
-            live: BTreeSet::new(),
+            live: None,
             matches_scope,
-        };
-        query.live = if stored.query_index.ready {
+        }
+    }
+
+    fn ensure_live(&mut self, stored: &'a StoredIndex) {
+        if self.live.is_some() {
+            return;
+        }
+        let mut live: std::collections::HashSet<u64> = if stored.query_index.ready {
             stored
                 .query_index
                 .syntax_document_indices_by_path
                 .iter()
-                .filter(|(path, _)| query.contains_path(path))
+                .filter(|(path, _)| self.contains_path(path))
                 .flat_map(|(_, indices)| {
                     indices.iter().filter_map(|index| {
                         stored
@@ -729,20 +737,21 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
                 .documents
                 .iter()
                 .filter(|document| {
-                    document.provenance == "SYNTAX" && query.contains_path(&document.path)
+                    document.provenance == "SYNTAX" && self.contains_path(&document.path)
                 })
                 .map(|document| document.node_id)
                 .collect()
         };
-        if scope.relation_kinds.is_empty()
-            || scope
+        if self.scope.relation_kinds.is_empty()
+            || self
+                .scope
                 .relation_kinds
                 .contains(&cgrx_core::RelationKind::Imports)
         {
-            let imports = query.import_documents(stored);
-            query.live.extend(imports.iter().map(|d| d.node_id));
+            let imports = self.import_documents(stored);
+            live.extend(imports.iter().map(|d| d.node_id));
         }
-        query
+        self.live = Some(live);
     }
 
     pub(super) fn contains_path(&mut self, path: &'a str) -> bool {
@@ -916,24 +925,37 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
         matches
     }
 
+    fn arc_endpoints_live(&self, arc: &StoredArc) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.contains(&arc.source) && live.contains(&arc.target))
+    }
+
     fn indexed_arcs_for<'s: 'a>(
         &mut self,
         stored: &'s StoredIndex,
         indices: &[usize],
     ) -> Vec<&'s StoredArc> {
-        indices
-            .iter()
-            .filter_map(|index| stored.arcs.get(*index))
-            .filter(|arc| {
-                self.scope.relation_kinds.contains(&arc.kind)
-                    && self.live.contains(&arc.source)
-                    && self.live.contains(&arc.target)
-                    && arc
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|evidence| self.contains_path(&evidence.path))
-            })
-            .collect()
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_live(stored);
+        let mut result = Vec::new();
+        for &index in indices {
+            let Some(arc) = stored.arcs.get(index) else {
+                continue;
+            };
+            if self.scope.relation_kinds.contains(&arc.kind)
+                && self.arc_endpoints_live(arc)
+                && arc
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| self.contains_path(&evidence.path))
+            {
+                result.push(arc);
+            }
+        }
+        result
     }
 
     pub(super) fn incoming_arcs<'s: 'a>(
@@ -1028,37 +1050,39 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
         &mut self,
         stored: &'s StoredIndex,
     ) -> Vec<&'s StoredArc> {
+        self.ensure_live(stored);
         if stored.query_index.ready {
-            return stored
-                .query_index
-                .definitive_arc_indices
-                .iter()
-                .filter_map(|index| stored.arcs.get(*index))
-                .filter(|arc| {
-                    self.scope.relation_kinds.contains(&arc.kind)
-                        && self.live.contains(&arc.source)
-                        && self.live.contains(&arc.target)
-                        && arc
-                            .evidence
-                            .as_ref()
-                            .is_some_and(|evidence| self.contains_path(&evidence.path))
-                })
-                .collect();
+            let mut result = Vec::new();
+            for &index in &stored.query_index.definitive_arc_indices {
+                let Some(arc) = stored.arcs.get(index) else {
+                    continue;
+                };
+                if self.scope.relation_kinds.contains(&arc.kind)
+                    && self.arc_endpoints_live(arc)
+                    && arc
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|evidence| self.contains_path(&evidence.path))
+                {
+                    result.push(arc);
+                }
+            }
+            return result;
         }
-        stored
-            .arcs
-            .iter()
-            .filter(|arc| {
-                self.scope.relation_kinds.contains(&arc.kind)
-                    && self.live.contains(&arc.source)
-                    && self.live.contains(&arc.target)
-                    && arc.evidence.as_ref().is_some_and(|evidence| {
-                        evidence.is_definitive()
-                            && self.contains_path(&evidence.path)
-                            && stored.path_hashes.get(&evidence.path) == Some(&evidence.source_hash)
-                    })
-            })
-            .collect()
+        let mut result = Vec::new();
+        for arc in &stored.arcs {
+            if self.scope.relation_kinds.contains(&arc.kind)
+                && self.arc_endpoints_live(arc)
+                && arc.evidence.as_ref().is_some_and(|evidence| {
+                    evidence.is_definitive()
+                        && self.contains_path(&evidence.path)
+                        && stored.path_hashes.get(&evidence.path) == Some(&evidence.source_hash)
+                })
+            {
+                result.push(arc);
+            }
+        }
+        result
     }
 }
 

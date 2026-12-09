@@ -14,4 +14,6 @@ pub use graph::{
     BaseGraph, CandidateProvenance, GraphArc, GraphDocument, GraphDocumentRef, GraphEdge,
     SnapshotView, ViewError,
 };
-pub use identifier::{contains_identifier_tokens, identifier_tokens};
+pub use identifier::{
+    contains_identifier_tokens, contains_sorted_identifier_tokens, identifier_tokens,
+};

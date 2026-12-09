@@ -60,7 +60,7 @@ fn openai_tool_contract() {
             tool["name"] == "memory_forget"
         );
         assert_eq!(tool["annotations"]["openWorldHint"], false);
-        assert_eq!(tool["outputSchema"]["type"], "object");
+        assert!(tool.get("outputSchema").is_none());
     }
     let scope = bounded_scope_schema();
     for name in scope["required"].as_array().unwrap() {
@@ -453,7 +453,14 @@ fn symbol_selection_schema_keeps_legacy_arguments_and_optional_references() {
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap();
-        assert_eq!(tool["inputSchema"]["required"], json!(["symbol"]));
+        if name == "get_code_snippet" {
+            assert_eq!(
+                tool["inputSchema"]["properties"]["symbols"]["type"],
+                "array"
+            );
+        } else {
+            assert_eq!(tool["inputSchema"]["required"], json!(["symbol"]));
+        }
         assert_eq!(
             tool["inputSchema"]["properties"]["symbol_ref"]["type"],
             "string"
@@ -753,7 +760,7 @@ fn memory_record_pins_revision_and_recalls_deterministically() {
     assert_eq!(filtered["results"].as_array().unwrap().len(), 1);
 
     let compact = model_visible_result("memory_recall", &recalled);
-    assert_eq!(compact["llm_used"], false);
+    assert!(compact.get("llm_used").is_none());
     assert!(
         compact["cols"]
             .as_array()
@@ -797,7 +804,26 @@ fn compact_memory_metadata_preserves_update_context_and_history() {
     };
     let hit = decode(&compact, 0);
     for (key, expected) in record.as_object().unwrap() {
-        assert_eq!(hit.get(key), Some(expected), "recall metadata {key}");
+        if expected.is_null() {
+            assert!(
+                hit.get(key).is_none(),
+                "null column {key} should be omitted"
+            );
+        } else if key == "provenance" {
+            assert_eq!(hit["provenance"]["path"], expected["path"]);
+            assert_eq!(hit["provenance"]["span"], expected["span"]);
+            assert!(hit["provenance"].get("repo").is_none());
+            assert!(hit["provenance"].get("rev").is_none());
+        } else if key == "recorded_unix_nanos"
+            && record.get("recorded_unix_nanos") == record.get("updated_unix_nanos")
+        {
+            assert!(
+                hit.get(key).is_none(),
+                "redundant recorded_unix_nanos equal to updated_unix_nanos should be omitted"
+            );
+        } else {
+            assert_eq!(hit.get(key), Some(expected), "recall metadata {key}");
+        }
     }
     let replaced = server.memory_update(from_value(json!({
         "id":hit["id"], "expected_version":hit["version"], "reason":"Verified parser context",
@@ -846,13 +872,17 @@ fn compact_memory_metadata_keeps_unverified_source_hash_explicitly_null() {
     let compact = model_visible_result("memory_recall", &recalled);
     let cols = compact["cols"].as_array().unwrap();
     let row = compact["rows"][0].as_array().unwrap();
-    for key in ["privacy_tag", "source_hash", "source_ref", "source_kind"] {
+    for key in ["privacy_tag", "source_ref", "source_kind"] {
         let column = cols
             .iter()
             .position(|name| name == key)
             .expect("metadata column");
         assert_eq!(row[column], recorded["record"][key]);
     }
+    assert!(
+        !cols.iter().any(|name| name == "source_hash"),
+        "null source_hash column should be omitted in compact recall"
+    );
     assert_eq!(recalled["results"][0]["freshness"], "unverified");
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1119,7 +1149,19 @@ fn memory_batch_preserves_order_and_reuses_single_record_identities() {
             null
         ]);
         let input = json!({"repo":root,"records":records});
-        let read = |result: &Value| result["result"]["structuredContent"]["results"].clone();
+        let read = |result: &Value| {
+            result["result"]
+                .get("structuredContent")
+                .and_then(|v| v.get("results"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    serde_json::from_str::<Value>(
+                        result["result"]["content"][0]["text"].as_str().unwrap(),
+                    )
+                    .unwrap()["results"]
+                        .clone()
+                })
+        };
         let first_result = memory_rpc(&mut server, "memory_record_batch", input.clone());
         let rows = read(&first_result);
         assert_eq!(rows.as_array().map(Vec::len), Some(7), "{first_result}");
@@ -1173,7 +1215,7 @@ fn memory_batch_preserves_order_and_reuses_single_record_identities() {
                 json!({"repo":root,"id":rows[pos]["id"]}),
             );
             assert!(
-                response["result"]["structuredContent"]
+                response["result"]
                     .to_string()
                     .contains(rows[pos]["id"].as_str().unwrap()),
                 "{response}"
@@ -1607,7 +1649,7 @@ fn structural_search_compact_preserves_all_spans_hashes_and_scan_limits() {
     assert_eq!(compact["cols"][6], "symbol_ref");
     assert_eq!(compact["cols"][7], "matched_by");
     assert_eq!(compact["ast_scan"], scan);
-    assert_eq!(compact["page"], full["page"]);
+    assert!(compact.get("page").is_none());
     let mut empty = full;
     empty["matches"] = json!([]);
     empty["total"] = json!(0);

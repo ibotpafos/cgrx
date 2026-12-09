@@ -204,13 +204,40 @@ pub(super) fn lexical_terms(text: &str) -> BTreeSet<String> {
 fn lexical_overlap_score(terms: &[&str], matched: &mut [bool], values: [&str; 3]) -> usize {
     matched.fill(false);
     let mut score = 0;
+    let mut word = String::new();
     for value in values {
-        let normalized = value.to_lowercase();
-        for term in normalized
-            .split(|character: char| !character.is_alphanumeric())
-            .filter(|term| term.chars().count() >= 4)
-        {
-            let stem = stem_lexical_term(term);
+        word.clear();
+        let mut char_count = 0_usize;
+        for ch in value.chars() {
+            if ch.is_alphanumeric() {
+                if ch.is_ascii() {
+                    word.push(ch.to_ascii_lowercase());
+                    char_count += 1;
+                } else {
+                    for lower in ch.to_lowercase() {
+                        word.push(lower);
+                        char_count += 1;
+                    }
+                }
+            } else {
+                if char_count >= 4 {
+                    let stem = stem_lexical_term(&word);
+                    if let Ok(index) = terms.binary_search(&stem)
+                        && !matched[index]
+                    {
+                        matched[index] = true;
+                        score += 1;
+                        if score == terms.len() {
+                            return score;
+                        }
+                    }
+                }
+                word.clear();
+                char_count = 0;
+            }
+        }
+        if char_count >= 4 {
+            let stem = stem_lexical_term(&word);
             if let Ok(index) = terms.binary_search(&stem)
                 && !matched[index]
             {

@@ -551,7 +551,20 @@ impl GraphPublication {
             .map(|stored| GraphSnapshot { stored })
     }
 
+    fn matches(&self, graph: &RuntimeGraph) -> bool {
+        let guard = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, &graph.0))
+    }
+
     fn publish(&self, graph: &RuntimeGraph) {
+        if self.matches(graph) {
+            return;
+        }
         *self
             .0
             .write()
@@ -579,6 +592,12 @@ pub struct Runtime {
     base_traversal_truncated: bool,
     untracked_scan_cache: Option<UntrackedScanCache>,
     swift_compiler: swift_compiler::CompilerCache,
+    dirty_watcher: Option<crate::file_watcher::DirtyWatcher>,
+    last_clean_git_state: Option<(
+        PathBuf,
+        Option<SourceFingerprint>,
+        Option<SourceFingerprint>,
+    )>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -654,6 +673,15 @@ impl Runtime {
 
     #[must_use]
     pub fn graph_node_count(&self) -> usize {
+        if self.stored.query_index.ready {
+            return self
+                .stored
+                .query_index
+                .syntax_documents_by_node
+                .values()
+                .map(Vec::len)
+                .sum();
+        }
         self.stored
             .documents
             .iter()
@@ -835,9 +863,38 @@ impl Runtime {
     }
 
     fn refresh_inner(&mut self, root: &Path, graph: bool) -> Result<bool, RuntimeError> {
-        let root = root
-            .canonicalize()
-            .map_err(|error| RuntimeError::new("root", error.to_string()))?;
+        let canonical_root = if let Some((cached_root, _, _)) = &self.last_clean_git_state
+            && cached_root == root
+        {
+            cached_root.clone()
+        } else {
+            root.canonicalize()
+                .map_err(|error| RuntimeError::new("root", error.to_string()))?
+        };
+        if let Some(watcher) = &self.dirty_watcher
+            && watcher.matches_root(&canonical_root)
+            && watcher.is_clean()
+            && let Some((cached_root, head_fp, index_fp)) = &self.last_clean_git_state
+            && *cached_root == canonical_root
+            && git_meta_fingerprints(&canonical_root) == (*head_fp, *index_fp)
+        {
+            if graph {
+                self.publication.publish(&self.stored);
+            }
+            return Ok(false);
+        }
+        let root = canonical_root;
+        if self
+            .dirty_watcher
+            .as_ref()
+            .is_none_or(|watcher| !watcher.matches_root(&root))
+        {
+            self.dirty_watcher = crate::file_watcher::DirtyWatcher::new(&root);
+        }
+        if let Some(watcher) = &self.dirty_watcher {
+            watcher.clear_dirty();
+        }
+        let pre_git_meta = git_meta_fingerprints(&root);
         let status = git_bytes(
             &root,
             &[
@@ -1102,40 +1159,42 @@ impl Runtime {
         if self.stored.coverage.traversal_truncated != traversal_truncated {
             self.stored.coverage.traversal_truncated = traversal_truncated;
         }
-        let inventory = plan_ts_inventory_cached(
-            &root,
-            &self.stored.path_hashes,
-            &self.stored.ts_files,
-            &self.stored.ts_resolution_configs,
-            &mut self.ts_verified_fingerprints,
-        );
-        let invalid_ts_sources = if inventory.changed {
-            let stored = &mut *self.stored;
-            let (_, invalid) = inventory.apply(
-                &mut stored.path_hashes,
-                &mut stored.ts_files,
-                &mut stored.ts_resolution_configs,
+        if !self.stored.ts_files.is_empty() || !self.stored.ts_resolution_configs.is_empty() {
+            let inventory = plan_ts_inventory_cached(
+                &root,
+                &self.stored.path_hashes,
+                &self.stored.ts_files,
+                &self.stored.ts_resolution_configs,
+                &mut self.ts_verified_fingerprints,
             );
-            requires_normalize = true;
-            invalid
-        } else {
-            inventory.invalid_sources
-        };
-        for (relative, marker_hash) in invalid_ts_sources {
-            remove_path(&mut self.stored, &relative);
-            self.stored
-                .path_hashes
-                .insert(relative.clone(), marker_hash);
-            self.stored.ts_files.insert(
-                relative.clone(),
-                StoredTsFileFacts {
-                    source_hash: marker_hash,
-                    facts: TsFileFacts::default(),
-                    inventory_only: true,
-                },
-            );
-            self.stored.coverage.stale_paths.push(relative);
-            requires_normalize = true;
+            let invalid_ts_sources = if inventory.changed {
+                let stored = &mut *self.stored;
+                let (_, invalid) = inventory.apply(
+                    &mut stored.path_hashes,
+                    &mut stored.ts_files,
+                    &mut stored.ts_resolution_configs,
+                );
+                requires_normalize = true;
+                invalid
+            } else {
+                inventory.invalid_sources
+            };
+            for (relative, marker_hash) in invalid_ts_sources {
+                remove_path(&mut self.stored, &relative);
+                self.stored
+                    .path_hashes
+                    .insert(relative.clone(), marker_hash);
+                self.stored.ts_files.insert(
+                    relative.clone(),
+                    StoredTsFileFacts {
+                        source_hash: marker_hash,
+                        facts: TsFileFacts::default(),
+                        inventory_only: true,
+                    },
+                );
+                self.stored.coverage.stale_paths.push(relative);
+                requires_normalize = true;
+            }
         }
         self.refresh_input_bytes = refresh_input_bytes;
         requires_normalize |= self.swift_compiler.refresh(&root, &self.stored.path_hashes);
@@ -1143,6 +1202,7 @@ impl Runtime {
             if graph {
                 self.publication.publish(&self.stored);
             }
+            self.last_clean_git_state = Some((root, pre_git_meta.0, pre_git_meta.1));
             return Ok(false);
         }
         if graph {
@@ -1301,6 +1361,8 @@ impl Runtime {
             base_traversal_truncated,
             untracked_scan_cache: None,
             swift_compiler: Default::default(),
+            dirty_watcher: None,
+            last_clean_git_state: None,
         }
     }
 
@@ -1326,28 +1388,11 @@ impl Runtime {
                 evidence: arc.evidence.clone().expect("definitive arc has evidence"),
             })
             .collect::<Vec<_>>();
-        let graph_documents = scoped_documents
-            .iter()
-            .map(|document| GraphDocumentRef {
-                node_id: document.node_id,
-                qualified_name: document.qualified_name.as_str(),
-                path: document.path.as_str(),
-                text: if document.search_text.is_empty() {
-                    document.text.as_str()
-                } else {
-                    document.search_text.as_str()
-                },
-                span: Span {
-                    start: document.span_start,
-                    end: document.span_end,
-                },
-                provenance: CandidateProvenance::Syntax,
-                semantic_fingerprint: None,
-            })
-            .collect::<Vec<_>>();
-        let mut candidates = RetrievalEngine::default()
-            .retrieve_scoped_refs_cached(request, &graph_documents, &scoped_arcs, &self.bm25_cache)
-            .map_err(|error| RuntimeError::new("retrieve", error.to_string()))?;
+        let mut docs_by_id: std::collections::HashMap<u64, &StoredDocument> =
+            std::collections::HashMap::with_capacity(scoped_documents.len());
+        for &document in &scoped_documents {
+            docs_by_id.entry(document.node_id).or_insert(document);
+        }
         let exact_symbols = exact_symbol_ids(&request.task, &scoped_documents);
         let intent_evidence = if exact_symbols.is_empty() {
             task_evidence_ids(&request.task, &scoped_documents, &scoped_arcs)
@@ -1372,57 +1417,86 @@ impl Runtime {
             );
         }
         let task_selected = !task_evidence.is_empty();
-        if task_selected {
-            candidates.candidates = task_evidence
-                .iter()
-                .filter_map(|node_id| {
-                    let document = scoped_documents
-                        .iter()
-                        .copied()
-                        .find(|document| document.node_id == *node_id)?;
-                    Some(Candidate {
-                        node_id: document.node_id,
-                        qualified_name: document.qualified_name.to_string(),
-                        path: document.path.to_string(),
-                        span: Span {
-                            start: document.span_start,
-                            end: document.span_end,
-                        },
-                        provenance: CandidateProvenance::Syntax,
-                        semantic_fingerprint: None,
-                        scores: ScoreComponents {
-                            graph: if required_task_anchors.contains(node_id) {
-                                0
-                            } else {
-                                50_000
+        let candidates = if task_selected {
+            let required_set: std::collections::HashSet<u64> =
+                required_task_anchors.iter().copied().collect();
+            cgrx_retrieval::CandidateSet {
+                candidates: task_evidence
+                    .iter()
+                    .filter_map(|node_id| {
+                        let document = *docs_by_id.get(node_id)?;
+                        let is_required = required_set.contains(node_id);
+                        Some(Candidate {
+                            node_id: document.node_id,
+                            qualified_name: document.qualified_name.to_string(),
+                            path: document.path.to_string(),
+                            span: Span {
+                                start: document.span_start,
+                                end: document.span_end,
                             },
-                            ..ScoreComponents::default()
-                        },
-                        selection_reason: if required_task_anchors.contains(node_id) {
-                            "task_evidence"
-                        } else {
-                            "graph_neighbor"
-                        }
-                        .to_owned(),
+                            provenance: CandidateProvenance::Syntax,
+                            semantic_fingerprint: None,
+                            scores: ScoreComponents {
+                                graph: if is_required { 0 } else { 50_000 },
+                                ..ScoreComponents::default()
+                            },
+                            selection_reason: if is_required {
+                                "task_evidence"
+                            } else {
+                                "graph_neighbor"
+                            }
+                            .to_owned(),
+                        })
                     })
-                })
-                .collect();
-        } else if request.scope.relation_kinds.contains(&RelationKind::Calls) {
-            let call_nodes: std::collections::BTreeSet<_> = scoped_documents
-                .iter()
-                .filter(|document| document.provenance == "CALLS")
-                .map(|document| document.node_id)
-                .collect();
-            let has_call_candidate = candidates
-                .candidates
-                .iter()
-                .any(|candidate| call_nodes.contains(&candidate.node_id));
-            if has_call_candidate {
-                candidates
-                    .candidates
-                    .retain(|candidate| call_nodes.contains(&candidate.node_id));
+                    .collect(),
+                uncertainties: Vec::new(),
             }
-        }
+        } else {
+            let graph_documents = scoped_documents
+                .iter()
+                .map(|document| GraphDocumentRef {
+                    node_id: document.node_id,
+                    qualified_name: document.qualified_name.as_str(),
+                    path: document.path.as_str(),
+                    text: if document.search_text.is_empty() {
+                        document.text.as_str()
+                    } else {
+                        document.search_text.as_str()
+                    },
+                    span: Span {
+                        start: document.span_start,
+                        end: document.span_end,
+                    },
+                    provenance: CandidateProvenance::Syntax,
+                    semantic_fingerprint: None,
+                })
+                .collect::<Vec<_>>();
+            let mut candidates = RetrievalEngine::default()
+                .retrieve_scoped_refs_cached(
+                    request,
+                    &graph_documents,
+                    &scoped_arcs,
+                    &self.bm25_cache,
+                )
+                .map_err(|error| RuntimeError::new("retrieve", error.to_string()))?;
+            if request.scope.relation_kinds.contains(&RelationKind::Calls) {
+                let call_nodes: std::collections::HashSet<_> = scoped_documents
+                    .iter()
+                    .filter(|document| document.provenance == "CALLS")
+                    .map(|document| document.node_id)
+                    .collect();
+                let has_call_candidate = candidates
+                    .candidates
+                    .iter()
+                    .any(|candidate| call_nodes.contains(&candidate.node_id));
+                if has_call_candidate {
+                    candidates
+                        .candidates
+                        .retain(|candidate| call_nodes.contains(&candidate.node_id));
+                }
+            }
+            candidates
+        };
         let anchors: Vec<_> = candidates
             .candidates
             .iter()
@@ -1432,7 +1506,7 @@ impl Runtime {
                 qualified_name: candidate.qualified_name.clone(),
             })
             .collect();
-        let scoped_coverage = coverage_for_scope(&self.stored.coverage, &request.scope);
+        let scoped_coverage = scoped.coverage(&self.stored.coverage);
         let obligations = ObligationCompiler::compile(request, &anchors, &scoped_coverage, None);
         let obligation_ids: Vec<_> = obligations
             .obligations
@@ -1444,10 +1518,7 @@ impl Runtime {
             .candidates
             .iter()
             .filter_map(|candidate| {
-                let document = scoped_documents
-                    .iter()
-                    .copied()
-                    .find(|document| document.node_id == candidate.node_id)?;
+                let document = *docs_by_id.get(&candidate.node_id)?;
                 Some(EvidenceRecord {
                     node_id: candidate.node_id,
                     path: candidate.path.clone(),
@@ -1546,4 +1617,48 @@ impl Runtime {
     pub fn coverage_for_scope(&self, scope: &Scope) -> CoverageMetadata {
         coverage_for_scope(&self.stored.coverage, scope)
     }
+}
+
+fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let content = fs::read_to_string(&dot_git).ok()?;
+    let rel = content.trim().strip_prefix("gitdir:")?.trim();
+    let candidate = Path::new(rel);
+    if candidate.is_absolute() {
+        Some(candidate.to_path_buf())
+    } else {
+        Some(root.join(candidate))
+    }
+}
+
+fn git_meta_fingerprints(root: &Path) -> (Option<SourceFingerprint>, Option<SourceFingerprint>) {
+    let Some(git_dir) = resolve_git_dir(root) else {
+        return (None, None);
+    };
+    let head_path = git_dir.join("HEAD");
+    let head_fp = fs::metadata(&head_path)
+        .ok()
+        .map(|m| source_fingerprint(&m));
+    let index_fp = fs::metadata(git_dir.join("index"))
+        .ok()
+        .map(|m| source_fingerprint(&m));
+    // Also factor in the target ref file when HEAD is symbolic so commits on
+    // the same branch invalidate the clean-state cache immediately.
+    let effective_head_fp = fs::read_to_string(&head_path)
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()))
+        .and_then(|ref_rel| {
+            let direct = git_dir.join(&ref_rel);
+            fs::metadata(&direct).ok().or_else(|| {
+                let commondir = fs::read_to_string(git_dir.join("commondir")).ok()?;
+                let common = git_dir.join(commondir.trim());
+                fs::metadata(common.join(&ref_rel)).ok()
+            })
+        })
+        .map(|m| source_fingerprint(&m))
+        .or(head_fp);
+    (effective_head_fp, index_fp)
 }

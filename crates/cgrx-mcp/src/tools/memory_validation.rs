@@ -46,7 +46,7 @@ pub fn validate_memory_arguments(name: &str, value: &Value) -> Result<(), JsonRp
             let args: MemoryUpdateArguments = from_value(value.clone())?;
             validate_identity(&args.id, args.expected_version)?;
             text(&args.reason, "reason", 1024)?;
-            validate_record(&args.record, "record.")
+            validate_patch(&args.record, "record.")
         }
         "memory_forget" => {
             let args: MemoryForgetArguments = from_value(value.clone())?;
@@ -92,6 +92,67 @@ pub fn validate_memory_arguments(name: &str, value: &Value) -> Result<(), JsonRp
         }
         _ => Ok(()),
     }
+}
+
+pub(super) fn validate_patch(
+    args: &super::arguments::MemoryPatchArguments,
+    prefix: &str,
+) -> Result<(), JsonRpcError> {
+    if let Some(fact) = &args.fact {
+        text(fact, &format!("{prefix}fact"), cgrx_store::MAX_FACT_CHARS)?;
+    }
+    if let Some(confidence) = args.confidence
+        && confidence > MAX_CONFIDENCE
+    {
+        return Err(invalid(
+            &format!("{prefix}confidence"),
+            "confidence must be 0..1000",
+        ));
+    }
+    if args.valid_until_unix_nanos.is_some() && args.ttl_seconds.is_some() {
+        return Err(invalid(
+            &format!("{prefix}ttl_seconds"),
+            "supply either valid_until_unix_nanos or ttl_seconds, not both",
+        ));
+    }
+    if args.ttl_seconds == Some(0) {
+        return Err(invalid(
+            &format!("{prefix}ttl_seconds"),
+            "ttl_seconds must be at least 1",
+        ));
+    }
+    for (value, field, max) in [
+        (args.source_ref.as_deref(), "source_ref", 1024),
+        (args.task_id.as_deref(), "task_id", 1024),
+        (args.event_id.as_deref(), "event_id", 1024),
+        (args.privacy_tag.as_deref(), "privacy_tag", 64),
+        (args.path.as_deref(), "path", 1024),
+        (args.symbol.as_deref(), "symbol", 1024),
+        (args.symbol_ref.as_deref(), "symbol_ref", 128),
+    ] {
+        if let Some(value) = value {
+            text(value, &format!("{prefix}{field}"), max)?;
+        }
+    }
+    if args.memory_kind == Some(cgrx_store::MemoryKind::Working) && args.task_id.is_none() {
+        return Err(invalid(
+            &format!("{prefix}task_id"),
+            "working memory requires task_id",
+        ));
+    }
+    if let Some(kind) = args.source_kind
+        && kind != cgrx_store::MemorySourceKind::Code
+        && (args.path.is_some()
+            || args.span.is_some()
+            || args.symbol.is_some()
+            || args.symbol_ref.is_some())
+    {
+        return Err(invalid(
+            &format!("{prefix}source_kind"),
+            "non-code memory cannot carry code provenance fields",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_record(

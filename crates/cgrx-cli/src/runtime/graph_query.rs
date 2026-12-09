@@ -8,13 +8,60 @@ use std::path::Path;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cgrx_core::{Hash32, RelationKind, Scope, SymbolSelector, canonical_hash};
 use cgrx_languages::pack_for_path;
-use cgrx_retrieval::{contains_identifier_tokens, identifier_tokens};
+use cgrx_retrieval::{contains_sorted_identifier_tokens, identifier_tokens};
 use cgrx_store::{MemoryCodeCandidate, MemoryCodeLink, MemoryCodeRange};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::scan_helpers::{ScopedQuery, matching_symbols as matching_symbol_documents};
 use super::{RuntimeError, coverage_gap_count, path_in_scope};
+
+fn fold_lowercase_into(value: &str, out: &mut String) {
+    out.clear();
+    if value.is_ascii() {
+        out.reserve(value.len());
+        for byte in value.bytes() {
+            out.push(byte.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in value.chars() {
+            out.extend(ch.to_lowercase());
+        }
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, folded_needle: &str, needle_is_ascii: bool) -> bool {
+    if folded_needle.is_empty() {
+        return true;
+    }
+    if needle_is_ascii && haystack.is_ascii() {
+        let needle = folded_needle.as_bytes();
+        let bytes = haystack.as_bytes();
+        if needle.len() > bytes.len() {
+            return false;
+        }
+        return bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(folded_needle)
+}
+
+fn first_signature_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.len() <= 160 {
+        return line.to_owned();
+    }
+    let mut end = 160;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &line[..end])
+}
 
 const MAX_SEARCH_OFFSET: usize = 1_000_000;
 
@@ -129,7 +176,20 @@ impl super::Runtime {
         if self.stored.path_hashes.get(path) != Some(&source_hash) {
             return None;
         }
-        let mut matches = self.stored.documents.iter().filter(|document| {
+        let doc_indices: Option<&[usize]> = self
+            .stored
+            .query_index
+            .ready
+            .then(|| {
+                self.stored
+                    .query_index
+                    .syntax_document_indices_by_path
+                    .get(path)
+                    .map(Vec::as_slice)
+            })
+            .flatten();
+        let mut matched_doc: Option<&super::StoredDocument> = None;
+        let is_match = |document: &super::StoredDocument| {
             document.provenance == "SYNTAX"
                 && document.path == path
                 && document.qualified_name == link.symbol
@@ -138,11 +198,29 @@ impl super::Runtime {
                 && document.body_start == link.body_span.start
                 && document.body_end == link.body_span.end
                 && super::scan_helpers::syntax_document(&self.stored, document.node_id).is_some()
-        });
-        let document = matches.next()?;
-        if matches.next().is_some() {
-            return None;
+        };
+        if let Some(indices) = doc_indices {
+            for &index in indices {
+                if let Some(document) = self.stored.documents.get(index)
+                    && is_match(document)
+                {
+                    if matched_doc.is_some() {
+                        return None;
+                    }
+                    matched_doc = Some(document);
+                }
+            }
+        } else {
+            for document in &self.stored.documents {
+                if is_match(document) {
+                    if matched_doc.is_some() {
+                        return None;
+                    }
+                    matched_doc = Some(document);
+                }
+            }
         }
+        let document = matched_doc?;
         Some(self.symbol_reference(document))
     }
 
@@ -228,13 +306,31 @@ impl super::Runtime {
                 "path must be relative and non-empty; limit must be between 1 and 500",
             ));
         }
-        let language = if self.stored.documents.iter().any(|document| {
-            document.path == path
-                && document
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "CPP_LANGUAGE")
-        }) {
+        let is_cpp = if self.stored.query_index.ready {
+            self.stored
+                .query_index
+                .document_indices_by_path
+                .get(path)
+                .is_some_and(|indices| {
+                    indices.iter().any(|&index| {
+                        self.stored.documents.get(index).is_some_and(|document| {
+                            document
+                                .semantic_tags
+                                .iter()
+                                .any(|tag| tag == "CPP_LANGUAGE")
+                        })
+                    })
+                })
+        } else {
+            self.stored.documents.iter().any(|document| {
+                document.path == path
+                    && document
+                        .semantic_tags
+                        .iter()
+                        .any(|tag| tag == "CPP_LANGUAGE")
+            })
+        };
+        let language = if is_cpp {
             Some("cpp")
         } else {
             pack_for_path(Path::new(path)).map(|pack| pack.id())
@@ -372,72 +468,97 @@ impl super::Runtime {
             3
         };
         let fuzzy_allowed = !query_tokens.is_empty() && !query.chars().any(char::is_whitespace);
+        let max_token_bytes = query_tokens.iter().map(String::len).max().unwrap_or(0);
+        let mut seen = vec![false; query_tokens.len()];
+        let mut token_buf = String::new();
+        let mut folded_name = String::new();
+        let folded_is_ascii = folded.is_ascii();
         let mut fuzzy_query_characters = None::<Vec<char>>;
         let mut scoped = ScopedQuery::new(&self.stored, scope, matches_scope);
-        let mut matches: Vec<_> = scoped
-            .syntax_documents(&self.stored)
-            .into_iter()
-            .filter(|document| {
-                language.is_none_or(|language| document_language(document) == Some(language))
-            })
-            .filter_map(|document| {
-                let name = document.qualified_name.to_lowercase();
-                let (rank, detail, matched_by) = if name == folded {
-                    (0, 0, "symbol")
-                } else if name.starts_with(&folded) {
-                    (1, 0, "symbol")
-                } else if name.contains(&folded) {
-                    (2, 0, "symbol")
+        let mut matches = Vec::new();
+        for document in scoped.syntax_documents(&self.stored) {
+            if language.is_some_and(|language| document_language(document) != Some(language)) {
+                continue;
+            }
+            fold_lowercase_into(&document.qualified_name, &mut folded_name);
+            let (rank, detail, matched_by) = if folded_name == folded {
+                (0, 0, "symbol")
+            } else if folded_name.starts_with(&folded) {
+                (1, 0, "symbol")
+            } else if folded_name.contains(&folded) {
+                (2, 0, "symbol")
+            } else if !query_tokens.is_empty()
+                && contains_sorted_identifier_tokens(
+                    &document.qualified_name,
+                    &query_tokens,
+                    max_token_bytes,
+                    &mut seen,
+                    &mut token_buf,
+                )
+            {
+                let name_tokens: BTreeSet<_> = identifier_tokens(&document.qualified_name)
+                    .into_iter()
+                    .collect();
+                (3, name_tokens.len() - query_tokens.len(), "symbol_tokens")
+            } else if include_body
+                && contains_case_insensitive(&document.search_text, &folded, folded_is_ascii)
+            {
+                (4, 0, "body")
+            } else if include_body
+                && !query_tokens.is_empty()
+                && contains_sorted_identifier_tokens(
+                    &document.search_text,
+                    &query_tokens,
+                    max_token_bytes,
+                    &mut seen,
+                    &mut token_buf,
+                )
+            {
+                (5, 0, "body_tokens")
+            } else {
+                // Multi-term queries require every term, so fuzzy name
+                // matching applies only to a single identifier.
+                let name_len = if folded_name.is_ascii() {
+                    folded_name.len()
                 } else {
-                    let name_tokens: BTreeSet<_> = identifier_tokens(&document.qualified_name)
-                        .into_iter()
-                        .collect();
-                    if !query_tokens.is_empty()
-                        && query_tokens.iter().all(|token| name_tokens.contains(token))
-                    {
-                        (3, name_tokens.len() - query_tokens.len(), "symbol_tokens")
-                    } else if include_body && document.search_text.to_lowercase().contains(&folded)
-                    {
-                        (4, 0, "body")
-                    } else if include_body
-                        && !query_tokens.is_empty()
-                        && contains_identifier_tokens(&document.search_text, &query_tokens)
-                    {
-                        (5, 0, "body_tokens")
-                    } else {
-                        // Multi-term queries require every term, so fuzzy name
-                        // matching applies only to a single identifier.
-                        if !fuzzy_allowed
-                            || name.chars().count().abs_diff(query_length) > max_distance
-                        {
-                            return None;
-                        }
-                        let query_characters = fuzzy_query_characters.get_or_insert_with(|| {
-                            let mut characters = Vec::with_capacity(query_length);
-                            characters.extend(folded.chars());
-                            characters
-                        });
-                        let distance = super::edit_distance::bounded_levenshtein(
-                            &name,
-                            query_characters,
-                            max_distance,
-                        )?;
-                        (6, distance, "fuzzy")
-                    }
+                    folded_name.chars().count()
                 };
-                Some((rank, detail, document, matched_by))
-            })
-            .collect();
-        matches.sort_by_key(|(rank, detail, document, _)| {
-            (
-                *rank,
-                *detail,
-                &document.path,
-                document.span_start,
-                document.node_id,
-            )
-        });
+                if !fuzzy_allowed || name_len.abs_diff(query_length) > max_distance {
+                    continue;
+                }
+                let query_characters = fuzzy_query_characters.get_or_insert_with(|| {
+                    let mut characters = Vec::with_capacity(query_length);
+                    characters.extend(folded.chars());
+                    characters
+                });
+                let Some(distance) = super::edit_distance::bounded_levenshtein(
+                    &folded_name,
+                    query_characters,
+                    max_distance,
+                ) else {
+                    continue;
+                };
+                (6, distance, "fuzzy")
+            };
+            matches.push((rank, detail, document, matched_by));
+        }
         let total = matches.len();
+        let page_end = offset.saturating_add(limit);
+        let cmp_match =
+            |left: &(usize, usize, &super::StoredDocument, &str),
+             right: &(usize, usize, &super::StoredDocument, &str)| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.2.path.cmp(&right.2.path))
+                    .then_with(|| left.2.span_start.cmp(&right.2.span_start))
+                    .then_with(|| left.2.node_id.cmp(&right.2.node_id))
+            };
+        if page_end > 0 && page_end < matches.len() {
+            matches.select_nth_unstable_by(page_end - 1, cmp_match);
+            matches.truncate(page_end);
+        }
+        matches.sort_unstable_by(cmp_match);
         let page: Vec<_> = matches.into_iter().skip(offset).take(limit).collect();
         let page_node_ids = page
             .iter()
@@ -463,7 +584,8 @@ impl super::Runtime {
                         _ => 0.0
                     },
                     "callers":callers,
-                    "callees":callees
+                    "callees":callees,
+                    "signature":first_signature_line(&document.text)
                 })
             })
             .collect();

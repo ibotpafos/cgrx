@@ -230,6 +230,30 @@ fn hybrid_enabled() -> bool {
         .unwrap_or(false)
 }
 
+const REASON_BM25: u8 = 1 << 0;
+const REASON_GRAPH: u8 = 1 << 1;
+const REASON_EXACT: u8 = 1 << 2;
+const REASON_STRUCTURAL: u8 = 1 << 3;
+
+fn format_reasons(mask: u8) -> String {
+    // Preserve BTreeSet lexicographical order:
+    // "bm25_text", "bounded_graph", "exact_qualified_name", "structural_fingerprint"
+    let mut parts = Vec::with_capacity(4);
+    if mask & REASON_BM25 != 0 {
+        parts.push("bm25_text");
+    }
+    if mask & REASON_GRAPH != 0 {
+        parts.push("bounded_graph");
+    }
+    if mask & REASON_EXACT != 0 {
+        parts.push("exact_qualified_name");
+    }
+    if mask & REASON_STRUCTURAL != 0 {
+        parts.push("structural_fingerprint");
+    }
+    parts.join("+")
+}
+
 fn fuse<D: RetrievalDocument>(
     documents: &[D],
     exact: &[LaneHit],
@@ -240,15 +264,13 @@ fn fuse<D: RetrievalDocument>(
     profile: FusionProfile,
 ) -> CandidateSet {
     let by_id: BTreeMap<_, _> = documents.iter().map(|doc| (doc.node_id(), doc)).collect();
-    let mut scores = BTreeMap::<u64, ScoreComponents>::new();
-    let mut reasons = BTreeMap::<u64, BTreeSet<&'static str>>::new();
+    let mut scores = BTreeMap::<u64, (ScoreComponents, u8)>::new();
     add_lane(
         exact,
         profile.exact_weight,
         profile.rrf_k,
         &mut scores,
-        &mut reasons,
-        "exact_qualified_name",
+        REASON_EXACT,
         |score, value| score.exact = value,
     );
     add_lane(
@@ -256,8 +278,7 @@ fn fuse<D: RetrievalDocument>(
         profile.bm25_weight,
         profile.rrf_k,
         &mut scores,
-        &mut reasons,
-        "bm25_text",
+        REASON_BM25,
         |score, value| score.bm25 = value,
     );
     add_lane(
@@ -265,8 +286,7 @@ fn fuse<D: RetrievalDocument>(
         profile.graph_weight,
         profile.rrf_k,
         &mut scores,
-        &mut reasons,
-        "bounded_graph",
+        REASON_GRAPH,
         |score, value| score.graph = value,
     );
     add_lane(
@@ -274,43 +294,42 @@ fn fuse<D: RetrievalDocument>(
         profile.structural_weight,
         profile.rrf_k,
         &mut scores,
-        &mut reasons,
-        "structural_fingerprint",
+        REASON_STRUCTURAL,
         |score, value| score.structural = value,
     );
-    let mut candidates: Vec<_> = scores
+    let mut ranked: Vec<_> = scores
         .into_iter()
-        .filter_map(|(node_id, scores)| {
-            let document = by_id.get(&node_id)?;
-            Some(Candidate {
-                node_id,
-                semantic_fingerprint: None,
-                qualified_name: document.qualified_name().to_owned(),
-                path: document.path().to_owned(),
-                span: document.span(),
-                provenance: document.provenance(),
-                scores,
-                selection_reason: reasons[&node_id]
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join("+"),
-            })
+        .filter_map(|(node_id, (scores, mask))| {
+            let document = *by_id.get(&node_id)?;
+            Some((node_id, scores, mask, document))
         })
         .collect();
-    candidates.sort_by(|left, right| {
+    ranked.sort_by(|left, right| {
         right
-            .scores
+            .1
             .rrf
-            .cmp(&left.scores.rrf)
-            .then_with(|| right.scores.exact.cmp(&left.scores.exact))
-            .then_with(|| right.scores.bm25.cmp(&left.scores.bm25))
-            .then_with(|| right.scores.structural.cmp(&left.scores.structural))
-            .then_with(|| right.scores.graph.cmp(&left.scores.graph))
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.node_id.cmp(&right.node_id))
+            .cmp(&left.1.rrf)
+            .then_with(|| right.1.exact.cmp(&left.1.exact))
+            .then_with(|| right.1.bm25.cmp(&left.1.bm25))
+            .then_with(|| right.1.structural.cmp(&left.1.structural))
+            .then_with(|| right.1.graph.cmp(&left.1.graph))
+            .then_with(|| left.3.path().cmp(right.3.path()))
+            .then_with(|| left.0.cmp(&right.0))
     });
-    candidates.truncate(profile.max_candidates);
+    ranked.truncate(profile.max_candidates);
+    let candidates = ranked
+        .into_iter()
+        .map(|(node_id, scores, mask, document)| Candidate {
+            node_id,
+            semantic_fingerprint: None,
+            qualified_name: document.qualified_name().to_owned(),
+            path: document.path().to_owned(),
+            span: document.span(),
+            provenance: document.provenance(),
+            scores,
+            selection_reason: format_reasons(mask),
+        })
+        .collect();
     CandidateSet {
         candidates,
         uncertainties,
@@ -321,16 +340,15 @@ fn add_lane<F: Fn(&mut ScoreComponents, u64)>(
     hits: &[LaneHit],
     weight: u32,
     rrf_k: u32,
-    scores: &mut BTreeMap<u64, ScoreComponents>,
-    reasons: &mut BTreeMap<u64, BTreeSet<&'static str>>,
-    reason: &'static str,
+    scores: &mut BTreeMap<u64, (ScoreComponents, u8)>,
+    reason_bit: u8,
     assign: F,
 ) {
     for (offset, hit) in hits.iter().enumerate() {
-        let score = scores.entry(hit.node_id).or_default();
+        let (score, mask) = scores.entry(hit.node_id).or_default();
         assign(score, hit.raw_score);
         score.rrf += u64::from(weight) * 1_000_000 / u64::from(rrf_k + offset as u32 + 1);
-        reasons.entry(hit.node_id).or_default().insert(reason);
+        *mask |= reason_bit;
     }
 }
 
@@ -341,7 +359,10 @@ fn graph_rank<'a, D: RetrievalDocument>(
     kinds: &[RelationKind],
     max_depth: u8,
 ) -> (Vec<LaneHit>, Vec<Uncertainty>) {
-    let by_id: BTreeMap<_, _> = documents.iter().map(|doc| (doc.node_id(), doc)).collect();
+    let path_ids: BTreeMap<u64, u64> = documents
+        .iter()
+        .map(|doc| (doc.node_id(), path_id(doc.path())))
+        .collect();
     let allowed: BTreeSet<_> = kinds.iter().copied().map(relation_code).collect();
     let mut adjacency = BTreeMap::<u64, Vec<u64>>::new();
     for arc in arcs {
@@ -350,11 +371,8 @@ fn graph_rank<'a, D: RetrievalDocument>(
         }
     }
     for values in adjacency.values_mut() {
-        values.sort_by_key(|node_id| {
-            by_id
-                .get(node_id)
-                .map_or((u64::MAX, *node_id), |doc| (path_id(doc.path()), *node_id))
-        });
+        values
+            .sort_by_key(|node_id| (path_ids.get(node_id).copied().unwrap_or(u64::MAX), *node_id));
         values.dedup();
     }
     let mut visited: BTreeSet<_> = roots.iter().copied().collect();
@@ -365,12 +383,12 @@ fn graph_rank<'a, D: RetrievalDocument>(
         let mut next = Vec::new();
         for source in &frontier {
             for target in adjacency.get(source).into_iter().flatten() {
-                if by_id.contains_key(target) && visited.insert(*target) {
+                if path_ids.contains_key(target) && visited.insert(*target) {
                     next.push(*target);
                 }
             }
         }
-        next.sort_by_key(|node_id| (path_id(by_id[node_id].path()), *node_id));
+        next.sort_by_key(|node_id| (path_ids[node_id], *node_id));
         for node_id in &next {
             hits.push(LaneHit {
                 node_id: *node_id,
@@ -385,7 +403,7 @@ fn graph_rank<'a, D: RetrievalDocument>(
     let remaining: BTreeSet<_> = frontier
         .iter()
         .flat_map(|source| adjacency.get(source).into_iter().flatten().copied())
-        .filter(|target| by_id.contains_key(target) && !visited.contains(target))
+        .filter(|target| path_ids.contains_key(target) && !visited.contains(target))
         .collect();
     let uncertainties = if remaining.is_empty() {
         Vec::new()
@@ -437,7 +455,7 @@ fn path_matches(path: &str, pattern: &str) -> bool {
             return true;
         }
     }
-    if pattern == "." {
+    if pattern == "." || pattern == "**" || pattern == "**/*" {
         return true;
     }
     if !pattern.contains(['*', '?']) {

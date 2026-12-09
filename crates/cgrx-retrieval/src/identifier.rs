@@ -34,10 +34,28 @@ pub fn contains_identifier_tokens<T: AsRef<str>>(value: &str, query_tokens: &[T]
     required.dedup();
     let max_token_bytes = required.iter().map(|token| token.len()).max().unwrap_or(0);
     let mut seen = vec![false; required.len()];
-    let mut remaining = required.len();
     let mut buffer = String::new();
-    visit_identifier_tokens_until(value, &mut buffer, max_token_bytes, |token| {
-        if let Ok(index) = required.binary_search(&token)
+    contains_sorted_identifier_tokens(value, &required, max_token_bytes, &mut seen, &mut buffer)
+}
+
+/// Zero-allocation variant of [`contains_identifier_tokens`] for repeated calls
+/// against a pre-sorted, deduplicated slice of normalized query tokens.
+#[must_use]
+pub fn contains_sorted_identifier_tokens<T: AsRef<str>>(
+    value: &str,
+    sorted_unique_tokens: &[T],
+    max_token_bytes: usize,
+    seen: &mut [bool],
+    buffer: &mut String,
+) -> bool {
+    if sorted_unique_tokens.is_empty() {
+        return true;
+    }
+    debug_assert_eq!(seen.len(), sorted_unique_tokens.len());
+    seen.fill(false);
+    let mut remaining = sorted_unique_tokens.len();
+    visit_identifier_tokens_until(value, buffer, max_token_bytes, |token| {
+        if let Ok(index) = sorted_unique_tokens.binary_search_by(|item| item.as_ref().cmp(token))
             && !seen[index]
         {
             seen[index] = true;
