@@ -488,6 +488,7 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | prepare_task_context | Definitions, callers, dependencies, tests and project memory in one call |
 | prepare_change_plan | Ranked change candidates and ordered review, edit and test steps |
 | analyze_change_impact | Changed definitions, consumer review, retained calls and test suggestions |
+| validate_change | [Preview or run local tests, lint and type checks](#validate-a-change) |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
 | memory_record_batch | Record 1–16 independent notes in one scope with ordered result statuses |
@@ -674,6 +675,50 @@ Start the server with `CGRX_STATUS_TIMINGS=1` and the full response profile
 to see `refresh_timing.refresh_us` and `refresh_timing.lock_wait_us`.
 The gap count includes all matching entries even when the response shows
 only the first eight.
+
+### Validate a change
+
+Call `validate_change` with `{}` to preview selected files or
+`{"base":"HEAD~1","run":true}` to include the last commit and run checks.
+The default base is HEAD. In multi-repo mode also supply `repo`.
+The server uses the same evidence as `analyze_change_impact` with limit 50.
+
+Execution is opt-in. Set the server environment variable `CGRX_VALIDATION`
+to a JSON object keyed by canonical absolute Git worktree root. For example,
+adapt this configuration to the installed programs and workspace:
+
+```json
+{
+  "/work/example": {
+    "cwd": "clients/web",
+    "tests": ["/usr/bin/node", "--test"],
+    "lint": ["/work/example/node_modules/.bin/eslint"],
+    "typecheck": ["/work/example/node_modules/.bin/tsc", "--noEmit"],
+    "timeout_seconds": 60
+  }
+}
+```
+
+Only enable this for trusted clients and code. Programs and repository
+plugins inherit the server's permissions and environment, can write files
+and access the network, and may expose sensitive output in diagnostics.
+There is no sandbox. MCP callers cannot supply commands. Use absolute
+executables and a working directory inside the worktree. Checks run in
+parallel, so configure independent commands. Omit unused checks. The timeout
+per check defaults to 60 seconds (1–300). On Unix the server targets the
+process group on timeout. On other platforms it stops the direct child.
+
+The server appends existing selected test paths to `tests` and changed JS/TS
+paths to `lint`, relative to `cwd`. The type check receives no extra arguments.
+Empty file selections skip the corresponding check. Each result includes
+status and, for completed commands, timing, exit code and a short diagnostic
+on failure. A passing command only establishes a zero exit code.
+
+Without a matching configuration the result is `unconfigured`. A changed
+graph snapshot during execution produces `stale`. Nonzero exits produce
+`failed`. Partial coverage, skipped checks, timeouts or launch errors prevent
+an overall `passed` verdict. Inspect individual checks even when the result
+is `inconclusive`.
 
 ## Maturity and privacy
 

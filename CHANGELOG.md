@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Preview tests and checks with `validate_change` in standard or full MCP.
+  To execute them, configure `CGRX_VALIDATION` on a trusted local server and
+  request `run: true`. Review failures, skipped checks and coverage gaps.
+
 - After editing, call `analyze_change_impact` in standard or full MCP to
   review affected definitions, callers, possible contract changes and tests.
   Supply a Git revision in `base` to include committed changes.

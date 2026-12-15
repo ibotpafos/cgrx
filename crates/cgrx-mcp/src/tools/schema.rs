@@ -52,6 +52,7 @@ pub(super) fn model_visible_schema() -> Value {
     let mut tools = json!([
         {"name":"prepare_task_context","inputSchema":task_schema},
         {"name":"prepare_change_plan","inputSchema":task_schema},
+        {"name":"validate_change","inputSchema":{"type":"object","additionalProperties":false,"properties":{"run":{"type":"boolean","default":false}}}},
         {"name":"analyze_change_impact","inputSchema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
         {"name":"scan_risks","inputSchema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["changes"],"default":"changes"},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"runs":test_runs.clone()}}},
         {"name":"check_change_gates","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_warning_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_blocked_missions":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_unverified_impacts":{"type":"integer","minimum":0,"maximum":10000,"default":0},"runs":test_runs}}},
@@ -87,8 +88,11 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"check_security_gates","description":"Snapshot-bound security gate over working-tree secrets, Cargo.lock dependency hygiene and license allowlist with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_secret_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_dependency_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_license_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"allowlist_paths":{"type":"array","items":{"type":"string"}},"allowlist_licenses":{"type":"array","items":{"type":"string"}}}}}
     ]);
     for tool in tools.as_array_mut().unwrap() {
-        if tool["name"] == "scan_risks" || tool["name"] == "analyze_change_impact" {
-            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Git commit revision: full/short OID, tag, branch or HEAD~N. Defaults to HEAD; resolved once to base_revision."});
+        if matches!(
+            tool["name"].as_str(),
+            Some("scan_risks" | "analyze_change_impact" | "validate_change")
+        ) {
+            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Git revision (default HEAD)."});
         }
         if tool["name"] == "trace_path" {
             tool["inputSchema"]["properties"]["direction"] = json!({"enum":["callers","callees","both","incoming","outgoing"],"description":"incoming=callers; outgoing=callees."});
@@ -147,7 +151,8 @@ pub(super) fn model_visible_schema() -> Value {
                 json!({"type":"boolean","default":false,"description":description});
         }
         let name = tool["name"].as_str().expect("tool name is static");
-        let destructive = name == "memory_forget";
+        let destructive = matches!(name, "memory_forget" | "validate_change");
+        let open_world = name == "validate_change";
         let (title, description) = tool_metadata(name)
             .unwrap_or_else(|| panic!("missing OpenAI metadata for tool {name}"));
         tool["title"] = json!(title);
@@ -155,7 +160,7 @@ pub(super) fn model_visible_schema() -> Value {
         // All managed calls may refresh persistent indexes and session state.
         // Conservative hints describe actual behavior, not just source-file writes.
         tool["annotations"] =
-            json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":false});
+            json!({"readOnlyHint":false,"destructiveHint":destructive,"openWorldHint":open_world});
         tool["outputSchema"] = json!({"type":"object","additionalProperties":true});
     }
     let status = tools
@@ -172,19 +177,23 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "prepare_change_plan" => (
             "Prepare change plan",
-            "Plan a code change without applying it. Ranked candidate definitions, ordered review and edit steps, callers, shared usages, tests and optional worktree memory. Paths constrain code only. Confirm candidates before editing.",
+            "Rank edit candidates with callers, tests and optional memory. Paths constrain code only. Review before editing.",
         ),
         "prepare_task_context" => (
             "Prepare task context",
-            "Find definitions, callers, dependencies, tests and worktree memory. Descriptions can use local E5. Include identifiers for precise matches. Optional paths limit code only. Set include_memory=false to skip recall.",
+            "Find definitions, callers, dependencies, tests and optional memory. Include identifiers. Paths limit code only.",
+        ),
+        "validate_change" => (
+            "Validate change",
+            "Preview tests, lint and types. run=true executes trusted local checks with server permissions. Inspect coverage gaps.",
         ),
         "analyze_change_impact" => (
             "Analyze change impact",
-            "After edits, compare the working tree with base (default HEAD). Review changed definitions, potential contract changes, consumers, retained calls and suggested tests. Limit per section. Does not execute tests.",
+            "Review changed definitions, contracts, consumers and suggested tests without running them. Limit per section.",
         ),
         "scan_risks" => (
             "Scan change risks",
-            "Risks from a Git commit to the current working tree, including committed and uncommitted changes. base defaults to HEAD. Exact current revision/symbol/hash needed to verify tests.",
+            "Compare base to the working tree. Test verification requires exact revision, symbol and hash.",
         ),
         "check_change_gates" => (
             "Check change quality gates",

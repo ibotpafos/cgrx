@@ -65,6 +65,9 @@ try {
    }
    await invoke('check_index_coverage',{paths:['service.ts']});
    assert.deepEqual((await invoke('analyze_change_impact',{})).text.changes,[]);
+   assert.equal((await invoke('validate_change',{})).text.status,'unconfigured');
+   await invoke('validate_change',{command:'anything'},e=>e.data?.code==='cgrx.invalid_arguments');
+   await invoke('validate_change',{run:'yes'},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('analyze_change_impact',{limit:0},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('analyze_change_impact',{base:'--help'},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('analyze_change_impact',{runs:[]},e=>e.data?.code==='cgrx.invalid_arguments');

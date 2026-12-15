@@ -92,6 +92,12 @@ pub trait ToolBackend: Send + Sync {
             "runtime evidence import requires a managed repository backend",
         ))
     }
+    fn validate_change(&mut self, _base: Option<&str>, _run: bool) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.risk_scan_unavailable",
+            "validation requires a managed repository",
+        ))
+    }
     fn scan_risks(
         &mut self,
         _mode: &str,
@@ -719,12 +725,31 @@ impl Server {
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
-            "scan_risks" | "analyze_change_impact" => {
+            "scan_risks" | "analyze_change_impact" | "validate_change" => {
+                let validate = call.name == "validate_change";
+                let mut arguments = call.arguments;
+                let run = if validate {
+                    if arguments
+                        .as_object()
+                        .is_some_and(|o| o.keys().any(|k| k != "base" && k != "run"))
+                    {
+                        return Err(JsonRpcError::typed(
+                            -32602,
+                            "cgrx.invalid_arguments",
+                            "expected base and run only",
+                        ));
+                    }
+                    arguments
+                        .as_object_mut()
+                        .and_then(|o| o.remove("run"))
+                        .map(from_value::<bool>)
+                        .transpose()?
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
                 let impact = call.name == "analyze_change_impact";
-                if impact
-                    && (call.arguments.get("runs").is_some()
-                        || call.arguments.get("mode").is_some())
-                {
+                if impact && (arguments.get("runs").is_some() || arguments.get("mode").is_some()) {
                     return Err(JsonRpcError::typed(
                         -32602,
                         "cgrx.invalid_arguments",
@@ -743,7 +768,7 @@ impl Server {
                     #[serde(default)]
                     base: Option<String>,
                 }
-                let args: Args = from_value(call.arguments)?;
+                let args: Args = from_value(arguments)?;
                 let mode = args.mode.as_deref().unwrap_or("changes");
                 let limit = args.limit.unwrap_or(20);
                 if mode != "changes" || !(1..=50).contains(&limit) {
@@ -766,22 +791,24 @@ impl Server {
                         "base must be a Git commit revision (OID, tag, branch or HEAD~N), at most 1024 bytes without surrounding whitespace, controls or a leading dash",
                     ));
                 }
-                self.backend
-                    .as_mut()
-                    .ok_or_else(|| {
-                        JsonRpcError::typed(
-                            -32602,
-                            "cgrx.risk_scan_unavailable",
-                            "managed repository required",
-                        )
-                    })?
-                    .scan_risks(
+                let backend = self.backend.as_mut().ok_or_else(|| {
+                    JsonRpcError::typed(
+                        -32602,
+                        "cgrx.risk_scan_unavailable",
+                        "managed repository required",
+                    )
+                })?;
+                if validate {
+                    backend.validate_change(args.base.as_deref(), run)
+                } else {
+                    backend.scan_risks(
                         if impact { "impact" } else { mode },
                         limit,
                         args.runs,
                         args.base.as_deref(),
                     )
-                    .map_err(backend_error)?
+                }
+                .map_err(backend_error)?
             }
             "check_change_gates" => {
                 #[derive(Deserialize)]

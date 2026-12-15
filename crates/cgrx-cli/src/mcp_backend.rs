@@ -1,4 +1,5 @@
 //! MCP adapter over the local runtime.
+mod validation;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -426,6 +427,18 @@ impl ToolBackend for RuntimeMcpBackend {
             .map_err(|error| BackendError::new("cgrx.runtime_evidence", error.to_string()))
     }
 
+    fn validate_change(&mut self, base: Option<&str>, run: bool) -> Result<Value, BackendError> {
+        let impact = self.scan_risks("impact", 50, None, base)?;
+        let root = self.watch_root.as_ref().expect("managed risk scan");
+        let mut report = validation::validate(root, &impact, run)?;
+        if report["executed"] == true {
+            self.refresh()?;
+            if json!(self.runtime.snapshot()) != impact["snapshot"] {
+                report["status"] = json!("stale");
+            }
+        }
+        Ok(report)
+    }
     fn scan_risks(
         &mut self,
         mode: &str,

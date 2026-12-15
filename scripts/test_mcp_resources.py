@@ -373,6 +373,50 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_validate_change_execution_and_scope(self):
+        test = self.a / "main.test.ts"
+        test.write_text("export function check() {}")
+        marker = self.fixture / "ran"
+        config = {"cwd": ".", "tests": [sys.executable, "-c",
+                  f"import pathlib,sys; pathlib.Path({str(marker)!r}).write_text(sys.argv[1])"],
+                  "lint": [sys.executable, "-c", "import sys; sys.exit(0)"],
+                  "typecheck": [sys.executable, "-c", "print('main.ts:3 invalid type'); exit(2)"]}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def validate(repo, **kw):
+            return client.tool("validate_change", repo, **kw)
+        self.assertEqual(validate(self.a)["status"], "planned")
+        self.assertEqual(validate(self.b, run=True)["status"], "unconfigured")
+        self.assertFalse(marker.exists())
+        report = validate(self.a, run=True)
+        self.assertEqual(report["status"], "failed", report)
+        self.assertEqual(marker.read_text(), "./main.test.ts")
+        self.assertEqual(report["checks"]["tests"]["status"], "passed")
+        self.assertEqual(report["checks"]["lint"]["status"], "passed")
+        self.assertIn("main.ts:3", report["checks"]["typecheck"]["diagnostic"])
+        test.unlink()
+        self.assertEqual(validate(self.a, run=True)["status"], "no_changes")
+
+    def test_validate_change_rejects_untrusted_paths(self):
+        (self.a / "main.test.ts").write_text("export function check() {}")
+        for cwd, cmd in [("..", sys.executable), (".", "python3")]:
+            config = {"cwd": cwd, "tests": [cmd, "-c", "exit(0)"]}
+            client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+            error = client.raw_tool("validate_change", self.a, run=True)
+            self.assertEqual(error["error"]["data"]["code"], "cgrx.invalid_validation_config")
+
+    def test_validate_change_freshness_timeout_and_missing_tests(self):
+        def execute(code):
+            config = {"cwd": ".", "timeout_seconds": 1,
+                      "tests": [sys.executable, "-c", code]}
+            client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+            return client.tool("validate_change", self.a, run=True)
+        (self.a / "other.ts").write_text("export function work() {}")
+        self.assertEqual(execute("exit(1)")["status"], "inconclusive")
+        (self.a / "other.test.ts").write_text("export function check() {}")
+        self.assertEqual(execute("exit(0)")["status"], "passed")
+        self.assertEqual(execute("import time; time.sleep(10)")["checks"]["tests"]["status"], "timeout")
+        self.assertEqual(execute("open('other.ts','w').write('export function changed() {}')")["status"], "stale")
+
     def test_change_impact_does_not_link_unrelated_handlers(self):
         for path in ["one.ts", "two.ts"]:
             (self.a / path).write_text("export function POST() { return 1; }")

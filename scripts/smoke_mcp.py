@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix="cgrx-smoke-") as directory:
     assert "error" not in by_id[1] and isinstance(by_id[1].get("result"), dict), by_id[1]
     responses = by_id
     tool_count = len(responses[2]["result"]["tools"])
-    assert tool_count in (29, 30), responses[2]
+    assert tool_count in (30, 31), responses[2]
     nodes = responses[3]["result"]["structuredContent"]["nodes"]
     assert len(nodes) == 1 and nodes[0]["symbol"] == "caller", responses[3]
     matches = responses[4]["result"]["structuredContent"]["matches"]
