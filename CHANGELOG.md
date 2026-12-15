@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Speed up repeated TypeScript worktree checks and large MCP `status` reports.
+  Removed untracked files now disappear from excluded-path counts on refresh.
+  No configuration changes are required.
+
 - Speed up repeated worktree checks on larger repositories by keeping Git's directory cache in a disposable copy of the index. No setup is required.
 
 - Avoid rebuilding the TypeScript graph for unchanged asset imports. Newly discovered ignored files stay out of the source graph until Git reports them.

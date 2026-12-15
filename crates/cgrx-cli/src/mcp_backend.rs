@@ -950,43 +950,56 @@ impl ToolBackend for RuntimeMcpBackend {
         const COVERAGE_OUTPUT_LIMIT: usize = 8;
         let (lock_wait_us, refresh_us) = self.refresh_with_timing()?;
         let scope = status_scope(&paths_or_scope)?;
-        let coverage = self.runtime.coverage_for_scope(&scope);
-        let mut coverage_gaps = Vec::new();
-        coverage_gaps.extend(
-            coverage
-                .excluded_paths
+        let scoped;
+        let all_paths = scope.include.is_empty()
+            || scope
+                .include
                 .iter()
-                .map(|path| json!({"code":"EXCLUDED_PATH","path":path})),
-        );
-        coverage_gaps.extend(coverage.parser_error_ranges.iter().map(|range| {
-            json!({
-                "code":"PARSER_ERROR_RANGE",
-                "path":range.path,
-                "start":range.start,
-                "end":range.end
-            })
-        }));
-        coverage_gaps.extend(
-            coverage
-                .stale_paths
-                .iter()
-                .map(|path| json!({"code":"STALE_PATH","path":path})),
-        );
-        if coverage.traversal_truncated {
-            coverage_gaps.push(json!({
-                "code":"TRAVERSAL_TRUNCATED",
-                "scope":scope
-            }));
-        }
-        coverage_gaps.extend(
-            coverage
-                .dynamic_dispatch
-                .iter()
-                .map(|location| json!({"code":"DYNAMIC_DISPATCH","location":location})),
-        );
-        let coverage_gap_count = coverage_gaps.len();
+                .any(|p| matches!(p.as_str(), "**/*" | "**" | "."));
+        let coverage = if all_paths && scope.exclude.is_empty() {
+            self.runtime.coverage()
+        } else {
+            scoped = self.runtime.coverage_for_scope(&scope);
+            &scoped
+        };
+        let coverage_gap_count = coverage.excluded_paths.len()
+            + coverage.parser_error_ranges.len()
+            + coverage.stale_paths.len()
+            + usize::from(coverage.traversal_truncated)
+            + coverage.dynamic_dispatch.len();
         let coverage_gaps_truncated = coverage_gap_count > COVERAGE_OUTPUT_LIMIT;
-        coverage_gaps.truncate(COVERAGE_OUTPUT_LIMIT);
+        let coverage_gaps: Vec<_> = coverage
+            .excluded_paths
+            .iter()
+            .map(|path| json!({"code":"EXCLUDED_PATH","path":path}))
+            .chain(coverage.parser_error_ranges.iter().map(|range| {
+                json!({
+                    "code":"PARSER_ERROR_RANGE",
+                    "path":range.path,
+                    "start":range.start,
+                    "end":range.end
+                })
+            }))
+            .chain(
+                coverage
+                    .stale_paths
+                    .iter()
+                    .map(|path| json!({"code":"STALE_PATH","path":path})),
+            )
+            .chain(coverage.traversal_truncated.then(|| {
+                json!({
+                    "code":"TRAVERSAL_TRUNCATED",
+                    "scope":scope
+                })
+            }))
+            .chain(
+                coverage
+                    .dynamic_dispatch
+                    .iter()
+                    .map(|location| json!({"code":"DYNAMIC_DISPATCH","location":location})),
+            )
+            .take(COVERAGE_OUTPUT_LIMIT)
+            .collect();
         let dynamic_dispatch_paths = coverage
             .dynamic_dispatch
             .iter()
@@ -995,7 +1008,7 @@ impl ToolBackend for RuntimeMcpBackend {
                     .rsplit_once(':')
                     .map_or(location.as_str(), |(path, _)| path)
             })
-            .collect::<BTreeSet<_>>()
+            .collect::<std::collections::HashSet<_>>()
             .len();
         let coverage_summary = json!({
             "excluded_paths": coverage.excluded_paths.len(),

@@ -64,9 +64,9 @@ use target_types::{
 };
 use ts_config::TsResolutionConfig;
 use ts_helpers::{
-    is_ts_inventory_path, is_ts_resolution_config, plan_ts_inventory_cached, remove_path,
-    source_fingerprint, ts_config_modules, ts_config_supported_for, ts_path_is_plain,
-    ts_paths_portable_for, ts_resolution_config_supported,
+    is_ts_inventory_path, is_ts_resolution_config, remove_path, source_fingerprint,
+    ts_config_modules, ts_config_supported_for, ts_path_is_plain, ts_paths_portable_for,
+    ts_resolution_config_supported,
 };
 #[cfg(test)]
 use ts_helpers::{scan_ts_inventory, scan_ts_inventory_cached, store_ts_presence_blocker};
@@ -590,6 +590,8 @@ pub struct Runtime {
     refresh_input_bytes: u64,
     source_fingerprints: BTreeMap<String, SourceFingerprint>,
     ts_verified_fingerprints: BTreeMap<String, SourceFingerprint>,
+    ts_probes: Option<ts_helpers::TsProbes>,
+    excluded_edits: BTreeSet<String>,
     base_traversal_truncated: bool,
     untracked_scan_cache: Option<UntrackedScanCache>,
     status_index: std::sync::Mutex<Option<git_helpers::StatusIndex>>,
@@ -908,6 +910,14 @@ impl Runtime {
                     .get(path)
                     .is_none_or(|f| !f.inventory_only)
         });
+        // Excluded paths have no source hash. Revisit them once when Git
+        // stops reporting a deletion or a newly created untracked file.
+        candidates.extend(self.excluded_edits.iter().cloned());
+        let excluded_edits = discovered
+            .iter()
+            .filter(|path| pack_for_path(Path::new(path)).is_none())
+            .cloned()
+            .collect();
         candidates.extend(discovered);
         let previous_snapshot = self.stored.snapshot.clone();
         let mut refresh_input_bytes = 0_u64;
@@ -1147,6 +1157,10 @@ impl Runtime {
                 "watched HEAD changed during refresh",
             ));
         }
+        self.excluded_edits = excluded_edits;
+        if !edits.is_empty() {
+            self.ts_probes = None;
+        }
         for edit in edits {
             edit(&mut self.stored);
         }
@@ -1154,12 +1168,13 @@ impl Runtime {
         if self.stored.coverage.traversal_truncated != traversal_truncated {
             self.stored.coverage.traversal_truncated = traversal_truncated;
         }
-        let inventory = plan_ts_inventory_cached(
+        let inventory = ts_helpers::plan_with_probes(
             &root,
             &self.stored.path_hashes,
             &self.stored.ts_files,
             &self.stored.ts_resolution_configs,
             &mut self.ts_verified_fingerprints,
+            &mut self.ts_probes,
         );
         let invalid_ts_sources = if inventory.changed {
             let stored = &mut *self.stored;
@@ -1351,6 +1366,8 @@ impl Runtime {
             refresh_input_bytes: 0,
             source_fingerprints: BTreeMap::new(),
             ts_verified_fingerprints: BTreeMap::new(),
+            ts_probes: None,
+            excluded_edits: BTreeSet::new(),
             base_traversal_truncated,
             untracked_scan_cache: None,
             status_index: Default::default(),

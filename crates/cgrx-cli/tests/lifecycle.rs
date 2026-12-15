@@ -845,6 +845,57 @@ fn graph_request_wakes_quality_before_next_idle_poll() {
 }
 
 #[test]
+fn status_preserves_full_counts_and_scoped_samples_across_refreshes() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    for i in 0..12 {
+        fs::write(root.join(format!("extra{i:02}.txt")), "excluded").unwrap();
+    }
+    let mut mcp = Mcp::start(root);
+    let initial = mcp.status(root);
+    let result = &initial["result"]["structuredContent"];
+    assert_eq!(result["coverage_gaps"].as_array().unwrap().len(), 8);
+    assert_eq!(result["coverage_gaps_truncated"], true);
+    let count = result["coverage_gap_count"].as_u64().unwrap();
+    assert!(count >= 12);
+    let default = mcp.request(
+        "tools/call",
+        json!({"name":"status","arguments":{"repo":root}}),
+    );
+    let all = &default["result"]["structuredContent"];
+    for field in [
+        "coverage",
+        "coverage_summary",
+        "coverage_gap_count",
+        "coverage_gaps",
+    ] {
+        assert_eq!(all[field], result[field]);
+    }
+    let excluded = mcp.request(
+        "tools/call",
+        json!({"name":"status","arguments":{"repo":root,
+            "paths_or_scope":{"include":["**/*"],"exclude":["extra11.txt"]}}}),
+    );
+    assert_eq!(
+        excluded["result"]["structuredContent"]["coverage_gap_count"],
+        count - 1
+    );
+    let scoped = mcp.request(
+        "tools/call",
+        json!({"name":"status","arguments":{"repo":root,"paths_or_scope":["extra11.txt"]}}),
+    );
+    let single = &scoped["result"]["structuredContent"];
+    assert_eq!(single["coverage_gap_count"], 1);
+    assert_eq!(single["coverage_gaps"][0]["path"], "extra11.txt");
+    fs::remove_file(root.join("extra11.txt")).unwrap();
+    let next = mcp.status(root);
+    assert_eq!(
+        next["result"]["structuredContent"]["coverage_gap_count"],
+        count - 1
+    );
+}
+
+#[test]
 fn status_only_defers_quality_worker_until_requested() {
     let repo = Fixture::new();
     let mut mcp = Mcp::start(repo.path());

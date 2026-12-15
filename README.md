@@ -139,7 +139,9 @@ one runtime and is removed when it closes normally. The normal read-only
 check remains available for alternate Git environments, split indexes,
 worktrees with `.gitmodules` and unavailable temporary storage. No Git
 configuration changes are needed.
-TypeScript checks still probe import candidates on disk. A newly created
+On repeated checks CGRX reuses the expanded TypeScript import paths for
+up to 131,072 candidates with at most 16 MiB of path text. It checks files, missing paths, parent directories
+and configuration again on disk. A newly created
 ignored module can affect resolution without becoming a searchable source
 until Git reports it as tracked or untracked.
 Managed MCP serving also supports Git repositories before their first commit:
@@ -552,6 +554,12 @@ from the measured warm refreshes. It includes p50, p95, maximum, sample count,
 snapshot identity, and whether the warmup or any measured sample observed a
 graph change. It is a tool microbenchmark; compare identical repositories,
 revisions, build profiles, and sample counts.
+
+For end-to-end measurements, time the MCP `status` request separately.
+Start the server with `CGRX_STATUS_TIMINGS=1` and the full response profile
+to see `refresh_timing.refresh_us` and `refresh_timing.lock_wait_us`.
+The gap count includes all matching entries even when the response shows
+only the first eight.
 
 ## Maturity and privacy
 

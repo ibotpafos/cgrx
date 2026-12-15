@@ -238,6 +238,8 @@ impl Runtime {
             refresh_input_bytes: 0,
             source_fingerprints: Default::default(),
             ts_verified_fingerprints: Default::default(),
+            ts_probes: None,
+            excluded_edits: Default::default(),
             base_traversal_truncated: false,
             untracked_scan_cache: None,
             status_index: Default::default(),

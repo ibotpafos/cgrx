@@ -1377,6 +1377,8 @@ fn gd_config_alias_symlink_config_dependency_and_candidate() {
         "apps/CRM/tsconfig.json",
         "apps/CRM/utils/time.utils.ts",
     ] {
+        f.refresh();
+        f.refresh();
         let p = f.root.join(path);
         let original = fs::read(&p).unwrap();
         fs::write(f.root.join("copy"), &original).unwrap();
@@ -1463,6 +1465,8 @@ fn gd_config_alias_noop_refresh_stable_generation() {
 #[test]
 fn gd_config_alias_nearer_installed_config_package_abstains() {
     let mut f = gd_alias_fixture();
+    f.refresh();
+    f.refresh();
     let dir = f.root.join("apps/CRM/node_modules/@repo/tsconfig");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("package.json"), r#"{"name":"@repo/tsconfig"}"#).unwrap();

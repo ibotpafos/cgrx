@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use cgrx_core::Hash32;
 use cgrx_languages::ts_imports::TsFileFacts;
+use rayon::prelude::*;
 use serde_json::Value;
 
 use super::crosses_nested_git_boundary;
@@ -434,8 +435,72 @@ pub(super) fn plan_ts_inventory_cached(
     configs: &BTreeMap<String, TsResolutionConfig>,
     verified_fingerprints: &mut BTreeMap<String, SourceFingerprint>,
 ) -> TsInventoryPlan {
+    plan_with_probes(
+        root,
+        path_hashes,
+        ts_files,
+        configs,
+        verified_fingerprints,
+        &mut None,
+    )
+}
+
+// Keep one expansion for an unchanged overlay. Probe every missing candidate
+// and verified source again, including ignored files. Configs, blockers and
+// errors still go through their normal discovery and validation on every pass.
+#[derive(Default)]
+pub(super) struct TsProbes {
+    root: PathBuf,
+    config_candidates: BTreeSet<String>,
+    config_paths: BTreeSet<String>,
+    missing: Vec<String>,
+    sources: Vec<(String, SourceFingerprint)>,
+    directories: Vec<(PathBuf, SourceFingerprint)>,
+    remaining: BTreeSet<String>,
+}
+
+impl TsProbes {
+    fn still_missing(&self, root: &Path) -> bool {
+        let absent = |p: &String| {
+            fs::symlink_metadata(root.join(p))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        const CHUNK: usize = 4096;
+        if self.missing.len() >= 2 * CHUNK
+            && let Ok(pool) = super::extraction::worker_pool()
+        {
+            return pool.install(|| self.missing.par_iter().with_min_len(CHUNK).all(absent));
+        }
+        self.missing.iter().all(absent)
+    }
+
+    fn valid(&self, root: &Path) -> bool {
+        self.root == root
+            && self.still_missing(root)
+            && self.sources.iter().all(|(p, stamp)| {
+                fs::symlink_metadata(root.join(p))
+                    .is_ok_and(|m| m.is_file() && source_fingerprint(&m) == *stamp)
+            })
+            && self.directories.iter().all(|(p, stamp)| {
+                fs::symlink_metadata(p)
+                    .is_ok_and(|m| m.is_dir() && source_fingerprint(&m) == *stamp)
+            })
+    }
+}
+
+pub(super) fn plan_with_probes(
+    root: &Path,
+    path_hashes: &BTreeMap<String, Hash32>,
+    ts_files: &BTreeMap<String, StoredTsFileFacts>,
+    configs: &BTreeMap<String, TsResolutionConfig>,
+    verified_fingerprints: &mut BTreeMap<String, SourceFingerprint>,
+    probes: &mut Option<TsProbes>,
+) -> TsInventoryPlan {
     let mut directory_cache = TsDirectoryCache::default();
-    let mut candidates = ts_inventory_candidates(ts_files);
+    let mut candidates = probes.as_ref().map_or_else(
+        || ts_inventory_candidates(ts_files),
+        |cached| cached.config_candidates.clone(),
+    );
     let original_configs = configs;
     let mut hash_delta = BTreeMap::new();
     let mut files_delta = BTreeMap::new();
@@ -444,19 +509,55 @@ pub(super) fn plan_ts_inventory_cached(
     #[cfg(test)]
     ts_config::tests::after_collect(root);
     let mut configs = collected_configs;
-    candidates.extend(config_paths.iter().cloned());
-    for ((from, _), mapped) in ts_config_modules(ts_files, &configs) {
-        candidates.extend(cgrx_languages::ts_imports::module_candidates(
-            &from, &mapped,
-        ));
-    }
-    // Recheck existing blockers even when their last importer was just removed.
-    candidates.extend(
-        ts_files
+    let reuse = probes.is_some();
+    if let Some(cached) = probes {
+        if configs != *original_configs
+            || config_paths != cached.config_paths
+            || !cached.valid(root)
+        {
+            *probes = None;
+            return plan_with_probes(
+                root,
+                path_hashes,
+                ts_files,
+                original_configs,
+                verified_fingerprints,
+                probes,
+            );
+        }
+        candidates = cached.remaining.clone();
+    } else {
+        let config_candidates = candidates
             .iter()
-            .filter(|(_, file)| file.inventory_only)
-            .map(|(path, _)| path.clone()),
-    );
+            .filter(|p| is_ts_resolution_config(Path::new(p)))
+            .cloned()
+            .collect();
+        candidates.extend(config_paths.iter().cloned());
+        for ((from, _), mapped) in ts_config_modules(ts_files, &configs) {
+            candidates.extend(cgrx_languages::ts_imports::module_candidates(
+                &from, &mapped,
+            ));
+        }
+        // Recheck existing blockers even when their last importer was just removed.
+        candidates.extend(
+            ts_files
+                .iter()
+                .filter(|(_, file)| file.inventory_only)
+                .map(|(path, _)| path.clone()),
+        );
+        if !candidates.is_empty()
+            && candidates.len() <= 131_072
+            && candidates.iter().map(String::len).sum::<usize>() <= 16 * 1024 * 1024
+        {
+            *probes = Some(TsProbes {
+                root: root.to_owned(),
+                config_candidates,
+                config_paths,
+                ..Default::default()
+            });
+        }
+    }
+    let mut building = probes.as_mut().filter(|_| !reuse);
     let mut invalid_sources = Vec::new();
     let mut nested_boundary_cache = BTreeMap::new();
     for relative in candidates {
@@ -464,6 +565,9 @@ pub(super) fn plan_ts_inventory_cached(
         let metadata = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(cache) = &mut building {
+                    cache.missing.push(relative.clone());
+                }
                 verified_fingerprints.remove(&relative);
                 if ts_files
                     .get(&relative)
@@ -486,6 +590,9 @@ pub(super) fn plan_ts_inventory_cached(
                 continue;
             }
             Err(_) => {
+                if let Some(cache) = &mut building {
+                    cache.remaining.insert(relative.clone());
+                }
                 verified_fingerprints.remove(&relative);
                 let marker = Hash32(*blake3::hash(b"CGRX_TS_UNREADABLE_SOURCE").as_bytes());
                 if ts_files
@@ -526,6 +633,9 @@ pub(super) fn plan_ts_inventory_cached(
                 continue;
             }
             let fingerprint = source_fingerprint(&metadata);
+            if let Some(cache) = &mut building {
+                cache.sources.push((relative.clone(), fingerprint));
+            }
             // Reuse a content proof only after path-kind validation and only while
             // the device, inode, size, mtime and ctime identity is unchanged.
             if verified_fingerprints.get(&relative) == Some(&fingerprint) {
@@ -555,6 +665,9 @@ pub(super) fn plan_ts_inventory_cached(
                 verified_fingerprints.insert(relative, fingerprint);
             }
             continue;
+        }
+        if let Some(cache) = &mut building {
+            cache.remaining.insert(relative.clone());
         }
         verified_fingerprints.remove(&relative);
         let nested =
@@ -611,8 +724,18 @@ pub(super) fn plan_ts_inventory_cached(
         },
     );
     let configs = (configs != *original_configs).then_some(configs);
+    let changed = configs.is_some() || !hash_delta.is_empty() || !files_delta.is_empty();
+    if changed || !invalid_sources.is_empty() || directory_cache.replaced {
+        *probes = None;
+    } else if let Some(cache) = building {
+        cache.directories = directory_cache
+            .entries
+            .into_iter()
+            .map(|(path, (stamp, _))| (path, stamp))
+            .collect();
+    }
     TsInventoryPlan {
-        changed: configs.is_some() || !hash_delta.is_empty() || !files_delta.is_empty(),
+        changed,
         invalid_sources,
         path_hashes: hash_delta,
         ts_files: files_delta,
@@ -624,16 +747,19 @@ pub(super) fn plan_ts_inventory_cached(
 #[derive(Default)]
 pub(super) struct TsDirectoryCache {
     entries: BTreeMap<PathBuf, (SourceFingerprint, BTreeSet<std::ffi::OsString>)>,
+    // A later lookup witnessed a different directory during this pass.
+    // Its final identity cannot certify earlier source paths for reuse.
+    replaced: bool,
 }
 
 impl TsDirectoryCache {
     fn contains_exact(&mut self, directory: &Path, name: &std::ffi::OsStr) -> bool {
         let Ok(metadata) = fs::symlink_metadata(directory) else {
-            self.entries.remove(directory);
+            self.replaced |= self.entries.remove(directory).is_some();
             return false;
         };
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            self.entries.remove(directory);
+            self.replaced |= self.entries.remove(directory).is_some();
             return false;
         }
         let fingerprint = source_fingerprint(&metadata);
@@ -642,7 +768,7 @@ impl TsDirectoryCache {
         {
             return names.contains(name);
         }
-        self.entries.remove(directory);
+        self.replaced |= self.entries.remove(directory).is_some();
         #[cfg(test)]
         DIRECTORY_READS.with(|count| count.set(count.get() + 1));
         let Ok(entries) = fs::read_dir(directory) else {

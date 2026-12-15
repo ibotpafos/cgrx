@@ -463,6 +463,56 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn large_missing_import_set_detects_one_new_ignored_file() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("many-imports");
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "lib/\n").unwrap();
+        let imports = (0..1000)
+            .map(|i| format!("import {{ f{i} }} from './lib/worker{i}';\n"))
+            .collect::<String>();
+        fs::write(root.join("main.ts"), imports).unwrap();
+        runtime.refresh(root).unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(!runtime.refresh(root).unwrap());
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::write(root.join("lib/worker899.ts"), "export function f899() {}").unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(runtime.stored.ts_files["lib/worker899.ts"].inventory_only);
+    }
+
+    #[test]
+    fn warm_ts_refresh_reuses_candidates_but_observes_ignored_paths_and_edits() {
+        use super::ts_helpers::INVENTORY_BUILDS;
+        let (repo, _state, mut runtime, _) = refresh_fixture("warm-ts");
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "lib/\n").unwrap();
+        fs::write(
+            root.join("main.ts"),
+            "import { run } from './lib/worker'; export function call(){run()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        runtime.refresh(root).unwrap();
+        INVENTORY_BUILDS.with(|n| n.set(0));
+        assert!(!runtime.refresh(root).unwrap());
+        assert_eq!(INVENTORY_BUILDS.with(|n| n.get()), 0);
+        fs::create_dir(root.join("lib")).unwrap();
+        let worker = root.join("lib/worker.ts");
+        fs::write(&worker, "export function run() {}").unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(runtime.stored.ts_files["lib/worker.ts"].inventory_only);
+        runtime.refresh(root).unwrap();
+        let prior = runtime.stored.path_hashes["lib/worker.ts"];
+        fs::write(&worker, "export function new() {}").unwrap();
+        runtime.refresh(root).unwrap();
+        assert_ne!(runtime.stored.path_hashes["lib/worker.ts"], prior);
+        runtime.refresh(root).unwrap();
+        fs::remove_file(worker).unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(!runtime.stored.ts_files.contains_key("lib/worker.ts"));
+    }
+
+    #[test]
     fn private_status_index_tracks_changes_without_writing_the_real_index() {
         let (repo, _state, mut runtime, _) = refresh_fixture("private-status");
         let root = repo.path().canonicalize().unwrap();
