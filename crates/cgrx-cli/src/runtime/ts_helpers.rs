@@ -26,6 +26,7 @@ use super::{RuntimeError, SourceFingerprint, StoredIndex, StoredTsFileFacts};
 thread_local! {
     pub(super) static DIRECTORY_READS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SOURCE_READS: Cell<usize> = const { Cell::new(0) };
+    static BLOCKER_READS: Cell<usize> = const { Cell::new(0) };
     pub(super) static INVENTORY_BUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static MODULE_EXPANSIONS: Cell<usize> = const { Cell::new(0) };
 }
@@ -590,9 +591,8 @@ pub(super) fn plan_ts_inventory_cached(
     )
 }
 
-// Keep one expansion for an unchanged overlay. Probe every missing candidate
-// and verified source again, including ignored files. Configs, blockers and
-// errors still go through their normal discovery and validation on every pass.
+// Validate an expansion against the live filesystem, including ignored files.
+// Configs and errors still go through discovery on every pass.
 #[derive(Default)]
 pub(super) struct TsProbes {
     root: PathBuf,
@@ -602,6 +602,7 @@ pub(super) struct TsProbes {
     sources: Vec<(String, SourceFingerprint)>,
     directories: Vec<(PathBuf, SourceFingerprint)>,
     remaining: BTreeSet<String>,
+    blockers: BTreeMap<String, (SourceFingerprint, Hash32)>,
 }
 
 impl TsProbes {
@@ -713,7 +714,7 @@ pub(super) fn plan_with_probes(
             });
         }
     }
-    let mut building = probes.as_mut().filter(|_| !reuse);
+    let mut cache = probes.as_mut();
     let mut invalid_sources = Vec::new();
     let mut nested_boundary_cache = BTreeMap::new();
     for relative in candidates {
@@ -721,7 +722,16 @@ pub(super) fn plan_with_probes(
         let metadata = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(cache) = &mut building {
+                // A plain parent already witnessed before this failed lookup
+                // is checked by valid() on every refresh. Its entry cannot be
+                // replaced during this pass without discarding the probes.
+                // Never use a stamp first observed *after* a missing lookup.
+                if !reuse
+                    && let Some(cache) = &mut cache
+                    && !absolute
+                        .parent()
+                        .is_some_and(|p| directory_cache.entries.contains_key(p))
+                {
                     cache.missing.push(relative.clone());
                 }
                 verified_fingerprints.remove(&relative);
@@ -746,7 +756,7 @@ pub(super) fn plan_with_probes(
                 continue;
             }
             Err(_) => {
-                if let Some(cache) = &mut building {
+                if !reuse && let Some(cache) = &mut cache {
                     cache.remaining.insert(relative.clone());
                 }
                 verified_fingerprints.remove(&relative);
@@ -789,7 +799,7 @@ pub(super) fn plan_with_probes(
                 continue;
             }
             let fingerprint = source_fingerprint(&metadata);
-            if let Some(cache) = &mut building {
+            if !reuse && let Some(cache) = &mut cache {
                 cache.sources.push((relative.clone(), fingerprint));
             }
             // Reuse a content proof only after path-kind validation and only while
@@ -822,7 +832,7 @@ pub(super) fn plan_with_probes(
             }
             continue;
         }
-        if let Some(cache) = &mut building {
+        if !reuse && let Some(cache) = &mut cache {
             cache.remaining.insert(relative.clone());
         }
         verified_fingerprints.remove(&relative);
@@ -836,14 +846,41 @@ pub(super) fn plan_with_probes(
         {
             b"CGRX_TS_UNSUPPORTED_PATH_KIND".to_vec()
         } else {
-            fs::read(&absolute).unwrap_or_else(|_| b"CGRX_TS_UNREADABLE_SOURCE".to_vec())
+            // Recheck plain path, size and nested repo boundaries above even
+            // on a hit. Never certify a failed read or an unsupported path.
+            let stamp = source_fingerprint(&metadata);
+            if let Some((previous, hash)) = cache.as_ref().and_then(|c| c.blockers.get(&relative))
+                && *previous == stamp
+                && ts_files
+                    .get(&relative)
+                    .is_some_and(|f| f.inventory_only && f.source_hash == *hash)
+                && path_hashes.get(&relative) == Some(hash)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            BLOCKER_READS.with(|count| count.set(count.get() + 1));
+            match fs::read(&absolute) {
+                Ok(bytes) => {
+                    if !reuse
+                        && let Some(cache) = &mut cache
+                        && let Some(f) = ts_files.get(&relative)
+                    {
+                        cache
+                            .blockers
+                            .insert(relative.clone(), (stamp, f.source_hash));
+                    }
+                    bytes
+                }
+                Err(_) => b"CGRX_TS_UNREADABLE_SOURCE".to_vec(),
+            }
         };
         // Files discovered only through the filesystem (including ignored and
         // post-status races) are presence blockers, never traversable proof.
-        let facts = inventory_facts(&relative, &source);
         let hash = Hash32(*blake3::hash(&source).as_bytes());
         let current = ts_files.get(&relative);
         if current.map(|stored| stored.source_hash) != Some(hash) {
+            let facts = inventory_facts(&relative, &source);
             let inventory_only = current.is_none_or(|stored| stored.inventory_only);
             files_delta.insert(
                 relative.clone(),
@@ -883,7 +920,7 @@ pub(super) fn plan_with_probes(
     let changed = configs.is_some() || !hash_delta.is_empty() || !files_delta.is_empty();
     if changed || !invalid_sources.is_empty() || directory_cache.replaced {
         *probes = None;
-    } else if let Some(cache) = building {
+    } else if !reuse && let Some(cache) = cache {
         cache.directories = directory_cache
             .entries
             .into_iter()
@@ -1068,6 +1105,48 @@ mod inventory_plan_tests {
             "unchanged configuration was replaced"
         );
     }
+    #[test]
+    fn missing_siblings_share_a_directory_check_and_detect_new_candidates() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let (hashes, files, configs) = inventory(root);
+        let mut probes = None;
+        let mut proofs = BTreeMap::new();
+        assert!(
+            !plan_with_probes(root, &hashes, &files, &configs, &mut proofs, &mut probes).changed
+        );
+        let cache = probes.as_ref().unwrap();
+        assert!(cache.valid(root));
+        assert!(!cache.missing.iter().any(|p| p == "worker.tsx"));
+        fs::write(root.join("worker.tsx"), "export const target=1;").unwrap();
+        assert!(!cache.valid(root));
+        let plan = plan_with_probes(root, &hashes, &files, &configs, &mut proofs, &mut probes);
+        assert!(plan.ts_files.contains_key("worker.tsx"));
+    }
+
+    #[test]
+    fn warm_inventory_rechecks_blockers_without_reading_unchanged_bytes() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let (hashes, files, configs) = inventory(root);
+        assert!(files["worker.ts"].inventory_only);
+        let mut probes = None;
+        let mut proofs = BTreeMap::new();
+        let mut refresh =
+            || plan_with_probes(root, &hashes, &files, &configs, &mut proofs, &mut probes);
+        BLOCKER_READS.set(0);
+        assert!(!refresh().changed);
+        assert_eq!(BLOCKER_READS.get(), 1);
+        assert!(!refresh().changed);
+        assert_eq!(BLOCKER_READS.get(), 1);
+        let path = root.join("worker.ts");
+        fs::write(&path, "export function rename() {}\n").unwrap();
+        assert!(refresh().changed);
+        assert_eq!(BLOCKER_READS.get(), 2);
+        fs::remove_file(path).unwrap();
+        assert!(refresh().changed);
+    }
+
     #[test]
     fn unchanged_inventory_returns_no_map_replacements() {
         let fixture = Fixture::new();

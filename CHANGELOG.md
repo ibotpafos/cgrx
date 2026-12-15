@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Speed up repeated TypeScript graph checks for `diagnose_failure` and
+  other MCP requests. No configuration change is needed.
+
 - Use `prepare_edit_bundle` to inspect verified source ranges before edits
   and `diagnose_failure` to locate compiler errors or stack frames in source.
   Both are available in standard and full MCP after a server restart.

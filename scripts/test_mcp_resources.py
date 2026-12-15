@@ -373,6 +373,36 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_diagnose_failure_refreshes_ignored_imports_and_source(self):
+        (self.a / ".gitignore").write_text("ignored.ts\n")
+        entry = self.a / "entry.ts"
+        entry.write_text("import { run } from './ignored';\nexport function use() { run(1) }")
+        client = self.client()
+
+        def diagnose():
+            return client.tool("diagnose_failure", self.a, log="entry.ts(2,29): error TS2345",
+                               include_memory=False)
+
+        before = diagnose()
+        self.assertEqual(before["definitions"][0]["symbol"], "use")
+        self.assertEqual(diagnose()["snapshot"], before["snapshot"])
+        ignored = self.a / "ignored.ts"
+        ignored.write_text("export function run() { return 1 }")
+        added = diagnose()
+        self.assertNotEqual(added["snapshot"], before["snapshot"])
+        # First establish a stable inventory, then exercise its warm path.
+        for _ in range(2):
+            self.assertEqual(diagnose()["snapshot"], added["snapshot"])
+        ignored.write_text("export function run() { return 2 }")
+        self.assertNotEqual(diagnose()["snapshot"], added["snapshot"])
+        ignored.unlink()
+        self.assertEqual(diagnose()["snapshot"], before["snapshot"])
+        entry.write_text(entry.read_text().replace("run(1)", "run(2)"))
+        changed = diagnose()
+        self.assertIn("run(2)", changed["failure"]["excerpt"])
+        self.assertNotEqual(changed["definitions"][0]["file_blake3"],
+                            before["definitions"][0]["file_blake3"])
+
     def test_validate_change_ignored_resolution_candidates(self):
         (self.a / ".gitignore").write_text("ignored.ts\n")
         (self.a / "entry.ts").write_text("import { fn } from './ignored'; export function use() { fn() }")

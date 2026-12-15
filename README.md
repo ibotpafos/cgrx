@@ -140,8 +140,11 @@ check remains available for alternate Git environments, split indexes,
 worktrees with `.gitmodules` and unavailable temporary storage. No Git
 configuration changes are needed.
 On repeated checks CGRX reuses the expanded TypeScript import paths for
-up to 131,072 candidates with at most 16 MiB of path text. It checks files, missing paths, parent directories
-and configuration again on disk. A newly created
+up to 131,072 candidates with at most 16 MiB of path text. It checks files,
+parent directories and configuration again on disk. An unchanged directory
+can confirm several missing names at once. For files used only to resolve
+imports, matching file identity, size, timestamps and indexed hash avoid
+repeated reads. A newly created
 ignored module can affect resolution without becoming a searchable source
 until Git reports it as tracked or untracked.
 
