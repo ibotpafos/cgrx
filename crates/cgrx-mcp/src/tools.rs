@@ -2,6 +2,8 @@ mod arguments;
 mod memory_validation;
 mod response;
 mod schema;
+mod task_context;
+pub use task_context::bound_task_context;
 
 use arguments::*;
 pub use memory_validation::validate_memory_arguments;
@@ -104,6 +106,16 @@ pub trait ToolBackend: Send + Sync {
     }
     fn snapshot(&self) -> &RepoSnapshot;
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError>;
+    fn prepare_task_context(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "repository graph required",
+        ))
+    }
     fn expand(&mut self, handle: &str, budget: u32) -> Result<Value, BackendError>;
     fn status(&mut self, paths_or_scope: Value) -> Result<Value, BackendError>;
     fn search_graph(
@@ -875,6 +887,7 @@ impl Server {
                 )
             }
             "orient" => self.orient(from_value(call.arguments)?)?,
+            "prepare_task_context" => self.prepare_task_context(from_value(call.arguments)?)?,
             "ingest_runtime_evidence" => {
                 self.ingest_runtime_evidence(from_value(call.arguments)?)?
             }

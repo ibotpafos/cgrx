@@ -94,6 +94,22 @@ try {
    }
    await invoke('memory_record_batch',{records:Array(17).fill(batchRecord)},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('memory_recall',{query:'Contract test fixture',limit:5});
+   const task='alpha Contract test fixture decision';
+   const ctx=(await invoke('prepare_task_context',{task})).text;
+   assert.equal(ctx.definitions[0].symbol,'alpha');
+   assert.match(ctx.definitions[0].source,/x \+ 1/);
+   assert.ok(ctx.callers.some(row=>row.symbol==='caller'),JSON.stringify(ctx.callers));
+   assert.ok(ctx.memory.some(row=>row.id===id));
+   assert.equal(ctx.truncated,true);
+   const tight=await invoke('prepare_task_context',{task,budget:512});
+   assert.deepEqual(tight.text,tight.raw);
+   assert.equal(tight.text.definitions[0].symbol,'alpha');
+   assert.equal(tight.text.truncated,true);
+   const narrow=(await invoke('prepare_task_context',{task,paths:['missing/**'],include_memory:false})).text;
+   assert.deepEqual(narrow.definitions,[]);
+   assert.deepEqual(narrow.memory,[]);
+   await invoke('prepare_task_context',{task:'   '},e=>e.data?.code==='cgrx.invalid_arguments');
+   await invoke('prepare_task_context',{task,budget:1},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('memory_update',{id,expected_version:1,reason:'contract update',record:{...record,fact:'Updated contract fixture decision'}});
    await invoke('memory_forget',{id,expected_version:2});
    fs.writeFileSync(path.join(repo,'service.ts'),before.replace('https://example.invalid/api','configured-at-runtime'));

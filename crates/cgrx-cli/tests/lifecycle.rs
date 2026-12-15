@@ -845,6 +845,61 @@ fn graph_request_wakes_quality_before_next_idle_poll() {
 }
 
 #[test]
+fn task_context_returns_dependencies_tests_and_live_code_in_one_call() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    let source =
+        "fn helper() {}\nfn original_target() { helper(); }\nfn caller() { original_target(); }\n";
+    fs::write(root.join("main.rs"), source).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/check.rs"),
+        "fn test_original_target() { original_target(); }",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let mut ask = |budget| {
+        let response = mcp.request("tools/call",json!({"name":"prepare_task_context",
+            "arguments":{"repo":root,"task":"inspect original_target","include_memory":false,"budget":budget}}));
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"]["structuredContent"].clone()
+    };
+    let first = ask(2000);
+    assert_eq!(first["definitions"][0]["symbol"], "original_target");
+    assert_eq!(first["dependencies"][0]["symbol"], "helper");
+    assert_eq!(first["callers"][0]["symbol"], "caller");
+    assert!(
+        first["callers"][0]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("original_target()")
+    );
+    assert_eq!(first["tests"][0]["symbol"], "test_original_target");
+    assert_eq!(first["memory_status"], "disabled");
+    fs::write(
+        root.join("main.rs"),
+        source.replace("helper();", &"let x = 1; ".repeat(500)),
+    )
+    .unwrap();
+    let next = ask(512);
+    assert_ne!(first["snapshot"], next["snapshot"]);
+    assert_eq!(next["truncated"], true);
+    assert!(
+        next["definitions"][0]["source"]
+            .as_str()
+            .unwrap()
+            .contains("let x")
+    );
+    assert!(next["dependencies"].as_array().unwrap().is_empty());
+    assert!(
+        cgrx_capsule::Tokenizer::o200k_base()
+            .unwrap()
+            .count(&next.to_string())
+            <= 512
+    );
+}
+
+#[test]
 fn status_preserves_full_counts_and_scoped_samples_across_refreshes() {
     let repo = Fixture::new();
     let root = repo.path();

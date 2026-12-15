@@ -512,6 +512,13 @@ impl ToolBackend for RuntimeMcpBackend {
         }
     }
 
+    fn prepare_task_context(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .prepare_task_context(task, scope)
+            .map_err(runtime_backend_error)
+    }
+
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError> {
         self.refresh()?;
         let budget = query.token_budget;

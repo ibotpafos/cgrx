@@ -156,6 +156,23 @@ remains an explicit coverage gap; the bounded prefix follows filesystem order.
 See [installation](docs/installation.md) for OpenCode, binary installation,
 updates, uninstalling and troubleshooting.
 
+For a first pass on a task, call `prepare_task_context` in the standard or full
+toolset. For example, in multi-repo mode use
+`{"repo":"/absolute/repo","task":"Change parse_header","paths":["src/**","tests/**"]}`.
+Omit `repo` in single-repo mode. Include symbol names for precise matches.
+Optional `paths` restrict graph results (up to 32 patterns). Leave them out
+to include callers and tests anywhere in the repository.
+
+One graph refresh provides up to three definitions with source, direct callers,
+dependencies and linked tests. A row's `definition` indexes `definitions` from
+zero. Incoming links include a code excerpt when available. `test_hints` are
+name matches only. No tests are run. In parallel the server recalls up to three
+project memories, independent of path filters. Set `include_memory:false` to skip
+recall. If recall fails, `memory_status` is `unavailable` and code still returns.
+The context payload defaults to 2,000 tokens (`budget` range 512–8,000)
+including routing metadata. Look for `truncated` and individual `partial` flags
+and use `get_code_snippet` for more source.
+
 The MCP server defaults to `token-efficient`, which returns the compact result
 as both text and `structuredContent` for client compatibility. Use
 `--response-profile structured-only` for clients that read `structuredContent`
@@ -380,6 +397,7 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | get_code_snippet | Read one definition or a batch, or preview a multi-file patch |
 | check_index_coverage | Recorded gaps for paths/scopes |
 | orient | Budgeted task context |
+| prepare_task_context | Definitions, callers, dependencies, tests and project memory in one call |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
 | memory_record_batch | Record 1–16 independent notes in one scope with ordered result statuses |

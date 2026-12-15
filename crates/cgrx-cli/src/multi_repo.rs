@@ -686,7 +686,26 @@ impl Router {
             }
         };
         self.model_releases += u64::from(released);
-        decorate_response(&mut response, &root, &entry.repo_id, Some(entry));
+        if name == "prepare_task_context"
+            && let Some(result) = response.get_mut("result")
+            && let Some(packet) = result.get_mut("structuredContent")
+        {
+            decorate(packet, &root, &entry.repo_id, Some(entry));
+            let budget = request.params["arguments"]["budget"]
+                .as_u64()
+                .and_then(|b| u32::try_from(b).ok());
+            cgrx_mcp::bound_task_context(packet, budget)?;
+            let text = packet.to_string();
+            if let Some(item) = result["content"]
+                .as_array_mut()
+                .and_then(|items| items.first_mut())
+                && item["type"] == "text"
+            {
+                item["text"] = json!(text);
+            }
+        } else {
+            decorate_response(&mut response, &root, &entry.repo_id, Some(entry));
+        }
         Ok(response)
     }
 

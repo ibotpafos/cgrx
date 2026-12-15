@@ -94,6 +94,14 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
             json!({"repo":root,"query":"graph_survives","limit":5}),
         ),
         ("memory_recall", json!({"repo":root})),
+        (
+            "prepare_task_context",
+            if multi {
+                json!({"repo":root,"task":"graph_survives"})
+            } else {
+                json!({"task":"graph_survives"})
+            },
+        ),
     ];
     let mut input = child.stdin.take().unwrap();
     for (id, (name, arguments)) in requests.into_iter().enumerate() {
@@ -107,7 +115,11 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(responses.len(), 3, "{stdout}");
+    assert_eq!(responses.len(), 4, "{stdout}");
+    let packet = &responses[3]["result"]["structuredContent"];
+    assert_eq!(packet["memory_status"], "unavailable", "{packet}");
+    assert_eq!(packet["definitions"][0]["symbol"], "graph_survives");
+    assert_eq!(packet["memory"], json!([]));
     for index in [0, 2] {
         let error = &responses[index]["error"];
         assert_eq!(error["data"]["code"], "cgrx.memory_unavailable", "{error}");

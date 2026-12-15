@@ -30,6 +30,7 @@ mod stored_text;
 mod swift_compiler;
 mod swift_resolution;
 mod target_types;
+mod task_context;
 #[cfg(test)]
 mod tests;
 mod ts_config;
