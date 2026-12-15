@@ -117,6 +117,17 @@ pub trait ToolBackend: Send + Sync {
     }
     fn snapshot(&self) -> &RepoSnapshot;
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError>;
+    fn edit_evidence(
+        &mut self,
+        _input: &str,
+        _scope: &cgrx_core::Scope,
+        _diagnose: bool,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "local repository required",
+        ))
+    }
     fn prepare_task_context(
         &mut self,
         _task: &str,
@@ -949,8 +960,10 @@ impl Server {
                 )
             }
             "orient" => self.orient(from_value(call.arguments)?)?,
-            "prepare_task_context" => self.task_packet(from_value(call.arguments)?, false)?,
-            "prepare_change_plan" => self.task_packet(from_value(call.arguments)?, true)?,
+            name @ ("prepare_task_context" | "prepare_change_plan" | "prepare_edit_bundle") => {
+                self.task_packet(from_value(call.arguments)?, name)?
+            }
+            "diagnose_failure" => self.diagnose(from_value(call.arguments)?)?,
             "ingest_runtime_evidence" => {
                 self.ingest_runtime_evidence(from_value(call.arguments)?)?
             }

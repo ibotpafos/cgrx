@@ -122,6 +122,8 @@ impl Toolset {
                 "orient",
                 "prepare_task_context",
                 "prepare_change_plan",
+                "prepare_edit_bundle",
+                "diagnose_failure",
                 "analyze_change_impact",
                 "validate_change",
                 "papr_search_calls",
@@ -146,6 +148,8 @@ impl Toolset {
                 "orient",
                 "prepare_task_context",
                 "prepare_change_plan",
+                "prepare_edit_bundle",
+                "diagnose_failure",
                 "analyze_change_impact",
                 "validate_change",
                 "papr_search_calls",
@@ -291,7 +295,9 @@ mod tests {
         assert!(names.contains(&"prepare_change_plan"));
         assert!(names.contains(&"analyze_change_impact"));
         assert!(names.contains(&"validate_change"));
-        assert_eq!(names.len(), 22);
+        assert!(names.contains(&"prepare_edit_bundle"));
+        assert!(names.contains(&"diagnose_failure"));
+        assert_eq!(names.len(), 24);
     }
 
     #[test]
@@ -308,7 +314,7 @@ mod tests {
         assert!(!names.contains(&"detect_dead_code"));
         assert!(!names.contains(&"prepare_candidate_patch"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 31);
+        assert_eq!(names.len(), 33);
     }
 
     #[test]

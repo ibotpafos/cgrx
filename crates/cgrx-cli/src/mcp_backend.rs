@@ -547,6 +547,21 @@ impl ToolBackend for RuntimeMcpBackend {
         }
     }
 
+    fn edit_evidence(
+        &mut self,
+        input: &str,
+        scope: &Scope,
+        diagnose: bool,
+    ) -> Result<Value, BackendError> {
+        self.refresh()?;
+        let root = self.watch_root.as_deref().ok_or_else(|| {
+            BackendError::new("cgrx.context_unavailable", "local repository required")
+        })?;
+        self.runtime
+            .edit_evidence(root, input, scope, diagnose)
+            .map_err(runtime_backend_error)
+    }
+
     fn prepare_change_plan(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
         self.refresh()?;
         self.runtime

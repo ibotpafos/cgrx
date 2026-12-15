@@ -6,10 +6,18 @@ use cgrx_core::Scope;
 use cgrx_retrieval::identifier_tokens;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+mod edit;
 mod plan;
 
 pub(super) const MAX_ROOTS: usize = 3;
 const MAX_ROWS: usize = 6;
+
+enum Packet<'a> {
+    Context,
+    Plan,
+    Edit,
+    Failure(&'a str, usize, usize),
+}
 
 impl Runtime {
     pub fn refresh_task_vectors(&self) {
@@ -25,15 +33,20 @@ impl Runtime {
         task: &str,
         scope: &Scope,
     ) -> Result<Value, RuntimeError> {
-        self.mcp_packet(task, scope, false)
+        self.mcp_packet(task, scope, Packet::Context)
     }
 
     pub fn prepare_change_plan(&self, task: &str, scope: &Scope) -> Result<Value, RuntimeError> {
-        self.mcp_packet(task, scope, true)
+        self.mcp_packet(task, scope, Packet::Plan)
     }
 
-    fn mcp_packet(&self, task: &str, scope: &Scope, planning: bool) -> Result<Value, RuntimeError> {
-        let mut result = self.collect_task(task, scope, planning)?;
+    fn mcp_packet(
+        &self,
+        task: &str,
+        scope: &Scope,
+        kind: Packet<'_>,
+    ) -> Result<Value, RuntimeError> {
+        let mut result = self.collect_task(task, scope, kind)?;
         if result["semantic"] == "e5" {
             self.stored
                 .functions
@@ -44,24 +57,38 @@ impl Runtime {
     }
 
     pub fn prepare_task_context(&self, task: &str, scope: &Scope) -> Result<Value, RuntimeError> {
-        self.collect_task(task, scope, false)
+        self.collect_task(task, scope, Packet::Context)
     }
 
     fn collect_task(
         &self,
         task: &str,
         scope: &Scope,
-        planning: bool,
+        kind: Packet<'_>,
     ) -> Result<Value, RuntimeError> {
+        let planning = matches!(kind, Packet::Plan);
+        let editing = matches!(kind, Packet::Edit | Packet::Failure(..));
+        let diagnostic = matches!(kind, Packet::Failure(..));
         let stored = &*self.stored;
         let mut query = ScopedQuery::for_task(stored, scope, path_in_scope);
         let documents = query.syntax_documents(stored);
         let pool = super::extraction::worker_pool()?;
-        let mut roots = query.matching_symbols(stored, task.trim(), None);
+        let mut roots = if let Packet::Failure(path, start, end) = kind {
+            let mut matching: Vec<_> = documents
+                .iter()
+                .copied()
+                .filter(|d| d.path.as_str() == path && d.body_start < end && d.body_end > start)
+                .collect();
+            matching.sort_by_key(|d| d.search_text.len());
+            matching.truncate(1);
+            matching
+        } else {
+            query.matching_symbols(stored, task.trim(), None)
+        };
         let mut semantic = "exact";
         // Explicit compound identifiers anchor a request. Ordinary words
         // in prose compete on combined evidence instead of ending the search.
-        if roots.is_empty() {
+        if !diagnostic && roots.is_empty() {
             let names: BTreeSet<_> = task
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .filter(|s| s.contains('_') || identifier_tokens(s).len() > 1)
@@ -70,7 +97,7 @@ impl Runtime {
                 roots.extend(query.matching_symbols(stored, name, None));
             }
         }
-        if roots.is_empty() {
+        if !diagnostic && roots.is_empty() {
             let index = self
                 .stored
                 .task_terms
@@ -120,7 +147,7 @@ impl Runtime {
                     json!({
                         "symbol":doc.qualified_name, "path":doc.path,
                         "symbol_ref":self.symbol_reference(doc), "source":source,
-                        "partial":source.len()<code.len(), "start":doc.span_start
+                        "partial":source.len()<code.len(), "start":if editing {doc.body_start}else{doc.span_start}
                     })
                 })
                 .collect::<Vec<_>>()

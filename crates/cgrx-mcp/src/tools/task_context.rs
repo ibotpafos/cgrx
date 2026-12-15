@@ -53,16 +53,39 @@ fn recall(store: &MemoryStore, task: &str) -> std::io::Result<(Vec<Value>, bool)
     Ok((rows, result.truncated))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Failure {
+    log: String,
+    budget: Option<u32>,
+    include_memory: Option<bool>,
+}
+
 impl Server {
+    pub(super) fn diagnose(&mut self, args: Failure) -> Result<Value, JsonRpcError> {
+        self.task_packet(
+            Arguments {
+                task: args.log,
+                paths: vec![],
+                budget: args.budget,
+                include_memory: args.include_memory,
+            },
+            "diagnose_failure",
+        )
+    }
     pub(super) fn task_packet(
         &mut self,
         args: Arguments,
-        plan: bool,
+        name: &str,
     ) -> Result<Value, JsonRpcError> {
         let budget = args.budget.unwrap_or(DEFAULT_BUDGET);
         let task = args.task.trim();
+        let diagnose = name == "diagnose_failure";
+        if diagnose && (task.is_empty() || args.task.chars().count() > 65536) {
+            return Err(invalid("log requires 1..65536 characters"));
+        }
         if task.is_empty()
-            || args.task.chars().count() > 1024
+            || (!diagnose && args.task.chars().count() > 1024)
             || !(512..=8000).contains(&budget)
             || args.paths.len() > 32
             || args
@@ -93,22 +116,33 @@ impl Server {
         let enabled = args.include_memory.unwrap_or(true);
         let store = self.memory.as_ref().filter(|_| enabled);
         let (graph, memory) = std::thread::scope(|s| {
-            let job = store.and_then(|m| {
+            let job = store.filter(|_| !diagnose).and_then(|m| {
                 std::thread::Builder::new()
                     .spawn_scoped(s, move || recall(m, task))
                     .ok()
             });
-            let graph = if plan {
-                backend.prepare_change_plan(task, &scope)
-            } else {
-                backend.prepare_task_context(task, &scope)
+            let graph = match name {
+                "prepare_change_plan" => backend.prepare_change_plan(task, &scope),
+                "prepare_task_context" => backend.prepare_task_context(task, &scope),
+                _ => backend.edit_evidence(task, &scope, diagnose),
             };
-            let memory = job.and_then(|j| j.join().ok()).and_then(Result::ok);
+            // Only indexed identifiers may reach memory, never log contents.
+            let memory = if diagnose {
+                graph
+                    .as_ref()
+                    .ok()
+                    .and_then(|g| g["definitions"][0]["symbol"].as_str())
+                    .and_then(|symbol| recall(store?, symbol).ok())
+            } else {
+                job.and_then(|j| j.join().ok()).and_then(Result::ok)
+            };
             (graph, memory)
         });
         let mut value = graph.map_err(backend_error)?;
         value["memory_status"] = json!(if !enabled {
             "disabled"
+        } else if diagnose && value["definitions"][0].is_null() {
+            "skipped"
         } else if memory.is_some() {
             "ok"
         } else {
@@ -137,6 +171,17 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
         return bound_plan(value, fits);
     }
     // Reduce oversized sources together before discarding related evidence.
+    for key in ["examples", "declarations"] {
+        let mut removed = false;
+        if let Some(defs) = value["definitions"].as_array_mut() {
+            for def in defs {
+                removed |= def.as_object_mut().unwrap().remove(key).is_some();
+            }
+        }
+        if removed && fits(value) {
+            return Ok(());
+        }
+    }
     for limit in [1024, 384, 128] {
         let mut changed = false;
         if let Some(defs) = value["definitions"].as_array_mut() {
@@ -145,6 +190,9 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
                     && let Some((end, _)) = code.char_indices().nth(limit)
                 {
                     def["source"] = json!(&code[..end]);
+                    if def["verified"] == true {
+                        def["end"] = json!(def["start"].as_u64().unwrap() + end as u64);
+                    }
                     def["partial"] = json!(true);
                     changed = true;
                 }

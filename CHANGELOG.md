@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use `prepare_edit_bundle` to inspect verified source ranges before edits
+  and `diagnose_failure` to locate compiler errors or stack frames in source.
+  Both are available in standard and full MCP after a server restart.
+
 - Refresh existing TypeScript and TSX files incrementally after the initial
   worktree rebuild. Unaffected TypeScript relations stay available across
   edits. Changes to resolution inputs still trigger full reconstruction.

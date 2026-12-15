@@ -166,6 +166,25 @@ remains an explicit coverage gap; the bounded prefix follows filesystem order.
 See [installation](docs/installation.md) for OpenCode, binary installation,
 updates, uninstalling and troubleshooting.
 
+For read-only editing context in standard or full MCP, call
+`prepare_edit_bundle` with `{"task":"refreshSession"}`. Optional `paths`
+restrict graph results. Each verified definition includes a one-based line,
+the file's BLAKE3 digest and a half-open UTF-8 byte range matching the
+returned source. Recheck the digest before patching. A partial definition
+only covers the displayed prefix. Skip unverified ranges. Declarations and
+nearby examples are file-local hints, not resolved dependencies.
+
+For a compiler error or stack trace, call `diagnose_failure` with
+`{"log":"src/session.ts(14,3): error TS2322"}`. Supply sanitized logs up to
+65,536 characters. The first indexed location in `path:line` or
+`path(line,column)` format anchors the search. Use repository-relative or
+absolute paths without spaces. A hint is a hypothesis. A changed file
+does not establish causality. An unresolved location returns no definitions.
+Only the selected symbol is used for project memory lookup.
+
+Both tools take `budget` (512–8000 tokens, default 2000) and
+`include_memory` (default true). Supply `repo` in multi-repository mode.
+
 For an ordered change plan in the standard or full toolset, call
 `prepare_change_plan` with the same arguments as `prepare_task_context`.
 For example, try `{"task":"Handle expired sessions in refreshSession","paths":["src/**","tests/**"]}`.
@@ -497,6 +516,8 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | orient | Budgeted task context |
 | prepare_task_context | Definitions, callers, dependencies, tests and project memory in one call |
 | prepare_change_plan | Ranked change candidates and ordered review, edit and test steps |
+| prepare_edit_bundle | Verified source ranges, declarations, callers and tests |
+| diagnose_failure | Map sanitized log locations to source, local changes and related symbols |
 | analyze_change_impact | Changed definitions, consumer review, retained calls and test suggestions |
 | validate_change | [Preview or run local tests, lint and type checks](#validate-a-change) |
 | expand | Follow-up context using a returned handle |
