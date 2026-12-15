@@ -682,6 +682,8 @@ Call `validate_change` with `{}` to preview selected files or
 `{"base":"HEAD~1","run":true}` to include the last commit and run checks.
 The default base is HEAD. In multi-repo mode also supply `repo`.
 The server uses the same evidence as `analyze_change_impact` with limit 50.
+Git determines which paths belong to the diff. Ignored TypeScript resolution
+inputs can still invalidate graph evidence without becoming suggested edits.
 
 Execution is opt-in. Set the server environment variable `CGRX_VALIDATION`
 to a JSON object keyed by canonical absolute Git worktree root. For example,
@@ -713,6 +715,26 @@ paths to `lint`, relative to `cwd`. The type check receives no extra arguments.
 Empty file selections skip the corresponding check. Each result includes
 status and, for completed commands, timing, exit code and a short diagnostic
 on failure. A passing command only establishes a zero exit code.
+
+For repeated local checks use `{"run":true,"incremental":true}` from the
+first request. The worktree backend remembers the last successful invocation
+of each check until eviction or restart. A hit returns `cached: true` and
+`elapsed_ms: 0`. If every result is reused, `executed` is false. Coverage
+warnings still apply. Requests without `incremental` always run fresh.
+
+By default a changed graph snapshot, base, command, selected file list or
+Git-visible input invalidates reuse. The server hashes staged and unstaged
+working contents plus untracked files. Unsupported inputs such as changed
+symlinks, Git errors or more than 64 MiB of changed data disable reuse.
+Force a fresh run after external changes such as dependencies installed in
+ignored directories, environment changes or updates to external services.
+
+For independent checks the server operator can add
+`"independent_files":{"typecheck":["clients/web/tests/example.test.ts"]}`
+inside the worktree configuration. Use exact repository-relative filenames
+only when the check cannot depend on those files, even transitively. Such
+checks use Git-visible content instead of the full graph digest. Files passed
+directly to the command always participate. MCP callers cannot set exclusions.
 
 Without a matching configuration the result is `unconfigured`. A changed
 graph snapshot during execution produces `stale`. Nonzero exits produce

@@ -872,6 +872,21 @@ impl Runtime {
     }
 
     #[must_use]
+    pub fn git_changed_paths(&self) -> Vec<String> {
+        // Keep filesystem-only TypeScript probes in the snapshot digest, but
+        // expose only Git edits (including expanded untracked directories).
+        self.changed_paths
+            .iter()
+            .filter(|path| {
+                self.untracked_scan_cache
+                    .as_ref()
+                    .is_none_or(|scan| scan.expanded.contains(*path))
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
     pub fn pin_graph(&self) -> GraphSnapshot {
         GraphSnapshot {
             stored: Arc::clone(&self.stored.graph),

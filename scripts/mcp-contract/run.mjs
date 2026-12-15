@@ -68,6 +68,8 @@ try {
    assert.equal((await invoke('validate_change',{})).text.status,'unconfigured');
    await invoke('validate_change',{command:'anything'},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('validate_change',{run:'yes'},e=>e.data?.code==='cgrx.invalid_arguments');
+   await invoke('validate_change',{incremental:'yes'},e=>e.data?.code==='cgrx.invalid_arguments');
+   assert.equal((await invoke('validate_change',{incremental:true})).text.executed,false);
    await invoke('analyze_change_impact',{limit:0},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('analyze_change_impact',{base:'--help'},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('analyze_change_impact',{runs:[]},e=>e.data?.code==='cgrx.invalid_arguments');

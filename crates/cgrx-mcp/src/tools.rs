@@ -92,7 +92,12 @@ pub trait ToolBackend: Send + Sync {
             "runtime evidence import requires a managed repository backend",
         ))
     }
-    fn validate_change(&mut self, _base: Option<&str>, _run: bool) -> Result<Value, BackendError> {
+    fn validate_change(
+        &mut self,
+        _base: Option<&str>,
+        _run: bool,
+        _incremental: bool,
+    ) -> Result<Value, BackendError> {
         Err(BackendError::new(
             "cgrx.risk_scan_unavailable",
             "validation requires a managed repository",
@@ -728,26 +733,30 @@ impl Server {
             "scan_risks" | "analyze_change_impact" | "validate_change" => {
                 let validate = call.name == "validate_change";
                 let mut arguments = call.arguments;
-                let run = if validate {
-                    if arguments
-                        .as_object()
-                        .is_some_and(|o| o.keys().any(|k| k != "base" && k != "run"))
-                    {
-                        return Err(JsonRpcError::typed(
-                            -32602,
-                            "cgrx.invalid_arguments",
-                            "expected base and run only",
-                        ));
+                let mut flag = |name: &str| -> Result<bool, JsonRpcError> {
+                    if !validate {
+                        return Ok(false);
                     }
                     arguments
                         .as_object_mut()
-                        .and_then(|o| o.remove("run"))
+                        .and_then(|o| o.remove(name))
                         .map(from_value::<bool>)
-                        .transpose()?
-                        .unwrap_or(false)
-                } else {
-                    false
+                        .transpose()
+                        .map(|value| value.unwrap_or(false))
                 };
+                let run = flag("run")?;
+                let incremental = flag("incremental")?;
+                if validate
+                    && arguments
+                        .as_object()
+                        .is_some_and(|o| o.keys().any(|k| k != "base"))
+                {
+                    return Err(JsonRpcError::typed(
+                        -32602,
+                        "cgrx.invalid_arguments",
+                        "expected base, run and incremental only",
+                    ));
+                }
                 let impact = call.name == "analyze_change_impact";
                 if impact && (arguments.get("runs").is_some() || arguments.get("mode").is_some()) {
                     return Err(JsonRpcError::typed(
@@ -799,7 +808,7 @@ impl Server {
                     )
                 })?;
                 if validate {
-                    backend.validate_change(args.base.as_deref(), run)
+                    backend.validate_change(args.base.as_deref(), run, incremental)
                 } else {
                     backend.scan_risks(
                         if impact { "impact" } else { mode },

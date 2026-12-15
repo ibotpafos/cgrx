@@ -52,7 +52,7 @@ pub(super) fn model_visible_schema() -> Value {
     let mut tools = json!([
         {"name":"prepare_task_context","inputSchema":task_schema},
         {"name":"prepare_change_plan","inputSchema":task_schema},
-        {"name":"validate_change","inputSchema":{"type":"object","additionalProperties":false,"properties":{"run":{"type":"boolean","default":false}}}},
+        {"name":"validate_change","inputSchema":{"type":"object","additionalProperties":false,"properties":{"run":{"type":"boolean","default":false},"incremental":{"type":"boolean","default":false}}}},
         {"name":"analyze_change_impact","inputSchema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
         {"name":"scan_risks","inputSchema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["changes"],"default":"changes"},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"runs":test_runs.clone()}}},
         {"name":"check_change_gates","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_warning_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_blocked_missions":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_unverified_impacts":{"type":"integer","minimum":0,"maximum":10000,"default":0},"runs":test_runs}}},
@@ -185,7 +185,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "validate_change" => (
             "Validate change",
-            "Preview tests, lint and types. run=true executes trusted local checks with server permissions. Inspect coverage gaps.",
+            "Preview tests, lint and types. run=true executes trusted checks with server permissions. incremental=true reuses successes for unchanged inputs. Inspect coverage gaps.",
         ),
         "analyze_change_impact" => (
             "Analyze change impact",

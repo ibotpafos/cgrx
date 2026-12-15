@@ -22,6 +22,7 @@ pub(super) struct RuntimeMcpBackend {
     quality_worker: Option<cgrx_cli::QualityWorker>,
     quality_refresh_due: Option<Instant>,
     risk_baseline: Option<cgrx_cli::RiskBaseline>,
+    validation_cache: validation::Cache,
     runtime: Runtime,
     watch_root: Option<PathBuf>,
     managed_state: Option<PathBuf>,
@@ -108,6 +109,7 @@ impl RuntimeMcpBackend {
             orient_preparation_order: VecDeque::new(),
             next_handle_cursor: 0,
             risk_baseline: None,
+            validation_cache: Default::default(),
         }
     }
 
@@ -137,6 +139,7 @@ impl RuntimeMcpBackend {
             orient_preparation_order: VecDeque::new(),
             next_handle_cursor: 0,
             risk_baseline: None,
+            validation_cache: Default::default(),
         }
     }
 
@@ -427,15 +430,24 @@ impl ToolBackend for RuntimeMcpBackend {
             .map_err(|error| BackendError::new("cgrx.runtime_evidence", error.to_string()))
     }
 
-    fn validate_change(&mut self, base: Option<&str>, run: bool) -> Result<Value, BackendError> {
+    fn validate_change(
+        &mut self,
+        base: Option<&str>,
+        run: bool,
+        incremental: bool,
+    ) -> Result<Value, BackendError> {
         let impact = self.scan_risks("impact", 50, None, base)?;
         let root = self.watch_root.as_ref().expect("managed risk scan");
-        let mut report = validation::validate(root, &impact, run)?;
+        let mut next = std::mem::take(&mut self.validation_cache);
+        let mut report = validation::validate(root, &impact, run, incremental, &mut next)?;
         if report["executed"] == true {
             self.refresh()?;
             if json!(self.runtime.snapshot()) != impact["snapshot"] {
                 report["status"] = json!("stale");
             }
+        }
+        if report["status"] != "stale" {
+            self.validation_cache = next;
         }
         Ok(report)
     }
@@ -1070,7 +1082,7 @@ impl ToolBackend for RuntimeMcpBackend {
             "similarity_index":self.runtime.similarity_index_status(),
             "swift_compiler":self.runtime.swift_compiler_status(),
             "freshness":if self.watch_root.is_some() { "WATCHED" } else { "PINNED" },
-            "changed_paths":self.runtime.changed_paths(),
+            "changed_paths":self.runtime.git_changed_paths(),
             "coverage":bounded_coverage,
             "coverage_summary":coverage_summary,
             "coverage_gap_count":coverage_gap_count,

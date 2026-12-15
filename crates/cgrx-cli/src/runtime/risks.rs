@@ -185,7 +185,7 @@ impl Runtime {
                 "limit must be 1..50",
             ));
         }
-        let changed = changed_paths(&baseline.path_hashes, &self.stored.path_hashes);
+        let mut changed = changed_paths(&baseline.path_hashes, &self.stored.path_hashes);
         let config = RuntimeConfig::default();
         let mut partial_reason: Option<String> = baseline.partial_reason.clone();
         let mut gaps = BTreeSet::<(String, String)>::new();
@@ -229,6 +229,18 @@ impl Runtime {
                     .map(|path| String::from_utf8_lossy(path).into_owned()),
             );
         }
+        // Hash deltas also contain ignored resolution inputs and synthetic
+        // blockers. Only Git can establish membership in the selected diff.
+        changed.retain(|path| {
+            worktree_paths.contains(path)
+                // Preserve stale-source diagnostics if an edit was reverted
+                // on disk between refresh and proof verification.
+                || (baseline.revision() == self.base_snapshot.repo_revision
+                    && self.untracked_scan_cache.as_ref().is_some_and(|s| s.expanded.contains(path)))
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| worktree_paths.contains(&path[..=i]))
+        });
         let unindexed_changed_paths: Vec<_> = worktree_paths
             .difference(&changed)
             .filter(|path| {

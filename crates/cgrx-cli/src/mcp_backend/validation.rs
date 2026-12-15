@@ -12,12 +12,121 @@ struct Config {
     lint: Option<Vec<String>>,
     typecheck: Option<Vec<String>>,
     timeout_seconds: Option<u64>,
+    #[serde(default)]
+    independent_files: BTreeMap<String, Vec<PathBuf>>,
+}
+
+// One last successful invocation per check, owned by this worktree backend.
+pub(super) type Cache = BTreeMap<&'static str, blake3::Hash>;
+
+// HEAD identifies committed inputs. Hash actual unstaged, staged and untracked
+// contents, including configuration files outside the language graph.
+fn changes(root: &Path) -> Option<BTreeMap<String, blake3::Hash>> {
+    let mut paths = BTreeSet::new();
+    for args in [
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+            "--",
+        ][..],
+        &["ls-files", "--others", "--exclude-standard", "-z", "--"][..],
+    ] {
+        let output = Command::new(cgrx_cli::git_executable())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        for path in std::str::from_utf8(&output.stdout)
+            .ok()?
+            .split_terminator('\0')
+        {
+            paths.insert(path.to_owned());
+        }
+    }
+    let mut remaining = 64 * 1024 * 1024u64;
+    let mut result = BTreeMap::new();
+    for path in paths {
+        let full = root.join(&path);
+        let mut h = blake3::Hasher::new();
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.is_file() && full.canonicalize().ok()? == full => {
+                remaining = remaining.checked_sub(m.len())?;
+                h.update(b"file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    h.update(&m.permissions().mode().to_le_bytes());
+                }
+                if io::copy(&mut fs::File::open(full).ok()?.take(m.len() + 1), &mut h).ok()?
+                    != m.len()
+                {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                h.update(b"deleted");
+            }
+            _ => return None,
+        }
+        result.insert(path, h.finalize());
+    }
+    Some(result)
+}
+
+fn key(
+    impact: &Value,
+    raw: &str,
+    argv: &[String],
+    files: &BTreeMap<String, blake3::Hash>,
+    independent: Option<&Vec<PathBuf>>,
+    cwd: &Path,
+) -> Option<blake3::Hash> {
+    let mut h = blake3::Hasher::new();
+    let program = fs::metadata(&argv[0]).ok()?;
+    h.update(
+        &serde_json::to_vec(&(
+            raw,
+            argv,
+            program.len(),
+            program.modified().ok()?,
+            &impact["base_revision"],
+            &impact["snapshot"]["repo_revision"],
+        ))
+        .ok()?,
+    );
+    if independent.is_none() {
+        h.update(&serde_json::to_vec(&impact["snapshot"]).ok()?);
+    }
+    for (name, hash) in files {
+        let path = Path::new(name);
+        // Only exact operator declarations may narrow the dependency set.
+        // Never omit files selected as command arguments.
+        if independent.is_some_and(|paths| paths.iter().any(|p| p == path))
+            && !argv
+                .iter()
+                .any(|a| a.starts_with("./") && cwd.join(a).ends_with(path))
+        {
+            continue;
+        }
+        h.update(name.as_bytes())
+            .update(&[0])
+            .update(hash.as_bytes());
+    }
+    Some(h.finalize())
 }
 
 fn invalid() -> BackendError {
     BackendError::new(
         "cgrx.invalid_validation_config",
-        "check CGRX_VALIDATION root, cwd, absolute programs and timeout (1..300 seconds)",
+        "check CGRX_VALIDATION root, cwd, independent_files, absolute programs and timeout (1..300 seconds)",
     )
 }
 
@@ -30,7 +139,13 @@ fn selected(cwd: &Path, root: &Path, path: &str) -> Option<String> {
     Some(format!("./{}", rel.to_str()?))
 }
 
-pub(super) fn validate(root: &Path, impact: &Value, run: bool) -> Result<Value, BackendError> {
+pub(super) fn validate(
+    root: &Path,
+    impact: &Value,
+    run: bool,
+    incremental: bool,
+    cache: &mut Cache,
+) -> Result<Value, BackendError> {
     let mut report = json!({"snapshot":impact["snapshot"],"base_revision":impact["base_revision"],
         "partial":impact["partial"],"truncated":impact["truncated"],"coverage_gaps":impact["coverage_gaps"],
         "unindexed_changed_paths":impact["unindexed_changed_paths"],
@@ -43,6 +158,17 @@ pub(super) fn validate(root: &Path, impact: &Value, run: bool) -> Result<Value, 
     let Some(cfg) = configs.remove(root) else {
         return Ok(report);
     };
+    if cfg.independent_files.iter().any(|(name, paths)| {
+        !matches!(name.as_str(), "tests" | "lint" | "typecheck")
+            || paths.is_empty()
+            || paths.iter().any(|p| {
+                p.as_os_str().is_empty()
+                    || p.components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            })
+    }) {
+        return Err(invalid());
+    }
     let cwd = root.join(cfg.cwd).canonicalize().map_err(|_| invalid())?;
     let seconds = cfg.timeout_seconds.unwrap_or(60);
     if !cwd.starts_with(root) || !cwd.is_dir() || !(1..=300).contains(&seconds) {
@@ -110,7 +236,34 @@ pub(super) fn validate(root: &Path, impact: &Value, run: bool) -> Result<Value, 
         report["status"] = json!("planned");
         return Ok(report);
     }
-    report["executed"] = json!(true);
+    let state = incremental.then(|| changes(root)).flatten();
+    let mut keys = Cache::new();
+    jobs.retain(|(name, argv)| {
+        report["checks"][name]["cached"] = json!(false);
+        let Some(k) = state.as_ref().and_then(|files| {
+            key(
+                impact,
+                raw.to_str()?,
+                argv,
+                files,
+                cfg.independent_files.get(*name),
+                &cwd,
+            )
+        }) else {
+            cache.remove(name);
+            return true;
+        };
+        if cache.get(name) == Some(&k) {
+            report["checks"][name]["status"] = json!("passed");
+            report["checks"][name]["cached"] = json!(true);
+            report["checks"][name]["elapsed_ms"] = json!(0);
+            return false;
+        }
+        cache.remove(name);
+        keys.insert(*name, k);
+        true
+    });
+    report["executed"] = json!(!jobs.is_empty());
     let mut failed = false;
     thread::scope(|scope| {
         let handles: Vec<_> = jobs
@@ -128,6 +281,11 @@ pub(super) fn validate(root: &Path, impact: &Value, run: bool) -> Result<Value, 
                 .unwrap_or_else(|_| Err(io::Error::other("validation worker failed")))
                 .unwrap_or_else(|e| json!({"status":"error","diagnostic":e.to_string()}));
             failed |= result["status"] == "failed";
+            if result["status"] == "passed"
+                && let Some(key) = keys.get(name)
+            {
+                cache.insert(name, *key);
+            }
             incomplete |= result["status"] != "passed";
             report["checks"][name]
                 .as_object_mut()
@@ -135,7 +293,9 @@ pub(super) fn validate(root: &Path, impact: &Value, run: bool) -> Result<Value, 
                 .extend(result.as_object().unwrap().clone());
         }
     });
-    report["status"] = json!(if failed {
+    report["status"] = json!(if state.is_some() && state != changes(root) {
+        "stale"
+    } else if failed {
         "failed"
     } else if incomplete {
         "inconclusive"

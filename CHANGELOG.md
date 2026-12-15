@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Use `validate_change` with `run: true` and `incremental: true` to reuse
+  successful checks in the current worktree session. Omit `incremental`
+  for fresh results after external changes.
+- Status and change reports now filter TypeScript resolution probes against
+  Git, avoiding validation plans caused solely by ignored generated files.
+
 - Preview tests and checks with `validate_change` in standard or full MCP.
   To execute them, configure `CGRX_VALIDATION` on a trusted local server and
   request `run: true`. Review failures, skipped checks and coverage gaps.

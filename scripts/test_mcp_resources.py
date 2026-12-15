@@ -373,6 +373,68 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_validate_change_ignored_resolution_candidates(self):
+        (self.a / ".gitignore").write_text("ignored.ts\n")
+        (self.a / "entry.ts").write_text("import { fn } from './ignored'; export function use() { fn() }")
+        for args in [["add", "."], ["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "base"]]:
+            subprocess.run(["git", "-C", str(self.a), *args], check=True)
+        client = self.client("--toolset", "full")
+        before = client.tool("analyze_change_impact", self.a)
+        (self.a / "ignored.ts").write_text("export function fn() {}")
+        impact = client.tool("analyze_change_impact", self.a)
+        self.assertNotEqual(before["snapshot"], impact["snapshot"])
+        self.assertEqual(impact["changed_paths"], [])
+        self.assertEqual(client.tool("status", self.a)["changed_paths"], [])
+        self.assertEqual(client.tool("scan_risks", self.a)["changed_paths"], [])
+        (self.a / "new").mkdir()
+        (self.a / "new/file.ts").write_text("export function fresh() {}")
+        self.assertEqual(client.tool("analyze_change_impact", self.a)["changed_paths"], ["new/file.ts"])
+
+    def test_validate_change_incremental(self):
+        test = self.a / "main.test.ts"
+        test.write_text("export function example() {}")
+        log = self.fixture / "runs"
+        cmd = [sys.executable, "-c", f"open({str(log)!r},'a').write('x')"]
+        config = {"cwd": ".", "tests": cmd, "typecheck": cmd,
+                  "independent_files": {"typecheck": ["main.test.ts"]}}
+        settings = self.a / "settings.json"
+        settings.write_text("{}")
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def run(incremental=True):
+            return client.tool("validate_change", self.a, run=True, incremental=incremental)
+        self.assertTrue(run()["executed"])
+        self.assertFalse(run()["executed"])
+        self.assertEqual(log.read_text(), "xx")
+        test.write_text("export function example() {return 2}")
+        report = run()
+        self.assertTrue(report["checks"]["typecheck"]["cached"])
+        self.assertFalse(report["checks"]["tests"]["cached"])
+        self.assertEqual(log.read_text(), "xxx")
+        settings.write_text('{"a":1}')
+        self.assertTrue(run()["executed"])
+        self.assertEqual(log.read_text(), "xxxxx")
+        self.assertTrue(run(False)["executed"])
+        self.assertEqual(log.read_text(), "xxxxxxx")
+        # An unrelated-looking new source must invalidate by default.
+        run()
+        (self.a / "lib.ts").write_text("export function dep() {}")
+        self.assertFalse(run()["checks"]["typecheck"]["cached"])
+
+    def test_validate_change_never_reuses_failure_or_stale_result(self):
+        (self.a / "main.test.ts").write_text("export function check() {}")
+        # A Git-visible file outside the graph changes while the command runs.
+        config = {"cwd": ".", "tests": [sys.executable, "-c",
+                  "from pathlib import Path; p=Path('env.txt'); "
+                  "p.write_text('a') if not p.exists() else exit(1)"]}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def run():
+            return client.tool("validate_change", self.a, run=True, incremental=True)
+        self.assertEqual(run()["status"], "stale")
+        for _ in range(2):
+            report = run()
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(report["executed"])
+
     def test_validate_change_execution_and_scope(self):
         test = self.a / "main.test.ts"
         test.write_text("export function check() {}")
