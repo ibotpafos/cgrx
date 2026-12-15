@@ -180,10 +180,16 @@ The first successful E5 task starts a background pass over the project's
 non-test syntax definitions with a parenthesis or arrow in their source.
 While it runs, requests keep using the initial candidates. Once ready, searches
 with more than 32 definitions in scope also rank the ten closest indexed
-matches within `paths`. Narrow the paths or name a symbol to disambiguate.
+matches within `paths`. E5 also matches words in multilingual descriptions
+against up to 2,048 frequent English identifier terms from the project.
+Names matching multiple terms receive a ranking boost. For example, try
+`{"task":"Где рассчитывают расстояние до спутника"}` in a project with
+satellite and distance functions. Narrow the paths or name a symbol to
+disambiguate. Project memory still receives your original description.
 
 `vector_index.phase` reports `idle`, `building`, `ready` or `unavailable`.
-Check `ready` and `total` for definition counts, `computed` for new unique
+Check `terms` for the project vocabulary size, `ready` and `total` for
+definition counts, `computed` for new unique function
 summaries, `reused` for definitions served from the previous cache and
 `elapsed_ms` for the duration of a completed pass. A graph change drops old
 node bindings and schedules a fresh pass. Equal summaries share one vector
@@ -191,7 +197,7 @@ even when line numbers change. Summaries use the symbol, filename and selected
 words from the first 480 characters of code. Later edits outside that summary
 can leave the vector unchanged.
 
-After a completed pass, CGRX saves up to 150,000 distinct summaries as
+After a completed pass, CGRX saves up to 150,000 distinct summaries and terms as
 hashes and E5 vectors in `function-vectors-v1.bin` under the repository's
 state directory (normally `.git/cgrx/managed`). Treat this file as private
 project data. It contains no source text or queries. On restart the first

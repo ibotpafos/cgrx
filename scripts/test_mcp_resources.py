@@ -394,6 +394,47 @@ class ResourceTests(unittest.TestCase):
         self.assertNotIn("reset_password", str(updated))
 
     @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_aliases_do_not_double_count(self):
+        source = self.a / "main.rs"
+        common = "".join(f"fn archive_report_{i}() {{}}\n" for i in range(40))
+        source.write_text(common + "fn DocumentViewer() {}\nfn CabinetDashboardViewModel() {}\n"
+                          "fn buildCabinetDashboardViewModel() {}\nfn AdminDashboardView() {}\n")
+        client = self.client(semantic=True)
+        end = time.monotonic() + 30
+        while True:
+            data = client.tool("prepare_task_context", self.a,
+                               task="Где в кабинете рисуют подпись при просмотре документа",
+                               include_memory=False)
+            if data["vector_index"]["phase"] == "ready":
+                break
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+        self.assertEqual(data["definitions"][0]["symbol"], "DocumentViewer")
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_project_terms(self):
+        source = self.a / "main.rs"
+        common = "".join(f"fn archive_report_{i}() {{}}\n" for i in range(40))
+        source.write_text(common + "fn calculate_distance() {}\nfn calculate_speed() {}\n"
+                          "fn satellite_speed() {}\nfn satellite_distance() {}\n")
+        query = "Где рассчитывают расстояние до спутника"
+        for _ in range(2):
+            client = self.client(semantic=True)
+            end = time.monotonic() + 30
+            while True:
+                data = client.tool("prepare_task_context", self.a, task=query, include_memory=False)
+                state = data["vector_index"]
+                if state["phase"] == "ready":
+                    break
+                self.assertEqual(state["phase"], "building")
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.1)
+            self.assertGreater(state["terms"], 0)
+            self.assertEqual(data["definitions"][0]["symbol"], "satellite_distance")
+            self.clients.remove(client)
+            client.close()
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
     def test_semantic_code_background_delta(self):
         source = self.a / "main.rs"
         common = "".join(f"fn draw_square_{i}() {{}}\n" for i in range(40))

@@ -25,6 +25,8 @@ struct State {
     model: Option<blake3::Hash>,
     persisted: bool,
     rows: HashMap<u64, Vector>,
+    terms: Vec<(String, blake3::Hash)>,
+    word_matches: HashMap<blake3::Hash, Option<String>>,
     nearest: HashMap<blake3::Hash, Vec<(usize, f32)>>,
     total: usize,
     reused: usize,
@@ -96,6 +98,7 @@ impl Functions {
         let model_key = cgrx_store::code_model_key();
         let restore = self.lock().model != model_key;
         let mut groups = HashMap::new();
+        let mut frequencies = HashMap::<String, usize>::new();
         for (i, doc) in graph.documents.iter().enumerate() {
             if i % 1024 == 0
                 && (Arc::strong_count(&self.0) == 1 || self.lock().generation != generation)
@@ -109,6 +112,11 @@ impl Functions {
             {
                 continue;
             }
+            for word in cgrx_retrieval::identifier_tokens(&doc.qualified_name) {
+                if (3..=32).contains(&word.len()) && word.bytes().all(|c| c.is_ascii_alphabetic()) {
+                    *frequencies.entry(word).or_default() += 1;
+                }
+            }
             let text = passage(doc);
             let key = blake3::hash(text.as_bytes());
             groups
@@ -118,6 +126,24 @@ impl Functions {
                 .push(doc.node_id);
         }
         drop(graph);
+        // Term passages share the existing model, disk format and batch worker.
+        // Empty ID lists keep vocabulary out of the function counts and results.
+        let mut terms = frequencies
+            .into_iter()
+            .filter(|(_, count)| *count >= 2)
+            .collect::<Vec<_>>();
+        terms.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let terms = terms
+            .into_iter()
+            .take(2048.min(disk::MAX_ROWS.saturating_sub(groups.len())))
+            .map(|(word, _)| {
+                let key = blake3::hash(word.as_bytes());
+                groups
+                    .entry(key)
+                    .or_insert_with(|| (word.clone(), Vec::new()));
+                (word, key)
+            })
+            .collect();
         let loaded = model_key
             .filter(|_| restore)
             .and_then(|key| disk::load(path, key).ok());
@@ -132,6 +158,7 @@ impl Functions {
                 s.persisted = loaded.is_some();
                 s.cache = loaded.unwrap_or_default();
             }
+            s.terms = terms;
             let old_count = s.cache.len();
             s.cache.retain(|k, _| groups.contains_key(k));
             s.persisted &= old_count == s.cache.len() && old_count == groups.len();
@@ -186,7 +213,7 @@ impl Functions {
             }
             for ((key, _, ids), v) in chunk.iter().zip(vectors) {
                 let vector: Vector = v.into();
-                s.computed += 1;
+                s.computed += usize::from(!ids.is_empty());
                 s.cache.insert(*key, vector.clone());
                 s.rows.extend(ids.iter().map(|id| (*id, vector.clone())));
             }
@@ -196,7 +223,36 @@ impl Functions {
 
     pub(super) fn status(&self) -> Value {
         let s = self.lock();
-        json!({"phase":s.phase.unwrap_or("idle"),"total":s.total,"ready":s.rows.len(),"reused":s.reused,"computed":s.computed,"elapsed_ms":s.elapsed_ms,"persisted":s.persisted})
+        json!({"phase":s.phase.unwrap_or("idle"),"total":s.total,"ready":s.rows.len(),"reused":s.reused,"computed":s.computed,"elapsed_ms":s.elapsed_ms,"persisted":s.persisted,"terms":s.terms.len()})
+    }
+
+    pub(super) fn project_words(&self, queries: &[String], vectors: &[Vec<f32>]) -> Vec<String> {
+        let mut s = self.lock();
+        if s.phase != Some("ready") {
+            return Vec::new();
+        }
+        if s.word_matches.len() + queries.len() > 1024 {
+            s.word_matches.clear();
+        }
+        vectors
+            .iter()
+            .zip(queries)
+            .enumerate()
+            .filter_map(|(i, (q, text))| {
+                let key = blake3::hash(text.as_bytes());
+                if let Some(hit) = s.word_matches.get(&key) {
+                    return hit.clone();
+                }
+                let (word, score) = s
+                    .terms
+                    .iter()
+                    .filter_map(|(word, key)| Some((word, cosine(q, s.cache.get(key)?))))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))?;
+                let hit = (score >= if i == 0 { 0.82 } else { 0.85 }).then(|| word.clone());
+                s.word_matches.insert(key, hit.clone());
+                hit
+            })
+            .collect()
     }
 
     pub(super) fn nearest<'a>(

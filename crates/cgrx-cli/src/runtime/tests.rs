@@ -2255,6 +2255,8 @@ mod proof_edge_tests {
             ("секрета", "secret"),
             ("авторизации", "auth"),
             ("аварии", "incident"),
+            ("дашборда", "dashboard"),
+            ("обновиться", "refresh"),
         ] {
             assert_eq!(super::task_terms::russian_alias(term), Some(expected));
         }

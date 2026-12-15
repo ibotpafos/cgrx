@@ -1,6 +1,7 @@
 //! Bounded E5 retrieval. Only local symbol summaries enter the model.
 use super::{
     StoredDocument, StoredIndex,
+    orient_helpers::stem_lexical_term,
     scan_helpers::{ScopedQuery, syntax_document},
     task_terms::{TaskIndex, russian_alias, test_document, vocabulary},
 };
@@ -125,13 +126,27 @@ impl TaskIndex {
         roots: &mut Vec<&'a StoredDocument>,
         functions: &super::task_vectors::Functions,
     ) -> io::Result<()> {
+        let tokens = identifier_tokens(task);
+        // In multilingual prose a literal API or product name is a
+        // stronger signal than a translated topic such as "check".
+        let anchors: BTreeSet<_> = tokens
+            .iter()
+            .filter(|s| s.len() >= 3 && s.is_ascii())
+            .map(|s| stem_lexical_term(s))
+            .collect();
+        let mixed = !anchors.is_empty() && tokens.iter().any(|s| !s.is_ascii());
         let mut queries = vec![task.to_owned()];
         if documents.len() > LIMIT {
+            // A known alias already contributes one concept. A second
+            // translation of that word would reward redundant identifiers.
             queries.extend(
-                identifier_tokens(task)
-                    .into_iter()
-                    .filter(|s| !s.is_ascii() && s.chars().count() >= 5)
-                    .take(12),
+                tokens
+                    .iter()
+                    .filter(|s| {
+                        !s.is_ascii() && s.chars().count() >= 5 && russian_alias(s).is_none()
+                    })
+                    .take(12)
+                    .cloned(),
             );
         }
         let vectors = self.vectors.get(&queries, true, functions)?;
@@ -148,6 +163,13 @@ impl TaskIndex {
             }
         };
         let mut extras = Vec::new();
+        let mut concepts: BTreeSet<_> = tokens
+            .iter()
+            .map(String::as_str)
+            .chain(tokens.iter().filter_map(|s| russian_alias(s)))
+            .map(stem_lexical_term)
+            .collect();
+        let project_words;
         if documents.len() <= LIMIT {
             documents.iter().copied().for_each(&mut add);
         } else {
@@ -155,13 +177,18 @@ impl TaskIndex {
             // individual words before ranking a second set of scoped postings.
             let words = vocabulary();
             let topics = self.vectors.get(&words, false, functions)?;
-            let mut expansion = BTreeSet::new();
+            project_words = functions.project_words(&queries, &vectors);
+            let mut expansion: BTreeSet<_> = project_words.iter().map(String::as_str).collect();
+            concepts.extend(project_words.iter().map(|s| stem_lexical_term(s)));
+            let hints = task_hints(&tokens);
+            expansion.extend(hints.iter().copied());
+            concepts.extend(hints);
             for (i, vector) in vectors.iter().enumerate() {
                 let scores = topics.iter().map(|topic| cosine(vector, topic));
                 let mut terms: Vec<_> = words.iter().zip(scores).collect();
                 terms.sort_by(|a, b| b.1.total_cmp(&a.1));
                 for (term, sim) in terms.into_iter().take(2) {
-                    if i == 0 || sim >= 0.835 {
+                    if (i == 0 && sim >= 0.81) || sim >= 0.855 {
                         expansion.insert(term.as_str());
                     }
                 }
@@ -239,8 +266,28 @@ impl TaskIndex {
                     .iter()
                     .position(|(r, _)| r.node_id == d.node_id)
                     .map_or(0.0, |p| 0.55 / (1 + p) as f32);
-                let score =
-                    rank(roots) + 1.4 * rank(&extras) + 0.4 / (4 + i) as f32 + graph + global;
+                let words = identifier_tokens(&d.qualified_name);
+                let name: BTreeSet<_> = words.iter().map(|s| stem_lexical_term(s)).collect();
+                let matches = name.intersection(&concepts).count();
+                let anchor = if mixed && !anchors.is_disjoint(&name) {
+                    0.6
+                } else {
+                    0.0
+                };
+                // One nearest neighbor can be unrelated in a large corpus.
+                // Reward independent matches in the same identifier across lists.
+                let coverage = if matches >= 2 {
+                    0.36 * (matches - 1).min(4) as f32 + 0.48 * matches as f32 / name.len() as f32
+                } else {
+                    0.0
+                };
+                let score = rank(roots)
+                    + 1.4 * rank(&extras)
+                    + 0.4 / (4 + i) as f32
+                    + graph
+                    + global
+                    + anchor
+                    + coverage;
                 (d, score)
             })
             .collect();
@@ -259,7 +306,6 @@ impl TaskIndex {
             && pos > 0
             && !test_document(first)
         {
-            let tokens = identifier_tokens(task);
             let terms: BTreeSet<_> = tokens
                 .iter()
                 .map(String::as_str)
@@ -268,11 +314,37 @@ impl TaskIndex {
             let name: BTreeSet<_> = identifier_tokens(&first.qualified_name)
                 .into_iter()
                 .collect();
-            if name.iter().filter(|s| terms.contains(s.as_str())).count() >= 2 {
+            if name.iter().all(|s| terms.contains(s.as_str())) && name.len() >= 2 {
                 fused[..=pos].rotate_right(1);
             }
         }
         *roots = fused.into_iter().map(|(d, _)| d).collect();
         Ok(())
     }
+}
+
+// Common phrases whose code meaning is lost when translated one word at a time.
+fn task_hints(tokens: &[String]) -> Vec<&'static str> {
+    let mut hints = Vec::new();
+    if tokens
+        .iter()
+        .any(|t| t == "откуда" || t.starts_with("получа") || t.starts_with("собира"))
+    {
+        hints.extend(["load", "fetch"]);
+    }
+    if tokens.iter().any(|t| t.starts_with("ошиб")) {
+        hints.push("failure");
+    }
+    for pair in tokens.windows(2) {
+        match (pair[0].as_str(), pair[1].as_str()) {
+            ("реальном", "времени") | ("реального", "времени") => {
+                hints.push("live")
+            }
+            ("время" | "времени", "ожидания") => {
+                hints.extend(["timeout", "deadline"])
+            }
+            _ => {}
+        }
+    }
+    hints
 }

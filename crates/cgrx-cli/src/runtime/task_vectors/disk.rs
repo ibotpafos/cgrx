@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 
 const WIDTH: usize = 384;
 const ROW: usize = 32 + WIDTH * 4;
-const MAX_ROWS: usize = 150_000;
+pub(super) const MAX_ROWS: usize = 150_000;
 const HEADER: usize = 32;
 const CHECKSUM: usize = 32;
 fn invalid() -> io::Error {

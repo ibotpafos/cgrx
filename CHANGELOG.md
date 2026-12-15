@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Multilingual task searches can now use frequent words from the project's
+  function names. The next background pass adds term vectors to the existing
+  E5 cache. No manual reindex is needed.
+
 - With cached E5, `prepare_task_context` builds a function index in the
   background and saves vectors in the repository state directory. Restarts
   and graph refreshes reuse unchanged summaries. Search can find definitions
