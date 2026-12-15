@@ -160,13 +160,17 @@ For a first pass on a task, call `prepare_task_context` in the standard or full
 toolset. For example, in multi-repo mode use
 `{"repo":"/absolute/repo","task":"Change parse_header","paths":["src/**","tests/**"]}`.
 Omit `repo` in single-repo mode. Include symbol names for precise matches.
+For prose, use terms from code names and paths. The ranker also checks the
+first 16 KiB of candidate bodies. For a common name such as `handleGet`, add
+a path to distinguish handlers.
 Optional `paths` restrict graph results (up to 32 patterns). Leave them out
 to include callers and tests anywhere in the repository.
 
 One graph refresh provides up to three definitions with source, direct callers,
 dependencies and linked tests. A row's `definition` indexes `definitions` from
 zero. Incoming links include a code excerpt when available. `test_hints` are
-name matches only. No tests are run. In parallel the server recalls up to three
+heuristics based on symbols or matching test filenames. File-only hints
+have a path and definition index. No tests are run. In parallel the server recalls up to three
 project memories, independent of path filters. Set `include_memory:false` to skip
 recall. If recall fails, `memory_status` is `unavailable` and code still returns.
 The context payload defaults to 2,000 tokens (`budget` range 512–8,000)

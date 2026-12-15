@@ -4,6 +4,8 @@
 
 - Call `prepare_task_context` in the standard or full MCP toolset to collect
   source, callers, dependencies, tests and project memory in one bounded response.
+  Task descriptions rank combined matches in identifiers, paths and source.
+  Related test filenames appear as hints even for anonymous test callbacks.
 
 - Open large TypeScript worktrees faster by indexing filename case once per dependency check pass and avoiding duplicate import and reference resolution on refresh. No reindex or configuration change is needed.
 

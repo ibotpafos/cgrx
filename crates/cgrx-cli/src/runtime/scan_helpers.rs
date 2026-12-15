@@ -697,7 +697,7 @@ pub(super) struct ScopedQuery<'a, F> {
     paths: BTreeMap<&'a str, bool>,
     // Endpoint eligibility only; document filtering must retain path identity
     // even when distinct records share a node ID.
-    pub(super) live: BTreeSet<u64>,
+    live: Option<BTreeSet<u64>>,
     matches_scope: F,
 }
 
@@ -706,10 +706,14 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
         let mut query = Self {
             scope,
             paths: BTreeMap::new(),
-            live: BTreeSet::new(),
+            live: None,
             matches_scope,
         };
-        query.live = if stored.query_index.ready {
+        let imports = scope.relation_kinds.is_empty()
+            || scope
+                .relation_kinds
+                .contains(&cgrx_core::RelationKind::Imports);
+        let mut live: BTreeSet<_> = if stored.query_index.ready {
             stored
                 .query_index
                 .syntax_document_indices_by_path
@@ -734,15 +738,39 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
                 .map(|document| document.node_id)
                 .collect()
         };
-        if scope.relation_kinds.is_empty()
-            || scope
+        if imports {
+            let imports = query.import_documents(stored);
+            live.extend(imports.iter().map(|d| d.node_id));
+        }
+        query.live = Some(live);
+        query
+    }
+
+    pub(super) fn for_task(stored: &'a StoredIndex, scope: &'a Scope, matches_scope: F) -> Self {
+        // Indexed arcs already require both endpoints to be live syntax
+        // or named imports. Only narrower scopes need a fresh node set.
+        if stored.query_index.ready
+            && scope.include.is_empty()
+            && scope.exclude.is_empty()
+            && scope
                 .relation_kinds
                 .contains(&cgrx_core::RelationKind::Imports)
         {
-            let imports = query.import_documents(stored);
-            query.live.extend(imports.iter().map(|d| d.node_id));
+            Self {
+                scope,
+                paths: BTreeMap::new(),
+                live: None,
+                matches_scope,
+            }
+        } else {
+            Self::new(stored, scope, matches_scope)
         }
-        query
+    }
+
+    fn allows_endpoints(&self, arc: &StoredArc) -> bool {
+        self.live
+            .as_ref()
+            .is_none_or(|live| live.contains(&arc.source) && live.contains(&arc.target))
     }
 
     pub(super) fn contains_path(&mut self, path: &'a str) -> bool {
@@ -926,8 +954,7 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
             .filter_map(|index| stored.arcs.get(*index))
             .filter(|arc| {
                 self.scope.relation_kinds.contains(&arc.kind)
-                    && self.live.contains(&arc.source)
-                    && self.live.contains(&arc.target)
+                    && self.allows_endpoints(arc)
                     && arc
                         .evidence
                         .as_ref()
@@ -1036,8 +1063,7 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
                 .filter_map(|index| stored.arcs.get(*index))
                 .filter(|arc| {
                     self.scope.relation_kinds.contains(&arc.kind)
-                        && self.live.contains(&arc.source)
-                        && self.live.contains(&arc.target)
+                        && self.allows_endpoints(arc)
                         && arc
                             .evidence
                             .as_ref()
@@ -1050,8 +1076,7 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
             .iter()
             .filter(|arc| {
                 self.scope.relation_kinds.contains(&arc.kind)
-                    && self.live.contains(&arc.source)
-                    && self.live.contains(&arc.target)
+                    && self.allows_endpoints(arc)
                     && arc.evidence.as_ref().is_some_and(|evidence| {
                         evidence.is_definitive()
                             && self.contains_path(&evidence.path)

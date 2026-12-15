@@ -845,6 +845,74 @@ fn graph_request_wakes_quality_before_next_idle_poll() {
 }
 
 #[test]
+fn task_context_reserves_dependency_space_for_later_definitions() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    fs::write(
+        root.join("main.rs"),
+        "fn a() {} fn b() {} fn c() {} fn d() {} fn e() {} fn f() {} fn last() {}
+        fn first_operation() { a(); b(); c(); d(); e(); f(); }
+        fn second_job() { last(); }",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let reply=mcp.request("tools/call",json!({"name":"prepare_task_context",
+        "arguments":{"repo":root,"task":"first_operation second_job","include_memory":false,"budget":8000}}));
+    let packet = &reply["result"]["structuredContent"];
+    let deps = packet["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 6);
+    assert!(
+        deps.iter()
+            .any(|r| r["definition"] == 1 && r["symbol"] == "last"),
+        "{packet}"
+    );
+    assert_eq!(packet["truncated"], true);
+}
+
+#[test]
+fn task_context_ranks_combined_terms_and_keeps_file_hints_scoped() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    fs::write(
+        root.join("noise.ts"),
+        "function payment() {}\nfunction show() {}\nfunction hosting() {}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("billing.ts"),
+        "export function hostingPaymentStatus() { return 'deadline'; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("billing.test.ts"),
+        "it('shows deadline', () => {});",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let mut ask = |task: &str, paths: Value| {
+        let response = mcp.request(
+            "tools/call",
+            json!({"name":"prepare_task_context",
+            "arguments":{"repo":root,"task":task,"paths":paths,"include_memory":false}}),
+        );
+        response["result"]["structuredContent"].clone()
+    };
+    let first = ask("Show hosting payment deadlines", json!([]));
+    assert_eq!(
+        first["definitions"][0]["symbol"], "hostingPaymentStatus",
+        "{first}"
+    );
+    assert_eq!(first["test_hints"][0]["path"], "billing.test.ts");
+    assert_eq!(first["tests"], json!([]));
+    let scoped = ask("Show hosting payment deadlines", json!(["billing.ts"]));
+    assert_eq!(scoped["test_hints"], json!([]));
+    assert_eq!(
+        ask("payment", json!([]))["definitions"][0]["symbol"],
+        "payment"
+    );
+}
+
+#[test]
 fn task_context_returns_dependencies_tests_and_live_code_in_one_call() {
     let repo = Fixture::new();
     let root = repo.path();

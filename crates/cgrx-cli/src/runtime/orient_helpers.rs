@@ -225,7 +225,7 @@ fn lexical_overlap_score(terms: &[&str], matched: &mut [bool], values: [&str; 3]
     score
 }
 
-fn stem_lexical_term(term: &str) -> &str {
+pub(super) fn stem_lexical_term(term: &str) -> &str {
     for suffix in ["ing", "ers", "er", "ed", "es", "s"] {
         if let Some(stem) = term.strip_suffix(suffix)
             && stem.chars().count() >= 4
