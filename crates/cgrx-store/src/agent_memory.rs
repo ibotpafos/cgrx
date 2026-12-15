@@ -1580,6 +1580,15 @@ impl MemoryStore {
     }
 }
 
+/// Namespace persisted code passages by model revision and encoding contract.
+pub fn code_model_key() -> Option<blake3::Hash> {
+    let repo = model_cache().join(format!("models--{}", MODEL.replace('/', "--")));
+    let revision = fs::read_to_string(repo.join("refs/main")).ok()?;
+    let revision = revision.trim();
+    (!revision.is_empty())
+        .then(|| blake3::hash(format!("cgrx-e5-passage-v1:{MODEL}:{revision}").as_bytes()))
+}
+
 /// Code search is optional. Do not initialize a download on a code-only request.
 pub fn code_model_available() -> bool {
     if !matches!(

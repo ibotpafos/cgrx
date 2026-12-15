@@ -418,9 +418,33 @@ class ResourceTests(unittest.TestCase):
         first, names = ready()
         self.assertIn("third", names)
         self.assertEqual(first["computed"], 41)
+        self.assertTrue(first["persisted"])
+
+        def restart():
+            nonlocal client
+            self.clients.remove(client)
+            client.close()
+            client = self.client(semantic=True)
+
+        restart()
+        restored, hits = ready()
+        self.assertEqual((restored["computed"], restored["reused"]), (0, 41))
+        self.assertEqual(hits, names)
+        cache = self.a / ".git/cgrx/managed/function-vectors-v1.bin"
+        original = cache.read_bytes()
+        self.assertNotIn(b"airport", original)
+        if os.name == "posix":
+            self.assertEqual(cache.stat().st_mode & 0o077, 0)
+        restart()
+        cache.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        recovered, hits = ready()
+        self.assertEqual(recovered["computed"], 41)
+        self.assertEqual(hits, names)
+        restart()
         scoped = client.tool("prepare_task_context", self.a, paths=["main.rs"],
                              task="Во сколько вылетает самолёт из аэропорта?", include_memory=False)
         self.assertNotIn("third", [d["symbol"] for d in scoped["definitions"]])
+        restart()
         target.write_text('fn third() { println!("bread butter cheese"); }\n')
         changed, _ = ready()
         self.assertEqual((changed["computed"], changed["reused"]), (1, 40))
@@ -428,9 +452,19 @@ class ResourceTests(unittest.TestCase):
         deleted, names = ready()
         self.assertEqual((deleted["computed"], deleted["reused"]), (0, 40))
         self.assertNotIn("third", names)
+        restart()
+        restored, _ = ready()
+        self.assertEqual((restored["computed"], restored["reused"]), (0, 40))
+        self.assertEqual(cache.stat().st_size, len(original) - 32 - 384 * 4)
         source.write_text("fn added() {}\n" + common)
         added, _ = ready()
         self.assertEqual((added["computed"], added["reused"]), (1, 40))
+        restart()
+        cache.unlink()
+        cache.mkdir()
+        volatile, _ = ready()
+        self.assertFalse(volatile["persisted"])
+        self.assertEqual(volatile["computed"], 41)
 
     @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
     def test_semantic_code_uses_body_and_isolates_scopes(self):

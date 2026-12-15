@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- With cached E5, `prepare_task_context` builds an in-memory function index
-  in the background. Later searches can find definitions beyond the initial
-  shortlist. Graph refreshes reuse unchanged summaries. Check `vector_index`
-  for progress and reuse counts. No setup changes are required.
+- With cached E5, `prepare_task_context` builds a function index in the
+  background and saves vectors in the repository state directory. Restarts
+  and graph refreshes reuse unchanged summaries. Search can find definitions
+  beyond the initial shortlist. Check `vector_index` for progress, reuse and
+  persistence. No setup changes are required.
 
 - `prepare_task_context` now ranks code using the locally cached multilingual
   E5 model, the term index and graph links. The response reports the active

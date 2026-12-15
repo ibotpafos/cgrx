@@ -13,7 +13,9 @@ const MAX_ROWS: usize = 6;
 impl Runtime {
     pub fn refresh_task_vectors(&self) {
         if self.stored.functions.active() {
-            self.stored.functions.start(&self.stored.graph);
+            self.stored
+                .functions
+                .start(&self.stored.graph, &self.state_root);
         }
     }
 
@@ -24,7 +26,9 @@ impl Runtime {
     ) -> Result<Value, RuntimeError> {
         let mut result = self.prepare_task_context(task, scope)?;
         if result["semantic"] == "e5" {
-            self.stored.functions.start(&self.stored.graph);
+            self.stored
+                .functions
+                .start(&self.stored.graph, &self.state_root);
             result["vector_index"] = self.stored.functions.status();
         }
         Ok(result)

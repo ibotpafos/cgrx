@@ -189,9 +189,18 @@ summaries, `reused` for definitions served from the previous cache and
 node bindings and schedules a fresh pass. Equal summaries share one vector
 even when line numbers change. Summaries use the symbol, filename and selected
 words from the first 480 characters of code. Later edits outside that summary
-can leave the vector unchanged. The index lives in the repository runtime
-and rebuilds after eviction or restart. The local inference process exits
-after each pass. Large projects can take minutes to index.
+can leave the vector unchanged.
+
+After a completed pass, CGRX saves up to 150,000 distinct summaries as
+hashes and E5 vectors in `function-vectors-v1.bin` under the repository's
+state directory (normally `.git/cgrx/managed`). Treat this file as private
+project data. It contains no source text or queries. On restart the first
+E5 task rebuilds node bindings from the current graph and reuses matching
+vectors. Check `vector_index.persisted` after the pass to see whether the
+cache was saved or restored. A changed model revision, invalid checksum or
+missing file triggers fresh inference. With a read-only directory or above
+the size limit, search still works in memory. A cold build can take minutes.
+To discard the cache, stop the server and delete that file.
 
 The `semantic` field reports `exact` for direct identifier matches, `e5` for
 hybrid ranking, `lexical` for term-only search and `unavailable` when inference
