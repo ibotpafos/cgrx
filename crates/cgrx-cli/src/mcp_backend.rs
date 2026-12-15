@@ -492,13 +492,26 @@ impl ToolBackend for RuntimeMcpBackend {
             );
         }
         let baseline = self.risk_baseline.as_ref().expect("baseline loaded");
-        if matches!(mode, "impact" | "review") {
-            let mut result = if mode == "review" {
+        if matches!(mode, "impact" | "review" | "test_plan") {
+            let mut result = if mode != "impact" {
                 self.runtime.review_change(baseline, root, limit)
             } else {
                 self.runtime.analyze_change_impact(baseline, root, limit)
             }
             .map_err(runtime_backend_error)?;
+            if mode == "test_plan" {
+                let mut preview = validation::validate(
+                    root,
+                    &result,
+                    false,
+                    false,
+                    &mut validation::Cache::new(),
+                    &self.runtime,
+                )?;
+                self.runtime
+                    .populate_test_plan(&result, &mut preview, limit);
+                return Ok(preview);
+            }
             result["baseline_cache_hit"] = json!(cache_hit);
             return Ok(result);
         }
@@ -547,6 +560,13 @@ impl ToolBackend for RuntimeMcpBackend {
             }
             result => result.map_err(runtime_backend_error),
         }
+    }
+
+    fn prepare_fix(&mut self, log: &str, scope: &Scope) -> Result<Value, BackendError> {
+        let mut packet = self.edit_evidence(log, scope, true)?;
+        let root = self.watch_root.as_deref().expect("local evidence");
+        self.runtime.populate_fix(root, &mut packet);
+        Ok(packet)
     }
 
     fn edit_evidence(

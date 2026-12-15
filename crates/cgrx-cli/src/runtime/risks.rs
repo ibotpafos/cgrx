@@ -5,6 +5,7 @@ mod change_review;
 mod impact;
 mod missions;
 mod review;
+mod test_plan;
 mod test_runs;
 
 pub use test_runs::{TestCaseResult, TestOutcome, TestRunRecord};

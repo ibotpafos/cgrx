@@ -692,6 +692,7 @@ impl Router {
                 | "prepare_change_plan"
                 | "prepare_edit_bundle"
                 | "diagnose_failure"
+                | "prepare_fix"
                 | "find_implementation_examples"
         ) && let Some(result) = response.get_mut("result")
             && let Some(packet) = result.get_mut("structuredContent")

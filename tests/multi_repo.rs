@@ -311,13 +311,15 @@ fn multi_repo_lazy_schema_and_notifications() {
     );
     let r = m.rpc("tools/list", json!({}));
     let ts = r["result"]["tools"].as_array().unwrap();
-    assert_eq!(ts.len(), 34);
+    assert_eq!(ts.len(), 36);
     for name in [
         "list_quality_candidates",
         "get_candidate_details",
         "prepare_edit_bundle",
         "diagnose_failure",
         "review_change",
+        "prepare_fix",
+        "generate_test_plan",
         "find_implementation_examples",
     ] {
         assert!(ts.iter().any(|t| t["name"] == name));

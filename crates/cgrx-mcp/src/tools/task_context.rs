@@ -62,7 +62,7 @@ pub(super) struct Failure {
 }
 
 impl Server {
-    pub(super) fn diagnose(&mut self, args: Failure) -> Result<Value, JsonRpcError> {
+    pub(super) fn diagnose(&mut self, args: Failure, name: &str) -> Result<Value, JsonRpcError> {
         self.task_packet(
             Arguments {
                 task: args.log,
@@ -70,7 +70,7 @@ impl Server {
                 budget: args.budget,
                 include_memory: args.include_memory,
             },
-            "diagnose_failure",
+            name,
         )
     }
     pub(super) fn task_packet(
@@ -80,7 +80,7 @@ impl Server {
     ) -> Result<Value, JsonRpcError> {
         let budget = args.budget.unwrap_or(DEFAULT_BUDGET);
         let task = args.task.trim();
-        let diagnose = name == "diagnose_failure";
+        let diagnose = matches!(name, "diagnose_failure" | "prepare_fix");
         if diagnose && (task.is_empty() || args.task.chars().count() > 65536) {
             return Err(invalid("log requires 1..65536 characters"));
         }
@@ -122,6 +122,7 @@ impl Server {
                     .ok()
             });
             let graph = match name {
+                "prepare_fix" => backend.prepare_fix(task, &scope),
                 "find_implementation_examples" => backend.implementation_examples(task, &scope),
                 "prepare_change_plan" => backend.prepare_change_plan(task, &scope),
                 "prepare_task_context" => backend.prepare_task_context(task, &scope),
@@ -172,6 +173,12 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
         return bound_plan(value, fits);
     }
     // Reduce oversized sources together before discarding related evidence.
+    if let Some(fix) = value.get_mut("fix").and_then(Value::as_object_mut) {
+        fix.remove("history");
+        if fits(value) {
+            return Ok(());
+        }
+    }
     for key in ["examples", "declarations"] {
         let mut removed = false;
         if let Some(defs) = value["definitions"].as_array_mut() {
@@ -218,6 +225,9 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
     while let Some(defs) = value["definitions"].as_array_mut() {
         if defs.pop().is_none() {
             break;
+        }
+        if defs.is_empty() && value.get("fix").is_some() {
+            value["fix"] = json!({"status":"insufficient_context","options":[]});
         }
         if fits(value) {
             return Ok(());

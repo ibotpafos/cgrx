@@ -117,6 +117,16 @@ pub trait ToolBackend: Send + Sync {
     }
     fn snapshot(&self) -> &RepoSnapshot;
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError>;
+    fn prepare_fix(
+        &mut self,
+        _log: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "local repository required",
+        ))
+    }
     fn edit_evidence(
         &mut self,
         _input: &str,
@@ -751,7 +761,11 @@ impl Server {
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
-            "scan_risks" | "analyze_change_impact" | "review_change" | "validate_change" => {
+            "scan_risks"
+            | "analyze_change_impact"
+            | "review_change"
+            | "validate_change"
+            | "generate_test_plan" => {
                 let validate = call.name == "validate_change";
                 let mut arguments = call.arguments;
                 let mut flag = |name: &str| -> Result<bool, JsonRpcError> {
@@ -779,7 +793,8 @@ impl Server {
                     ));
                 }
                 let review = call.name == "review_change";
-                let impact = review || call.name == "analyze_change_impact";
+                let tests = call.name == "generate_test_plan";
+                let impact = review || tests || call.name == "analyze_change_impact";
                 if impact && (arguments.get("runs").is_some() || arguments.get("mode").is_some()) {
                     return Err(JsonRpcError::typed(
                         -32602,
@@ -833,7 +848,9 @@ impl Server {
                     backend.validate_change(args.base.as_deref(), run, incremental)
                 } else {
                     backend.scan_risks(
-                        if review {
+                        if tests {
+                            "test_plan"
+                        } else if review {
                             "review"
                         } else if impact {
                             "impact"
@@ -983,7 +1000,9 @@ impl Server {
             | "find_implementation_examples") => {
                 self.task_packet(from_value(call.arguments)?, name)?
             }
-            "diagnose_failure" => self.diagnose(from_value(call.arguments)?)?,
+            name @ ("diagnose_failure" | "prepare_fix") => {
+                self.diagnose(from_value(call.arguments)?, name)?
+            }
             "ingest_runtime_evidence" => {
                 self.ingest_runtime_evidence(from_value(call.arguments)?)?
             }

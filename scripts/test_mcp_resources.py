@@ -373,6 +373,32 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_prepare_fix_and_test_plan_refresh_without_running_checks(self):
+        source = self.a / "handler.ts"
+        source.write_text("export function check(status: number) { return status === '403' }")
+        (self.a / "handler.test.ts").write_text("import { check } from './handler'")
+        marker = self.a / "executed"
+        config = {"cwd": ".", "tests": [sys.executable, "-c",
+                  "from pathlib import Path; Path('executed').touch()"]}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a): config})})
+        log = "handler.ts(1,47): error TS2367: sensitive-log-value"
+        fix = client.tool("prepare_fix", self.a, log=log, include_memory=False)
+        self.assertEqual(fix["fix"]["kind"], "comparison")
+        self.assertEqual(fix["memory_status"], "disabled")
+        self.assertNotIn("sensitive-log-value", str(fix))
+        plan = client.tool("generate_test_plan", self.a)
+        self.assertEqual(plan["checks"]["tests"]["status"], "planned")
+        self.assertTrue(any(c["symbol"] == "check" for c in plan["cases"]))
+        self.assertFalse(marker.exists())
+        source.write_text("export function changed(status: number) { return status === 403 }")
+        updated = client.tool("prepare_fix", self.a, log=log, budget=512)
+        self.assertNotEqual(updated["snapshot"], fix["snapshot"])
+        self.assertEqual(updated["definitions"][0]["symbol"], "changed")
+        self.assertTrue(any(c["symbol"] == "changed" and c["kind"] == "http_status"
+                            and "403" in c["check"] for c in
+                            client.tool("generate_test_plan", self.a)["cases"]))
+        self.assertFalse(marker.exists())
+
     def test_review_change_reciprocal_calls_require_both_edges(self):
         (self.a / "a.ts").write_text(
             "import { second } from './b'; export function first() { second() }")

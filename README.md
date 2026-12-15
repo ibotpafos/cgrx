@@ -191,6 +191,15 @@ filename hints, review also looks for literal paths in tracked test files.
 Check `partial`, `coverage_gaps` and `truncated` before drawing conclusions.
 Neither tool edits code or runs tests.
 
+Call `generate_test_plan` with the same arguments as `review_change`.
+It suggests regression cases for changed definitions and callers,
+including boundary inputs inferred from source patterns. Check `tests`
+for related files and `needs_test_search` for paths lacking test hints.
+The `status` field describes the check preview. Without `CGRX_VALIDATION`
+it reads `unconfigured` and cases are still available. Inspect `partial`
+and `truncated` before relying on the list. No commands from the validation
+configuration run, and the tool rejects `run`.
+
 For read-only editing context in standard or full MCP, call
 `prepare_edit_bundle` with `{"task":"refreshSession"}`. Optional `paths`
 restrict graph results. Each verified definition includes a one-based line,
@@ -207,7 +216,14 @@ absolute paths without spaces. A hint is a hypothesis. A changed file
 does not establish causality. An unresolved location returns no definitions.
 Only the selected symbol is used for project memory lookup.
 
-Both tools take `budget` (512–8000 tokens, default 2000) and
+Call `prepare_fix` with the same sanitized log to get `fix.options` and
+`fix.verify` for a verified location. Suggestions use diagnostic codes
+and can be generic for unknown errors. Confirm the failure still reproduces
+before editing. When space allows, `fix.history` lists up to three commits
+from the last eight touching the file. A `fix_hint` means the subject
+suggests a fix or revert. Unresolved locations yield no suggested edits.
+
+These three tools take `budget` (512–8000 tokens, default 2000) and
 `include_memory` (default true). Supply `repo` in multi-repository mode.
 
 For an ordered change plan in the standard or full toolset, call
@@ -545,6 +561,8 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | diagnose_failure | Map sanitized log locations to source, local changes and related symbols |
 | find_implementation_examples | Rank reusable implementations, show code and related tests |
 | review_change | Review diff candidates, consumers and test hints |
+| generate_test_plan | Suggest regression cases and preview configured checks |
+| prepare_fix | Suggest possible fixes and verification steps for a located failure |
 | analyze_change_impact | Changed definitions, consumer review, retained calls and test suggestions |
 | validate_change | [Preview or run local tests, lint and type checks](#validate-a-change) |
 | expand | Follow-up context using a returned handle |

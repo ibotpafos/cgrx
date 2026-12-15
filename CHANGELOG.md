@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- After restarting standard or full MCP, use `prepare_fix` with a sanitized
+  diagnostic to explore fixes and `generate_test_plan` with a local diff
+  to plan regression tests. Both leave files untouched and checks unexecuted.
+
 - After restarting standard or full MCP, use `review_change` to triage
   local diffs and `find_implementation_examples` to find reusable code.
   Oversized change scans prioritize definitions while reporting partial coverage.

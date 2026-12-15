@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 mod edit;
 mod examples;
+mod fix;
 mod plan;
 
 pub(super) const MAX_ROOTS: usize = 3;
