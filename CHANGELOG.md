@@ -6,6 +6,9 @@
   source, callers, dependencies, tests and project memory in one bounded response.
   Task descriptions rank combined matches in identifiers, paths and source.
   Related test filenames appear as hints even for anonymous test callbacks.
+  Description searches reuse an in-memory term index and recognize common
+  Russian development terms in queries for English identifiers. Memory
+  recall still uses the original description.
 
 - Open large TypeScript worktrees faster by indexing filename case once per dependency check pass and avoiding duplicate import and reference resolution on refresh. No reindex or configuration change is needed.
 

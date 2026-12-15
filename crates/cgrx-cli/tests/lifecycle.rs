@@ -845,6 +845,52 @@ fn graph_request_wakes_quality_before_next_idle_poll() {
 }
 
 #[test]
+fn task_context_indexes_russian_terms_across_scopes_and_refreshes() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    fs::write(
+        root.join("inbox.ts"),
+        "export function unreadNotificationCount() { return 1; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("history.ts"),
+        "export function notificationHistory() { return 2; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("misc.ts"),
+        "export function probe() { return 'oranges bicycles'; }",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let mut ask = |task: &str, paths: Value| {
+        let response = mcp.request(
+            "tools/call",
+            json!({"name":"prepare_task_context",
+            "arguments":{"repo":root,"task":task,"paths":paths,"include_memory":false}}),
+        );
+        response["result"]["structuredContent"]["definitions"].clone()
+    };
+    let task = "Счётчик непрочитанных уведомлений";
+    assert_eq!(
+        ask(task, json!(["history.ts"]))[0]["symbol"],
+        "notificationHistory"
+    );
+    assert_eq!(ask(task, json!([]))[0]["symbol"], "unreadNotificationCount");
+    assert_eq!(ask("oranges bicycles", json!([]))[0]["symbol"], "probe");
+    fs::write(
+        root.join("misc.ts"),
+        "export function probe() { return 'planets comets'; }",
+    )
+    .unwrap();
+    fs::remove_file(root.join("inbox.ts")).unwrap();
+    assert_eq!(ask("oranges bicycles", json!([])), json!([]));
+    assert_eq!(ask("planets comets", json!([]))[0]["symbol"], "probe");
+    assert_eq!(ask(task, json!([]))[0]["symbol"], "notificationHistory");
+}
+
+#[test]
 fn task_context_reserves_dependency_space_for_later_definitions() {
     let repo = Fixture::new();
     let root = repo.path();

@@ -117,7 +117,7 @@ impl Runtime {
                 && !self
                     .publication
                     .pin()
-                    .is_some_and(|pin| Arc::ptr_eq(&pin.stored, &self.stored.0)))
+                    .is_some_and(|pin| Arc::ptr_eq(&pin.stored, &self.stored.graph)))
         {
             return Err(error(
                 "cgrx.quality_cancelled",
@@ -223,7 +223,7 @@ impl Runtime {
             quality_cancel: Some(stopped),
             quality_deadline: Some(Instant::now() + Duration::from_secs(10)),
             state_root: state.to_path_buf(),
-            stored: RuntimeGraph(pin.stored),
+            stored: RuntimeGraph::new(pin.stored),
             publication,
             similarity_background: SimilarityBackground::ready(
                 base_snapshot.clone(),

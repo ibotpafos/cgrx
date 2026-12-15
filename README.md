@@ -160,9 +160,16 @@ For a first pass on a task, call `prepare_task_context` in the standard or full
 toolset. For example, in multi-repo mode use
 `{"repo":"/absolute/repo","task":"Change parse_header","paths":["src/**","tests/**"]}`.
 Omit `repo` in single-repo mode. Include symbol names for precise matches.
-For prose, use terms from code names and paths. The ranker also checks the
-first 16 KiB of candidate bodies. For a common name such as `handleGet`, add
-a path to distinguish handlers.
+For prose, use terms from code names and paths. For example, try
+`{"task":"Счётчик непрочитанных уведомлений","include_memory":true}`.
+The code search adds English aliases for a limited set of Russian development
+terms. Project memory receives the original query. Include identifiers for
+unfamiliar vocabulary and add a path for a common name such as `handleGet`.
+
+The first description search builds an in-memory term index for names, paths
+and the first 16 KiB of each definition body. Later queries reuse it until
+the graph changes. Exact symbol lookups skip this step. No reindex command
+or download is needed for term matching.
 Optional `paths` restrict graph results (up to 32 patterns). Leave them out
 to include callers and tests anywhere in the repository.
 

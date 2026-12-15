@@ -53,11 +53,7 @@ pub fn contains_identifier_tokens<T: AsRef<str>>(value: &str, query_tokens: &[T]
 }
 
 /// Visit terms with one reusable allocation for document-sized search text.
-pub(crate) fn visit_identifier_tokens(
-    value: &str,
-    buffer: &mut String,
-    mut visit: impl FnMut(&str),
-) {
+pub fn visit_identifier_tokens(value: &str, buffer: &mut String, mut visit: impl FnMut(&str)) {
     visit_identifier_tokens_until(value, buffer, usize::MAX, |token| {
         visit(token);
         ControlFlow::Continue(())

@@ -31,6 +31,7 @@ mod swift_compiler;
 mod swift_resolution;
 mod target_types;
 mod task_context;
+mod task_terms;
 #[cfg(test)]
 mod tests;
 mod ts_config;
@@ -510,19 +511,33 @@ struct StoredPythonFileFacts {
     facts: cgrx_languages::PythonFileFacts,
 }
 
-struct RuntimeGraph(Arc<StoredIndex>);
+struct RuntimeGraph {
+    graph: Arc<StoredIndex>,
+    task_terms: std::sync::OnceLock<task_terms::TaskIndex>,
+}
+
+impl RuntimeGraph {
+    fn new(graph: Arc<StoredIndex>) -> Self {
+        Self {
+            graph,
+            task_terms: Default::default(),
+        }
+    }
+}
 
 impl std::ops::Deref for RuntimeGraph {
     type Target = StoredIndex;
 
     fn deref(&self) -> &StoredIndex {
-        &self.0
+        &self.graph
     }
 }
 
 impl std::ops::DerefMut for RuntimeGraph {
     fn deref_mut(&mut self) -> &mut StoredIndex {
-        Arc::make_mut(&mut self.0)
+        // Postings use document positions and cannot survive even a reorder.
+        self.task_terms.take();
+        Arc::make_mut(&mut self.graph)
     }
 }
 
@@ -562,7 +577,7 @@ impl GraphPublication {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&graph.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&graph.graph);
     }
 }
 
@@ -741,7 +756,7 @@ impl Runtime {
         }
         // A weak identity never pins an old graph. Even a mutation with the
         // same revision (e.g. changed coverage) detaches it via Arc::make_mut.
-        let graph = Arc::downgrade(&self.stored.0);
+        let graph = Arc::downgrade(&self.stored.graph);
         // Search literals can be paths. This key is local, never a portable ID.
         let key = blake3::hash(
             &serde_json::to_vec(&(query.trim(), scope, limit, offset, language, include_body))
@@ -854,7 +869,7 @@ impl Runtime {
     #[must_use]
     pub fn pin_graph(&self) -> GraphSnapshot {
         GraphSnapshot {
-            stored: Arc::clone(&self.stored.0),
+            stored: Arc::clone(&self.stored.graph),
         }
     }
 
@@ -1347,7 +1362,7 @@ impl Runtime {
             stored.snapshot.clone(),
             std::mem::take(&mut stored.similarity_index),
         );
-        let stored = RuntimeGraph(Arc::new(stored));
+        let stored = RuntimeGraph::new(Arc::new(stored));
         let publication = GraphPublication::default();
         publication.publish(&stored);
         Self {

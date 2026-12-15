@@ -2247,6 +2247,23 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn task_context_reuses_terms_only_for_an_unchanged_graph() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("task-index");
+        let scope = proof_scope();
+        runtime.prepare_task_context("caller", &scope).unwrap();
+        assert!(runtime.stored.task_terms.get().is_none());
+        runtime
+            .prepare_task_context("check implementation", &scope)
+            .unwrap();
+        assert!(runtime.stored.task_terms.get().is_some());
+        runtime.refresh(repo.path()).unwrap();
+        assert!(runtime.stored.task_terms.get().is_some());
+        fs::write(repo.path().join("calls.rs"), "fn replacement() {}").unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        assert!(runtime.stored.task_terms.get().is_none());
+    }
+
+    #[test]
     fn runtime_definitive_consumers_reject_non_proven_and_out_of_relation_arcs() {
         for confidence in [
             ConfidenceClass::Candidate,
