@@ -7,12 +7,14 @@ use cgrx_retrieval::identifier_tokens;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 mod edit;
+mod examples;
 mod plan;
 
 pub(super) const MAX_ROOTS: usize = 3;
 const MAX_ROWS: usize = 6;
 
 enum Packet<'a> {
+    Examples,
     Context,
     Plan,
     Edit,
@@ -20,6 +22,13 @@ enum Packet<'a> {
 }
 
 impl Runtime {
+    pub fn implementation_examples(
+        &self,
+        task: &str,
+        scope: &Scope,
+    ) -> Result<Value, RuntimeError> {
+        self.mcp_packet(task, scope, Packet::Examples)
+    }
     pub fn refresh_task_vectors(&self) {
         if self.stored.functions.active() {
             self.stored
@@ -124,12 +133,38 @@ impl Runtime {
             roots.sort_by_key(|d| (test_document(d), std::cmp::Reverse(d.qualified_name.len())));
             roots.dedup_by_key(|d| d.node_id);
         }
+        let examples = matches!(kind, Packet::Examples);
+        let mut reasons = std::collections::BTreeMap::new();
+        let mut limited = false;
+        if examples {
+            roots.retain(|d| examples::implementation(d));
+            if semantic == "exact"
+                && let Some(anchor) = roots.first().copied()
+            {
+                let mut shared = BTreeSet::new();
+                let mut deps = query
+                    .outgoing_arcs(stored, anchor.node_id)
+                    .into_iter()
+                    .filter(|a| a.kind == cgrx_core::RelationKind::Calls);
+                for dep in deps.by_ref().take(16) {
+                    shared.extend(
+                        query
+                            .incoming_arcs(stored, dep.target)
+                            .into_iter()
+                            .filter(|a| a.kind == cgrx_core::RelationKind::Calls)
+                            .map(|a| a.source),
+                    );
+                }
+                (roots, reasons, limited) = examples::rank(anchor, &documents, &shared);
+                limited |= deps.next().is_some();
+            }
+        }
         let mut roots: Vec<_> = roots
             .into_iter()
             .filter(|doc| syntax_document(stored, doc.node_id).is_some())
             .take(MAX_ROOTS + 1)
             .collect();
-        let mut truncated = roots.len() > MAX_ROOTS;
+        let mut truncated = limited || roots.len() > MAX_ROOTS;
         roots.truncate(MAX_ROOTS);
         let definitions = || {
             roots
@@ -144,11 +179,15 @@ impl Runtime {
                         .chars()
                         .take(if planning { 320 } else { 4096 })
                         .collect();
-                    json!({
+                    let mut row=json!({
                         "symbol":doc.qualified_name, "path":doc.path,
                         "symbol_ref":self.symbol_reference(doc), "source":source,
                         "partial":source.len()<code.len(), "start":if editing {doc.body_start}else{doc.span_start}
-                    })
+                    });
+                    if examples{
+                        row["basis"]=reasons.get(&doc.node_id).cloned().unwrap_or_else(||json!(semantic));
+                    }
+                    row
                 })
                 .collect::<Vec<_>>()
         };

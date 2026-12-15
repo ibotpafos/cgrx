@@ -492,11 +492,13 @@ impl ToolBackend for RuntimeMcpBackend {
             );
         }
         let baseline = self.risk_baseline.as_ref().expect("baseline loaded");
-        if mode == "impact" {
-            let mut result = self
-                .runtime
-                .analyze_change_impact(baseline, root, limit)
-                .map_err(runtime_backend_error)?;
+        if matches!(mode, "impact" | "review") {
+            let mut result = if mode == "review" {
+                self.runtime.review_change(baseline, root, limit)
+            } else {
+                self.runtime.analyze_change_impact(baseline, root, limit)
+            }
+            .map_err(runtime_backend_error)?;
             result["baseline_cache_hit"] = json!(cache_hit);
             return Ok(result);
         }
@@ -559,6 +561,17 @@ impl ToolBackend for RuntimeMcpBackend {
         })?;
         self.runtime
             .edit_evidence(root, input, scope, diagnose)
+            .map_err(runtime_backend_error)
+    }
+
+    fn implementation_examples(
+        &mut self,
+        task: &str,
+        scope: &Scope,
+    ) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .implementation_examples(task, scope)
             .map_err(runtime_backend_error)
     }
 

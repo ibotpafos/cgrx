@@ -8,11 +8,11 @@ pub fn model_visible_schema_json() -> String {
 fn memory_record_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["fact","confidence"],
         "properties": {
-            "repo":{"type":"string"}, "fact":{"type":"string","minLength":1,"maxLength":4000,"description":"Details in source_ref."},
-            "confidence":{"type":"integer","minimum":0,"maximum":1000,"description":"Integer 0..1000; 990 means 99%, not 0.99."},
+            "repo":{"type":"string"}, "fact":{"type":"string","minLength":1,"maxLength":4000,"description":"See source_ref."},
+            "confidence":{"type":"integer","minimum":0,"maximum":1000,"description":"990 means 99%."},
             "rev":{"type":"string","description":"Git OID. Omit for current."}, "path":{"type":"string","maxLength":1024},
-            "symbol":{"type":"string","minLength":1,"maxLength":1024,"description":"Indexed name derives path and span."},
-            "symbol_ref":{"type":"string","maxLength":128,"description":"Disambiguate via search_graph or get_outline."},
+            "symbol":{"type":"string","minLength":1,"maxLength":1024,"description":"Derives path/span."},
+            "symbol_ref":{"type":"string","maxLength":128,"description":"Disambiguates names."},
             "span":{"type":"object","additionalProperties":false,"required":["start_line","end_line"],
                 "properties":{"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}},
             "valid_until_unix_nanos":{"type":"integer","minimum":1},
@@ -51,6 +51,8 @@ pub(super) fn model_visible_schema() -> Value {
     }});
     let mut tools = json!([
         {"name":"prepare_task_context","inputSchema":task_schema},
+        {"name":"find_implementation_examples","inputSchema":task_schema},
+        {"name":"review_change","inputSchema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":50}}}},
         {"name":"prepare_change_plan","inputSchema":task_schema},
         {"name":"prepare_edit_bundle","inputSchema":task_schema},
         {"name":"diagnose_failure","inputSchema":{"type":"object","additionalProperties":false,"required":["log"],"properties":{
@@ -84,7 +86,7 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"memory_record_batch","inputSchema":{"type":"object","additionalProperties":false,
             "required":["repo","records"],"properties":{"repo":{"type":"string"},
             "records":{"type":"array","minItems":1,"maxItems":max_batch,"items":{
-                "description":"Use memory_record fields except repo. Invalid items receive an individual error."
+                "description":"memory_record without repo."
             }}}}},
 
         {"name":"memory_recall","inputSchema":{"type":"object","additionalProperties":false,"properties":{"repo":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":4000},"min_confidence":{"type":"integer","minimum":0,"maximum":1000,"default":0},"privacy_tag":{"type":"string"},"revision":{"type":"string"},"memory_kind":{"enum":["semantic","episodic","procedural","working"]},"task_id":{"type":"string"},"id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"include_history":{"type":"boolean","default":false},"include_stale":{"type":"boolean","default":false},"budget":{"type":"integer","minimum":256,"maximum":16000,"default":2048},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
@@ -95,9 +97,9 @@ pub(super) fn model_visible_schema() -> Value {
     for tool in tools.as_array_mut().unwrap() {
         if matches!(
             tool["name"].as_str(),
-            Some("scan_risks" | "analyze_change_impact" | "validate_change")
+            Some("scan_risks" | "analyze_change_impact" | "validate_change" | "review_change")
         ) {
-            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Git revision (default HEAD)."});
+            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Defaults to HEAD."});
         }
         if tool["name"] == "trace_path" {
             tool["inputSchema"]["properties"]["direction"] = json!({"enum":["callers","callees","both","incoming","outgoing"],"description":"incoming=callers; outgoing=callees."});
@@ -115,10 +117,12 @@ pub(super) fn model_visible_schema() -> Value {
             alias["description"] = json!("Alias of budget; supply only one.");
             tool["inputSchema"]["properties"]["token_budget"] = alias;
             tool["inputSchema"]["properties"]["include_code"] = json!({"type":"boolean","default":false,"description":"Include verified code and current navigation hints for stale links. Code context is reduced before facts to fit the recall budget; changed source is withheld."});
-            tool["inputSchema"]["properties"]["path"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact repository-relative path, including removed files with include_stale. No globs."});
+            tool["inputSchema"]["properties"]["path"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact relative path."});
             tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact symbol. Add path for duplicates."});
-            tool["inputSchema"]["properties"]["updated_since_unix_nanos"] = json!({"type":"integer","minimum":0,"description":"Inclusive update time. No query sorts newest first."});
-            tool["inputSchema"]["properties"]["updated_before_unix_nanos"] = json!({"type":"integer","minimum":0,"description":"Exclusive update time above lower bound."});
+            tool["inputSchema"]["properties"]["updated_since_unix_nanos"] =
+                json!({"type":"integer","minimum":0,"description":"Inclusive update time."});
+            tool["inputSchema"]["properties"]["updated_before_unix_nanos"] =
+                json!({"type":"integer","minimum":0,"description":"Exclusive update time."});
         }
         if tool["name"] == "find_usages" {
             let mut scope = bounded_scope.clone();
@@ -180,37 +184,45 @@ pub(super) fn model_visible_schema() -> Value {
 
 fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
+        "review_change" => (
+            "Review change",
+            "Review diff risks, contracts, duplicates, dependencies and test gaps. Candidates only.",
+        ),
+        "find_implementation_examples" => (
+            "Find examples",
+            "Find reusable code by task or alternatives to an exact symbol.",
+        ),
         "prepare_edit_bundle" => (
             "Prepare edits",
-            "Verified source, byte ranges, file hashes, imports, callers and tests. Read only.",
+            "Verified ranges, hashes, imports, callers and tests.",
         ),
         "diagnose_failure" => (
             "Diagnose failure",
-            "Locate an indexed path:line or path(line,column) in sanitized logs. Returns source and graph evidence.",
+            "Map sanitized path:line or path(line,column) to code.",
         ),
         "prepare_change_plan" => (
             "Prepare change plan",
-            "Rank edit candidates with callers, tests and optional memory. Paths constrain code only. Review before editing.",
+            "Rank edits, callers and tests. Paths limit code only.",
         ),
         "prepare_task_context" => (
             "Prepare task context",
-            "Find definitions, callers, dependencies, tests and optional memory. Include identifiers. Paths limit code only.",
+            "Definitions, callers, dependencies, tests and memory. Paths limit code only.",
         ),
         "validate_change" => (
             "Validate change",
-            "Preview tests, lint and types. run=true executes trusted checks with server permissions. incremental=true reuses successes for unchanged inputs. Inspect coverage gaps.",
+            "Preview checks. run=true executes with server permissions. incremental=true reuses unchanged successes.",
         ),
         "analyze_change_impact" => (
             "Analyze change impact",
-            "Review changes, contracts, consumers and test suggestions. Limit per section.",
+            "Map changes to consumers and tests.",
         ),
         "scan_risks" => (
             "Scan change risks",
-            "Compare base to the working tree. Test verification requires exact revision, symbol and hash.",
+            "Worktree risks. Verify tests by revision, symbol and hash.",
         ),
         "check_change_gates" => (
             "Check change quality gates",
-            "Evaluate snapshot-bound findings, mission blockers and coverage: pass, warning, fail or inconclusive.",
+            "Evaluate findings, blockers and coverage.",
         ),
         "check_repository_gates" => (
             "Check repository quality gates",
@@ -222,7 +234,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "orient" => (
             "Orient on a task",
-            "Retrieve task context. Defaults: BOUNDED, CALLS depth 1. Scope: path, paths or partial object. budget overrides budget_preset.",
+            "Task context. Defaults to BOUNDED, CALLS depth 1.",
         ),
         "search_graph" => (
             "Search symbols",
@@ -232,25 +244,19 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
             "Outline a file",
             "Ordered spans and resolved named imports. Limits apply separately.",
         ),
-        "get_architecture" => (
-            "Map architecture",
-            "Summarize proven packages and weighted symbol communities with representatives.",
-        ),
-        "trace_path" => (
-            "Trace relations",
-            "List reachable symbols by hop. Use find_usages for incoming edges. Select by path or symbol_ref.",
-        ),
+        "get_architecture" => ("Map architecture", "Map packages and symbol communities."),
+        "trace_path" => ("Trace relations", "Show reachable symbols by hop."),
         "papr_search_calls" => (
             "Find calls with local Papr",
-            "On an opt-in repo with a local Papr 0.6B index, search five code fragments and verify up to eight functions' direct static calls. Candidates alone are not evidence; absence does not prove no call.",
+            "Verify static calls in local Papr candidates. Missing results are inconclusive.",
         ),
         "find_usages" => (
             "Find usages",
-            "Proven incoming edges for call chains, imports, references and implementations. Select by symbol and exact path, or symbol_ref. Scope selects relations.",
+            "Proven call chains and usages by symbol plus exact path or symbol_ref.",
         ),
         "get_quality_index_status" => (
             "Check background quality index",
-            "Inspect background quality indexing and snapshot freshness.",
+            "Inspect quality index freshness.",
         ),
         "update_quality_candidate_status" => (
             "Set finding status",
@@ -266,11 +272,11 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "suggest_refactors" => (
             "Suggest refactors",
-            "Find structurally similar functions with proven callers, shared callees and coverage.",
+            "Find similar functions and shared callees.",
         ),
         "get_code_snippet" => (
             "Read source",
-            "Read one symbol or 1–16 symbols in order. Select by path or symbol_ref. For a read-only apply_patch preview supply source_hash and replacement for every item.",
+            "Read 1–16 symbols. Preview apply_patch with source_hash and replacement per item.",
         ),
         "check_index_coverage" => (
             "Check coverage",
@@ -299,7 +305,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "memory_record_batch" => (
             "Record agent memories in a batch",
-            "Save separate memory_record items in one worktree or @shared. Returns created/duplicate/error in input order without echoing note text. Invalid items do not stop the batch. Reconcile cgrx.memory_write_uncertain before retrying.",
+            "Batch memory_record with ordered per-item results. Reconcile cgrx.memory_write_uncertain before retrying.",
         ),
         "memory_recall" => (
             "Recall agent memory",
@@ -307,7 +313,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "check_security_gates" => (
             "Check security gates",
-            "Check working-tree secrets, Cargo.lock dependencies and allowed licenses; deterministic snapshot-bound pass, warning, fail or inconclusive gate.",
+            "Check secrets, Cargo.lock and licenses.",
         ),
         _ => return None,
     })

@@ -1,6 +1,7 @@
 //! Conservative change-risk candidates, not a whole-program bug detector.
 use super::RuntimeConfig;
 use super::*;
+mod change_review;
 mod impact;
 mod missions;
 mod review;
@@ -71,6 +72,35 @@ struct RiskSymbol {
     header: Option<Hash32>,
 }
 
+// On oversized graphs absence-based diagnostics are already suppressed.
+// Spend the bounded scan on definitions before call-site records.
+fn risk_documents(
+    documents: &[StoredDocument],
+    limit: usize,
+) -> impl Iterator<Item = &StoredDocument> {
+    documents
+        .iter()
+        .filter(move |d| documents.len() <= limit || d.provenance == "SYNTAX")
+        .take(limit)
+}
+
+#[cfg(test)]
+#[test]
+fn capped_review_keeps_definitions_after_call_sites() {
+    let mut docs =
+        super::extraction::extract_path("demo.ts", b"function one(){two()} function two(){}")
+            .unwrap()
+            .documents;
+    docs.sort_by_key(|d| d.provenance == "SYNTAX");
+    assert!(docs.len() > 2);
+    assert_eq!(
+        risk_documents(&docs, 2)
+            .filter(|d| d.provenance == "SYNTAX")
+            .count(),
+        2
+    );
+}
+
 impl RiskBaseline {
     #[must_use]
     pub fn revision(&self) -> &str {
@@ -91,10 +121,7 @@ impl RiskBaseline {
         RiskBaseline {
             snapshot: stored.snapshot.clone(),
             path_hashes: stored.path_hashes.clone(),
-            symbols: stored
-                .documents
-                .iter()
-                .take(config.max_documents)
+            symbols: risk_documents(&stored.documents, config.max_documents)
                 .filter(|d| d.provenance == "SYNTAX")
                 .map(|d| {
                     (
@@ -284,7 +311,7 @@ impl Runtime {
         let mut current_by_id = BTreeMap::<u64, Vec<&StoredDocument>>::new();
         let mut names = BTreeSet::new();
         let mut calls = BTreeMap::<(&str, &str), Vec<&StoredDocument>>::new();
-        for d in self.stored.documents.iter().take(config.max_documents) {
+        for d in risk_documents(&self.stored.documents, config.max_documents) {
             if d.provenance == "SYNTAX" {
                 current
                     .entry((&d.path, &d.qualified_name))

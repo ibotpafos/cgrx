@@ -38,6 +38,12 @@ pub(super) fn summarize(
     let mut changes = Vec::new();
     let mut truncated = false;
     let mut ambiguous = false;
+    // At the symbol cap, a missing counterpart can be outside the scan.
+    // Matched definitions still have both sides of the comparison.
+    let cap = RuntimeConfig::default().max_documents;
+    let baseline_full = baseline.partial && baseline.symbols.len() >= cap;
+    let current_full =
+        stored.documents.len() > cap && current.values().map(Vec::len).sum::<usize>() >= cap;
     let mut targets = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut add = |path, symbol, kind: &str, contract: Option<bool>| {
         if changes.len() >= limit {
@@ -59,7 +65,7 @@ pub(super) fn summarize(
                     );
                 }
             }
-            (_, None) => add(path, symbol, "removed", Some(true)),
+            (_, None) if !current_full => add(path, symbol, "removed", Some(true)),
             _ => ambiguous = true,
         }
     }
@@ -71,7 +77,7 @@ pub(super) fn summarize(
             if previous.contains_key(&(path, symbol)) {
                 continue;
             }
-            if docs.len() == 1 {
+            if docs.len() == 1 && !baseline_full {
                 add(path, symbol, "added", None);
             } else {
                 ambiguous = true;

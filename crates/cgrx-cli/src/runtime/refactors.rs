@@ -529,6 +529,11 @@ fn has_block_after_keyword(tokens: &[String], keyword: &str) -> bool {
     })
 }
 
+pub(super) fn example_scorer(source: &str) -> impl Fn(&str) -> u16 + use<> {
+    let anchor = fingerprint_text(source);
+    move |other| similarity(&anchor, &fingerprint_text(other)).ordered_shingles
+}
+
 fn fingerprint_text(source: &str) -> RefactorFingerprint {
     let normalized = normalized_tokens(source);
     let shingles = normalized

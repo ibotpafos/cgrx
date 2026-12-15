@@ -128,6 +128,16 @@ pub trait ToolBackend: Send + Sync {
             "local repository required",
         ))
     }
+    fn implementation_examples(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "repository graph required",
+        ))
+    }
     fn prepare_task_context(
         &mut self,
         _task: &str,
@@ -741,7 +751,7 @@ impl Server {
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
-            "scan_risks" | "analyze_change_impact" | "validate_change" => {
+            "scan_risks" | "analyze_change_impact" | "review_change" | "validate_change" => {
                 let validate = call.name == "validate_change";
                 let mut arguments = call.arguments;
                 let mut flag = |name: &str| -> Result<bool, JsonRpcError> {
@@ -768,7 +778,8 @@ impl Server {
                         "expected base, run and incremental only",
                     ));
                 }
-                let impact = call.name == "analyze_change_impact";
+                let review = call.name == "review_change";
+                let impact = review || call.name == "analyze_change_impact";
                 if impact && (arguments.get("runs").is_some() || arguments.get("mode").is_some()) {
                     return Err(JsonRpcError::typed(
                         -32602,
@@ -822,7 +833,13 @@ impl Server {
                     backend.validate_change(args.base.as_deref(), run, incremental)
                 } else {
                     backend.scan_risks(
-                        if impact { "impact" } else { mode },
+                        if review {
+                            "review"
+                        } else if impact {
+                            "impact"
+                        } else {
+                            mode
+                        },
                         limit,
                         args.runs,
                         args.base.as_deref(),
@@ -960,7 +977,10 @@ impl Server {
                 )
             }
             "orient" => self.orient(from_value(call.arguments)?)?,
-            name @ ("prepare_task_context" | "prepare_change_plan" | "prepare_edit_bundle") => {
+            name @ ("prepare_task_context"
+            | "prepare_change_plan"
+            | "prepare_edit_bundle"
+            | "find_implementation_examples") => {
                 self.task_packet(from_value(call.arguments)?, name)?
             }
             "diagnose_failure" => self.diagnose(from_value(call.arguments)?)?,

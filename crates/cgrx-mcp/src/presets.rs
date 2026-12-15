@@ -124,6 +124,8 @@ impl Toolset {
                 "prepare_change_plan",
                 "prepare_edit_bundle",
                 "diagnose_failure",
+                "review_change",
+                "find_implementation_examples",
                 "analyze_change_impact",
                 "validate_change",
                 "papr_search_calls",
@@ -150,6 +152,8 @@ impl Toolset {
                 "prepare_change_plan",
                 "prepare_edit_bundle",
                 "diagnose_failure",
+                "review_change",
+                "find_implementation_examples",
                 "analyze_change_impact",
                 "validate_change",
                 "papr_search_calls",
@@ -297,7 +301,9 @@ mod tests {
         assert!(names.contains(&"validate_change"));
         assert!(names.contains(&"prepare_edit_bundle"));
         assert!(names.contains(&"diagnose_failure"));
-        assert_eq!(names.len(), 24);
+        assert!(names.contains(&"review_change"));
+        assert!(names.contains(&"find_implementation_examples"));
+        assert_eq!(names.len(), 26);
     }
 
     #[test]
@@ -314,7 +320,7 @@ mod tests {
         assert!(!names.contains(&"detect_dead_code"));
         assert!(!names.contains(&"prepare_candidate_patch"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 33);
+        assert_eq!(names.len(), 35);
     }
 
     #[test]

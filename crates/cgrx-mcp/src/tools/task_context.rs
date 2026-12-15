@@ -122,6 +122,7 @@ impl Server {
                     .ok()
             });
             let graph = match name {
+                "find_implementation_examples" => backend.implementation_examples(task, &scope),
                 "prepare_change_plan" => backend.prepare_change_plan(task, &scope),
                 "prepare_task_context" => backend.prepare_task_context(task, &scope),
                 _ => backend.edit_evidence(task, &scope, diagnose),

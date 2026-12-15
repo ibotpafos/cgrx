@@ -169,6 +169,28 @@ remains an explicit coverage gap; the bounded prefix follows filesystem order.
 See [installation](docs/installation.md) for OpenCode, binary installation,
 updates, uninstalling and troubleshooting.
 
+For examples from the current project, call `find_implementation_examples`
+with `{"task":"buildPreviewUrl"}` or a short description of the behavior.
+An exact function name selects an anchor. Use `paths` to disambiguate it
+and restrict results. The tool compares up to 48 candidates with the same
+extension using normalized token sequences, names and shared callees.
+It returns up to three other implementations under `definitions`, with
+source, ranking evidence in `basis`, callers, dependencies and test hints.
+Descriptions use task search. The usual task budget and memory options apply.
+Test files are excluded from implementation results.
+
+To review local changes call `review_change` with `{}` or
+`{"base":"HEAD~1","limit":10}`. The default base is HEAD and the default
+section limit is 20 (1–50). In multi-repository mode include `repo` in
+both calls. The review lists affected consumers and tests, retained calls
+to removed targets, declaration changes, matching normalized bodies and
+reciprocal calls between functions in different files. These are review
+candidates. A reciprocal call can predate the change. A missing test hint
+does not prove missing coverage. For up to three files without graph or
+filename hints, review also looks for literal paths in tracked test files.
+Check `partial`, `coverage_gaps` and `truncated` before drawing conclusions.
+Neither tool edits code or runs tests.
+
 For read-only editing context in standard or full MCP, call
 `prepare_edit_bundle` with `{"task":"refreshSession"}`. Optional `paths`
 restrict graph results. Each verified definition includes a one-based line,
@@ -521,6 +543,8 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | prepare_change_plan | Ranked change candidates and ordered review, edit and test steps |
 | prepare_edit_bundle | Verified source ranges, declarations, callers and tests |
 | diagnose_failure | Map sanitized log locations to source, local changes and related symbols |
+| find_implementation_examples | Rank reusable implementations, show code and related tests |
+| review_change | Review diff candidates, consumers and test hints |
 | analyze_change_impact | Changed definitions, consumer review, retained calls and test suggestions |
 | validate_change | [Preview or run local tests, lint and type checks](#validate-a-change) |
 | expand | Follow-up context using a returned handle |

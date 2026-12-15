@@ -65,6 +65,16 @@ try {
    }
    await invoke('check_index_coverage',{paths:['service.ts']});
    assert.deepEqual((await invoke('analyze_change_impact',{})).text.changes,[]);
+   const clean=(await invoke('review_change',{})).text;
+   assert.deepEqual(clean.findings,[]);
+   const examples=(await invoke('find_implementation_examples',{task:'alpha',include_memory:false})).text;
+   assert.equal(examples.definitions[0].symbol,'beta');
+   assert.match(examples.definitions[0].source,/v \+ 1/);
+   assert.ok(examples.definitions[0].basis);
+   assert.ok(examples.definitions.every(d=>d.symbol!=='alpha'));
+   assert.deepEqual((await invoke('find_implementation_examples',{task:'alpha',paths:['missing/**']})).text.definitions,[]);
+   await invoke('review_change',{run:true},e=>e.data?.code==='cgrx.invalid_arguments');
+   await invoke('find_implementation_examples',{task:' '},e=>e.data?.code==='cgrx.invalid_arguments');
    assert.equal((await invoke('validate_change',{})).text.status,'unconfigured');
    await invoke('validate_change',{command:'anything'},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('validate_change',{run:'yes'},e=>e.data?.code==='cgrx.invalid_arguments');
@@ -162,6 +172,13 @@ try {
    fs.writeFileSync(path.join(repo,'service.ts'),before.replace('https://example.invalid/api','configured-at-runtime'));
    await invoke('list_quality_candidates',{include_inactive:true});
    const resolved=await invoke('update_quality_candidate_status',{finding_id:c.finding_id,status:'fixed',expected_version:1,reason:'fixture endpoint removed after review'});assert.equal(resolved.raw.still_detected,false);
+   fs.writeFileSync(path.join(repo,'service.ts'),before.replace('alpha(x: number)','alpha(x: string)'));
+   const review=(await invoke('review_change',{})).text;
+   assert.ok(review.findings.some(f=>f.rule==='CONTRACT_CHANGED' && f.line===1 && f.symbol==='alpha'));
+   assert.ok(review.findings.some(f=>f.rule==='NO_TEST_HINT'));
+   assert.ok(review.consumers.some(f=>f.caller==='caller'));
+   fs.writeFileSync(path.join(repo,'service.ts'),before);
+   assert.deepEqual((await invoke('review_change',{})).text.findings,[]);
    assert.deepEqual([...covered].sort(),tools.map(t=>t.name).sort(),'every advertised tool needs a contract case');
    console.log(`CONTRACT_PASS profile=${profile} tools=${covered.size} expected_negative=${expectedErrors} sdk=1.25.2`);
   } finally {await client.close();}

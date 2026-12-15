@@ -373,6 +373,58 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_review_change_reciprocal_calls_require_both_edges(self):
+        (self.a / "a.ts").write_text(
+            "import { second } from './b'; export function first() { second() }")
+        other = self.a / "b.ts"
+        other.write_text("import { first } from './a'; export function second() { first() }")
+        client = self.client()
+
+        def cycles():
+            return [f for f in client.tool("review_change", self.a)["findings"]
+                    if f["rule"] == "RECIPROCAL_CALL"]
+
+        self.assertEqual(len(cycles()), 1)
+        other.write_text("export function second() { return 1 }")
+        self.assertEqual(cycles(), [])
+
+    def test_examples_follow_edits_scope_and_exclude_tests(self):
+        body = "export function makePreview(value: string) { return value.trim().toLowerCase(); }"
+        (self.a / "a.ts").write_text(body)
+        other = self.a / "b.ts"
+        other.write_text(body.replace("makePreview", "makeThumbnail"))
+        (self.a / "a.test.ts").write_text(body.replace("makePreview", "makeFixture"))
+        client = self.client()
+
+        def examples(**kwargs):
+            return client.tool("find_implementation_examples", self.a, task="makePreview",
+                               include_memory=False, **kwargs)["definitions"]
+
+        self.assertEqual([d["symbol"] for d in examples()], ["makeThumbnail"])
+        self.assertEqual(examples(paths=["a.ts"]), [])
+        other.write_text("export function unrelated() { return 7 }")
+        self.assertEqual(examples(), [])
+
+    def test_review_change_tracks_static_tests_and_duplicate_candidates(self):
+        source = self.a / "src/api/send/route.ts"
+        source.parent.mkdir(parents=True)
+        body = "export function submit(value: string) { return value.trim().toLowerCase(); }"
+        source.write_text(body)
+        (self.a / "wiring.test.mjs").write_text("const source = 'api/send/route.ts';")
+        for args in [["add", "."], ["-c", "user.name=Test", "-c",
+                                  "user.email=t@example.org", "commit", "-qm", "base"]]:
+            subprocess.run(["git", "-C", str(self.a), *args], check=True)
+        client = self.client()
+        source.write_text(body + "\n" + body.replace("submit", "duplicate"))
+        review = client.tool("review_change", self.a)
+        self.assertTrue(any(f["rule"] == "SIMILAR_BODY" for f in review["findings"]), review)
+        self.assertTrue(any(t["path"] == "wiring.test.mjs" and t["basis"] == "path_literal"
+                            for t in review["tests"]), review)
+        self.assertFalse(any(f["rule"] == "NO_TEST_HINT" for f in review["findings"]))
+        (self.a / "wiring.test.mjs").write_text("")
+        updated = client.tool("review_change", self.a)
+        self.assertTrue(any(f["rule"] == "NO_TEST_HINT" for f in updated["findings"]))
+
     def test_diagnose_failure_refreshes_ignored_imports_and_source(self):
         (self.a / ".gitignore").write_text("ignored.ts\n")
         entry = self.a / "entry.ts"

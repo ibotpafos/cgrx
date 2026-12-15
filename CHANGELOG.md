@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- After restarting standard or full MCP, use `review_change` to triage
+  local diffs and `find_implementation_examples` to find reusable code.
+  Oversized change scans prioritize definitions while reporting partial coverage.
+
 - Speed up repeated TypeScript graph checks for `diagnose_failure` and
   other MCP requests. No configuration change is needed.
 
