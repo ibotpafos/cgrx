@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep the next MCP request intact after rejecting an oversized frame.
+
 ## v0.1.0-alpha.28
 
 - Preserve TypeScript call edges when an installed config link points to the declared workspace package.

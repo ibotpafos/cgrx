@@ -581,6 +581,31 @@ fn multi_repo_memory_survives_eviction_restart_and_checks_current_sources() {
 }
 
 #[test]
+fn oversize_frame_preserves_the_next_request() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
+        .args(["serve", "--multi-repo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&vec![b'x'; 16 * 1024 * 1024]).unwrap();
+    input
+        .write_all(b"xx\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n")
+        .unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[1]["id"], 42);
+}
+
+#[test]
 fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
     let d = Dir::new();
     let repo = d.repo("working-recall", "fn parse() {}\n");

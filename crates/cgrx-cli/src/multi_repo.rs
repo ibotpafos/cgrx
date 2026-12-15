@@ -235,14 +235,8 @@ pub(super) fn read_stdio_frames() -> mpsc::Receiver<Result<String, String>> {
                     // The take() limit stopped mid-line: drain the remainder
                     // so the next read resyncs at a frame boundary, then
                     // report the oversize frame without ending the session.
-                    let mut sink = [0_u8; 8192];
-                    loop {
-                        match input.read(&mut sink) {
-                            Ok(0) => return,
-                            Ok(count) if sink[..count].contains(&b'\n') => break,
-                            Ok(_) => {}
-                            Err(_) => return,
-                        }
+                    if input.skip_until(b'\n').is_err() {
+                        return;
                     }
                     Err("MCP frame exceeds 16MiB".to_owned())
                 }
