@@ -4,7 +4,6 @@
 //! function) and related helper functions for Go module resolution,
 //! call target splitting, and qualifier matching.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -227,11 +226,11 @@ pub(super) fn rebuild_arcs_with_cargo(
     let cargo = crate::cargo_roots::CargoRoots::new(cargo_manifests, rust_files);
     let ts_inventory = super::ts_helpers::ts_current_inventory(ts_files, path_hashes);
     let modules = ts_config_modules(ts_files, ts_resolution_configs);
-    let case_inventory = OnceCell::new();
-    let portable = |dependencies: &[String]| {
+    let mut case_inventory = None;
+    let mut portable = |dependencies: &[String]| {
         case_inventory
-            .get_or_init(|| TsCaseInventory::new(ts_files))
-            .portable_for(dependencies, ts_resolution_configs)
+            .get_or_insert_with(|| TsCaseInventory::new(ts_files, ts_resolution_configs))
+            .portable_for(dependencies)
     };
     let mut by_name = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     let mut syntax_by_path = BTreeMap::<&str, Vec<&StoredDocument>>::new();

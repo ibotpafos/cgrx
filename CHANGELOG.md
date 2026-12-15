@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Speed up graph refresh after TypeScript edits by sharing path checks
+  within each resolution pass. No configuration change is needed.
+
 - Set `graph_tests` in a trusted worktree's validation configuration to
   reuse successful isolated TypeScript tests after unrelated source edits.
   Incomplete import graphs fall back to normal incremental validation.

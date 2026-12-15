@@ -122,8 +122,9 @@ fn append_arcs<F: Borrow<TsFileFacts>>(
     let resolver = DeclarationResolver::new(files, modules);
     // The inventory is immutable for this reconstruction. Include every path,
     // even invalid and presence-only entries, in case-collision checks.
-    let cases = TsCaseInventory::new(stored);
     let local_configs = BTreeMap::new();
+    let mut cases = TsCaseInventory::new(stored, configs);
+    let mut local_cases = None;
     let mut portability = BTreeMap::new();
     let exact = |path: &str, span: [usize; 2]| {
         let mut matches = syntax
@@ -186,12 +187,12 @@ fn append_arcs<F: Borrow<TsFileFacts>>(
         // Distinct routes or local/module policies can expose different conflicts.
         let key = (resolved.module_dependency, resolved.dependencies.clone());
         if !*portability.entry(key).or_insert_with(|| {
-            let policy = if resolved.module_dependency {
-                configs
+            let inventory = if resolved.module_dependency {
+                &mut cases
             } else {
-                &local_configs
+                local_cases.get_or_insert_with(|| TsCaseInventory::new(stored, &local_configs))
             };
-            cases.portable_for(&resolved.dependencies, policy)
+            inventory.portable_for(&resolved.dependencies)
         }) {
             continue;
         }

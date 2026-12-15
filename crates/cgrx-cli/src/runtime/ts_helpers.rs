@@ -339,15 +339,24 @@ fn ts_portability_candidates(
     Some(folded)
 }
 
+const MAX_PROBE_TEXT: usize = 16 * 1024 * 1024;
+
 // All inventory entries count, even presence-only or invalid facts. Rebuild
 // from the current snapshot so additions and removals can change a proof.
 pub(super) struct TsCaseInventory<'a> {
     files: &'a BTreeMap<String, StoredTsFileFacts>,
+    configs: &'a BTreeMap<String, TsResolutionConfig>,
     folded: BTreeMap<String, Option<&'a str>>,
+    // Per reconstruction and resolution policy. Never reuse across edits.
+    candidates: BTreeMap<String, Option<BTreeMap<String, String>>>,
+    cached_bytes: usize,
 }
 
 impl<'a> TsCaseInventory<'a> {
-    pub(super) fn new(files: &'a BTreeMap<String, StoredTsFileFacts>) -> Self {
+    pub(super) fn new(
+        files: &'a BTreeMap<String, StoredTsFileFacts>,
+        configs: &'a BTreeMap<String, TsResolutionConfig>,
+    ) -> Self {
         let mut actual = BTreeMap::new();
         for path in files.keys() {
             actual
@@ -357,23 +366,97 @@ impl<'a> TsCaseInventory<'a> {
         }
         Self {
             files,
+            configs,
             folded: actual,
+            candidates: BTreeMap::new(),
+            cached_bytes: 0,
         }
     }
 
-    pub(super) fn portable_for(
-        &self,
-        dependencies: &[String],
-        configs: &BTreeMap<String, TsResolutionConfig>,
-    ) -> bool {
-        ts_portability_candidates(dependencies, self.files, configs).is_some_and(|expected| {
-            expected.iter().all(|(key, path)| {
-                self.folded
-                    .get(key)
-                    .is_none_or(|actual| *actual == Some(path.as_str()))
-            })
-        })
+    pub(super) fn portable_for(&mut self, dependencies: &[String]) -> bool {
+        // Evict only between proofs, never halfway through a conflict check.
+        if self.cached_bytes >= MAX_PROBE_TEXT {
+            self.candidates.clear();
+            self.cached_bytes = 0;
+        }
+        for path in dependencies {
+            let candidates = self.candidates.entry(path.clone()).or_insert_with(|| {
+                let mut expected = ts_portability_candidates(
+                    std::slice::from_ref(path),
+                    self.files,
+                    self.configs,
+                )?;
+                // Every file has to agree with known spellings. Only absent
+                // probes can still disagree across two otherwise valid files.
+                let mut valid = true;
+                expected.retain(|key, spelling| {
+                    if let Some(actual) = self.folded.get(key) {
+                        valid &= *actual == Some(spelling.as_str());
+                        return false;
+                    }
+                    self.cached_bytes += key.len() + spelling.len();
+                    true
+                });
+                valid.then_some(expected)
+            });
+            if candidates.is_none() {
+                return false;
+            }
+        }
+        if dependencies.len() < 2 {
+            return true;
+        }
+        let mut seen = std::collections::HashMap::new();
+        for path in dependencies {
+            for (key, spelling) in self.candidates[path].as_ref().expect("checked above") {
+                if seen
+                    .insert(key, spelling)
+                    .is_some_and(|old| old != spelling)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_ts_proofs_expand_each_source_once_and_detect_cross_file_conflicts() {
+    let files = [
+        ("one.ts", "./Worker"),
+        ("two.ts", "./worker"),
+        ("three.ts", "./other"),
+    ]
+    .into_iter()
+    .map(|(path, module)| {
+        let source = format!("import {{ f }} from '{module}'; export function call() {{ f(); }}");
+        (
+            path.to_owned(),
+            StoredTsFileFacts {
+                source_hash: Hash32(*blake3::hash(source.as_bytes()).as_bytes()),
+                facts: TsFileFacts::parse(path, source.as_bytes()),
+                inventory_only: false,
+            },
+        )
+    })
+    .collect();
+    let configs = BTreeMap::new();
+    let mut cases = TsCaseInventory::new(&files, &configs);
+    MODULE_EXPANSIONS.set(0);
+    for (a, b, expected) in [
+        ("one.ts", "three.ts", true),
+        ("two.ts", "three.ts", true),
+        ("one.ts", "two.ts", false),
+        ("one.ts", "one.ts", true),
+    ] {
+        assert_eq!(cases.portable_for(&[a.to_owned(), b.to_owned()]), expected);
+    }
+    assert_eq!(MODULE_EXPANSIONS.get(), 3);
+    cases.cached_bytes = MAX_PROBE_TEXT;
+    assert!(!cases.portable_for(&["one.ts".into(), "two.ts".into()]));
+    assert_eq!(MODULE_EXPANSIONS.get(), 5);
 }
 
 #[cfg(test)]
@@ -403,12 +486,12 @@ fn indexed_ts_case_inventory_matches_full_scan_for_presence_blockers() {
             expected
         );
         assert_eq!(
-            TsCaseInventory::new(&files).portable_for(&dependencies, &configs),
+            TsCaseInventory::new(&files, &configs).portable_for(&dependencies),
             expected
         );
     }
     files.retain(|key, _| key == path);
-    assert!(TsCaseInventory::new(&files).portable_for(&dependencies, &configs));
+    assert!(TsCaseInventory::new(&files, &configs).portable_for(&dependencies));
 }
 
 #[cfg(test)]
@@ -609,7 +692,7 @@ pub(super) fn plan_with_probes(
         );
         if !candidates.is_empty()
             && candidates.len() <= 131_072
-            && candidates.iter().map(String::len).sum::<usize>() <= 16 * 1024 * 1024
+            && candidates.iter().map(String::len).sum::<usize>() <= MAX_PROBE_TEXT
         {
             *probes = Some(TsProbes {
                 root: root.to_owned(),

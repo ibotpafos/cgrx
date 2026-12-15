@@ -4,7 +4,7 @@
 //! source collection, watch scan paths, index normalization, and qualified call
 //! gap refreshing.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -568,112 +568,106 @@ pub(super) fn refresh_proof_gaps(stored: &mut StoredIndex) {
     if cgrx_languages::EXPERIMENTAL_JAVASCRIPT_ENABLED {
         super::javascript_resolution::normalize(stored);
     }
-    let dynamic_sites: BTreeMap<_, _> = stored
-        .documents
-        .iter()
-        .filter(|doc| {
-            doc.semantic_tags
+    // Keep one location string per site. The final coverage list is sorted
+    // independently, so the intermediate table needs no ordering.
+    struct Site<'a> {
+        kind: cgrx_core::RelationKind,
+        dynamic: Option<(&'a str, usize, usize)>,
+        proven: bool,
+    }
+    let mut sites = HashMap::new();
+    for doc in &stored.documents {
+        let dynamic = doc
+            .semantic_tags
+            .iter()
+            .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY");
+        if dynamic
+            || doc.go_import_path.is_some()
+            || (doc.path.ends_with(".py")
+                && doc.provenance == "CALLS"
+                && doc.semantic_tags.iter().any(|tag| tag == "EXACT_CALL"))
+            || (matches!(doc.provenance.as_str(), "CALLS" | "REFERENCES")
+                && super::php_resolution::is_php_path(&doc.path))
+            || doc
+                .semantic_tags
                 .iter()
-                .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY")
-        })
-        .map(|doc| {
-            (
-                format!("{}:{}-{}", doc.path, doc.span_start, doc.span_end),
-                (doc.path.clone(), doc.span_start, doc.span_end),
-            )
-        })
-        .collect();
-    let sites: BTreeMap<_, _> = stored
-        .documents
-        .iter()
-        .filter(|doc| {
-            doc.go_import_path.is_some()
-                || (doc.path.ends_with(".py")
-                    && doc.provenance == "CALLS"
-                    && doc.semantic_tags.iter().any(|tag| tag == "EXACT_CALL"))
-                || (matches!(doc.provenance.as_str(), "CALLS" | "REFERENCES")
-                    && super::php_resolution::is_php_path(&doc.path))
-                || doc
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "GO_LOCAL_CONSTRUCTOR_CALL")
-                || doc
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "JAVA_CONSTRUCTOR_CALL")
-                || doc.semantic_tags.iter().any(|tag| {
-                    matches!(
-                        tag.as_str(),
-                        "TS_IMPORT_CALL"
-                            | "TS_IMPORT_REJECTED"
-                            | "TS_IMPORT_BINDING"
-                            | "TS_DECLARATION_REFERENCE"
-                    )
-                })
-                || doc
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY")
-                || doc.path.ends_with(".rs")
-                    && doc.provenance == "CALLS"
-                    && doc.qualified_name.contains("::")
-        })
-        .map(|doc| {
-            (
-                format!("{}:{}-{}", doc.path, doc.span_start, doc.span_end),
-                match doc.provenance.as_str() {
-                    "REFERENCES" => cgrx_core::RelationKind::References,
-                    "IMPORTS" => cgrx_core::RelationKind::Imports,
-                    _ => cgrx_core::RelationKind::Calls,
-                },
-            )
-        })
-        .collect();
+                .any(|tag| tag == "GO_LOCAL_CONSTRUCTOR_CALL")
+            || doc
+                .semantic_tags
+                .iter()
+                .any(|tag| tag == "JAVA_CONSTRUCTOR_CALL")
+            || doc.semantic_tags.iter().any(|tag| {
+                matches!(
+                    tag.as_str(),
+                    "TS_IMPORT_CALL"
+                        | "TS_IMPORT_REJECTED"
+                        | "TS_IMPORT_BINDING"
+                        | "TS_DECLARATION_REFERENCE"
+                )
+            })
+            || doc.path.ends_with(".rs")
+                && doc.provenance == "CALLS"
+                && doc.qualified_name.contains("::")
+        {
+            let kind = match doc.provenance.as_str() {
+                "REFERENCES" => cgrx_core::RelationKind::References,
+                "IMPORTS" => cgrx_core::RelationKind::Imports,
+                _ => cgrx_core::RelationKind::Calls,
+            };
+            let location = format!("{}:{}-{}", doc.path, doc.span_start, doc.span_end);
+            let site = sites.entry(location).or_insert(Site {
+                kind,
+                dynamic: None,
+                proven: false,
+            });
+            site.kind = kind;
+            if dynamic {
+                site.dynamic = Some((doc.path.as_str(), doc.span_start, doc.span_end));
+            }
+        }
+    }
     if sites.is_empty() {
         return;
     }
-    let proven: BTreeSet<_> = stored
-        .arcs
-        .iter()
-        .filter_map(|arc| {
-            let evidence = arc.evidence.as_ref()?;
-            let location = format!(
+    for arc in &stored.arcs {
+        if let Some(evidence) = &arc.evidence
+            && evidence.is_definitive()
+            && stored.path_hashes.get(&evidence.path) == Some(&evidence.source_hash)
+            && let Some(site) = sites.get_mut(&format!(
                 "{}:{}-{}",
                 evidence.path, evidence.span.start, evidence.span.end
-            );
-            (evidence.is_definitive()
-                && stored.path_hashes.get(&evidence.path) == Some(&evidence.source_hash)
-                && sites.get(&location) == Some(&arc.kind))
-            .then_some(location)
-        })
-        .collect();
+            ))
+            && site.kind == arc.kind
+        {
+            site.proven = true;
+        }
+    }
     stored
         .coverage
         .dynamic_dispatch
         .retain(|location| !sites.contains_key(location));
-    stored.coverage.dynamic_dispatch.extend(
-        sites
-            .keys()
-            .filter(|site| !proven.contains(*site) && !dynamic_sites.contains_key(*site))
-            .cloned(),
-    );
-    let unresolved_dynamic = dynamic_sites
-        .iter()
-        .filter(|(location, _)| !proven.contains(*location))
-        .map(|(location, (path, start, end))| (path.as_str(), *start, *end, location.as_str()))
-        .collect();
-    stored.coverage.dynamic_dispatch.extend(
-        outermost_dynamic_sites(unresolved_dynamic)
-            .into_iter()
-            .map(str::to_owned),
-    );
+    let mut unresolved_dynamic = Vec::new();
+    for (location, site) in sites {
+        if site.proven {
+            continue;
+        }
+        if let Some((path, start, end)) = site.dynamic {
+            unresolved_dynamic.push((path, start, end, location));
+        } else {
+            stored.coverage.dynamic_dispatch.push(location);
+        }
+    }
+    stored
+        .coverage
+        .dynamic_dispatch
+        .extend(outermost_dynamic_sites(unresolved_dynamic));
     stored.coverage.dynamic_dispatch.sort();
     stored.coverage.dynamic_dispatch.dedup();
 }
 
 // Sort by file, then opening position, with enclosing spans first. A running
 // maximum end replaces comparing every unresolved site with every other site.
-fn outermost_dynamic_sites<'a>(mut sites: Vec<(&'a str, usize, usize, &'a str)>) -> Vec<&'a str> {
+fn outermost_dynamic_sites<T>(mut sites: Vec<(&str, usize, usize, T)>) -> Vec<T> {
     sites.sort_unstable_by_key(|(path, start, end, _)| (*path, *start, std::cmp::Reverse(*end)));
     let mut outer: Option<(&str, usize, usize)> = None;
     let mut result = Vec::new();
@@ -1195,7 +1189,9 @@ pub(super) fn rebuild_refreshed_arcs(stored: &StoredIndex) -> Vec<StoredArc> {
         &stored.documents,
         &stored.path_hashes,
     ));
-    arcs.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
+    arcs.sort_by(|a, b| {
+        (a.source, a.target, a.kind, &a.evidence).cmp(&(b.source, b.target, b.kind, &b.evidence))
+    });
     arcs.dedup();
     arcs
 }
