@@ -106,7 +106,6 @@ fn span(value: [usize; 2]) -> Span {
     }
 }
 #[cfg(feature = "experimental-javascript")]
-#[cfg(feature = "experimental-javascript")]
 pub(crate) fn callable_name<'a>(node: Node<'a>, _source: &[u8]) -> Option<Node<'a>> {
     match node.kind() {
         "function_declaration" | "method_definition" => node
