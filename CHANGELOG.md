@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Open large TypeScript worktrees faster by indexing filename case once per dependency check pass and avoiding duplicate import and reference resolution on refresh. No reindex or configuration change is needed.
+
 - Speed up repeated TypeScript worktree checks and large MCP `status` reports.
   Removed untracked files now disappear from excluded-path counts on refresh.
   No configuration changes are required.

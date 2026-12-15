@@ -984,16 +984,8 @@ pub(super) fn rebuild_arcs_with_cargo(
     }
     append_reference_arcs(documents, path_hashes, &by_name, &mut arcs);
     append_import_arcs(documents, path_hashes, &syntax_by_path, &by_name, &mut arcs);
-    super::ts_dependency_resolution::append_arcs(
-        documents,
-        path_hashes,
-        ts_files,
-        &ts_inventory,
-        ts_resolution_configs,
-        &modules,
-        &syntax_by_path,
-        &mut arcs,
-    );
+    // TypeScript imports and references are resolved once in refresh_proof_gaps,
+    // after merging compiler and syntax evidence.
     arcs.sort_by(|a, b| {
         (a.source, a.target, a.kind, &a.evidence).cmp(&(b.source, b.target, b.kind, &b.evidence))
     });

@@ -238,7 +238,8 @@ pub(super) fn ts_inventory_candidates<F: Borrow<StoredTsFileFacts>>(
     paths
 }
 
-pub(super) fn ts_paths_portable_for(
+#[cfg(test)]
+fn ts_paths_portable_for(
     dependencies: &[String],
     ts_files: &BTreeMap<String, StoredTsFileFacts>,
     configs: &BTreeMap<String, TsResolutionConfig>,

@@ -65,8 +65,7 @@ use target_types::{
 use ts_config::TsResolutionConfig;
 use ts_helpers::{
     is_ts_inventory_path, is_ts_resolution_config, remove_path, source_fingerprint,
-    ts_config_modules, ts_config_supported_for, ts_path_is_plain, ts_paths_portable_for,
-    ts_resolution_config_supported,
+    ts_config_modules, ts_config_supported_for, ts_path_is_plain, ts_resolution_config_supported,
 };
 #[cfg(test)]
 use ts_helpers::{scan_ts_inventory, scan_ts_inventory_cached, store_ts_presence_blocker};

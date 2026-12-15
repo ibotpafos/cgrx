@@ -7,6 +7,7 @@ use cgrx_languages::ts_declarations::{DeclarationResolver, DependencyUse, Resolv
 use cgrx_languages::ts_imports::TsFileFacts;
 
 use super::ts_config::{self, TsResolutionConfig};
+use super::ts_helpers::TsCaseInventory;
 use super::{StoredArc, StoredDocument, StoredIndex, StoredTsFileFacts};
 
 pub(super) fn normalize(stored: &mut StoredIndex) {
@@ -72,12 +73,11 @@ fn dependencies_current(
     files: &BTreeMap<String, StoredTsFileFacts>,
     configs: &BTreeMap<String, TsResolutionConfig>,
     augmentations_current: bool,
-    portability: &mut BTreeMap<(bool, Vec<String>), bool>,
 ) -> bool {
     if !augmentations_current {
         return false;
     }
-    let current = if !resolved.module_dependency {
+    if !resolved.module_dependency {
         resolved.dependencies.iter().all(|path| {
             files
                 .get(path)
@@ -96,26 +96,11 @@ fn dependencies_current(
                         .all(|(path, hash)| hashes.get(path) == Some(hash))
                 })
         })
-    };
-    if !current {
-        return false;
     }
-    // The source/candidate/config maps cannot change within append_arcs. Keep
-    // the complete dependency chain and local/module policy in the key: a
-    // different route may expose different candidate or case collisions.
-    *portability
-        .entry((resolved.module_dependency, resolved.dependencies.clone()))
-        .or_insert_with(|| {
-            if resolved.module_dependency {
-                super::ts_paths_portable_for(&resolved.dependencies, files, configs)
-            } else {
-                super::ts_paths_portable_for(&resolved.dependencies, files, &BTreeMap::new())
-            }
-        })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn append_arcs<F: Borrow<TsFileFacts>>(
+fn append_arcs<F: Borrow<TsFileFacts>>(
     documents: &[StoredDocument],
     hashes: &BTreeMap<String, Hash32>,
     stored: &BTreeMap<String, StoredTsFileFacts>,
@@ -135,6 +120,10 @@ pub(super) fn append_arcs<F: Borrow<TsFileFacts>>(
             && hashes.get(path) != Some(&file.source_hash)
     });
     let resolver = DeclarationResolver::new(files, modules);
+    // The inventory is immutable for this reconstruction. Include every path,
+    // even invalid and presence-only entries, in case-collision checks.
+    let cases = TsCaseInventory::new(stored);
+    let local_configs = BTreeMap::new();
     let mut portability = BTreeMap::new();
     let exact = |path: &str, span: [usize; 2]| {
         let mut matches = syntax
@@ -191,14 +180,19 @@ pub(super) fn append_arcs<F: Borrow<TsFileFacts>>(
         let Some((kind, source, resolved)) = resolved else {
             continue;
         };
-        if !dependencies_current(
-            &resolved,
-            hashes,
-            stored,
-            configs,
-            augmentations_current,
-            &mut portability,
-        ) {
+        if !dependencies_current(&resolved, hashes, stored, configs, augmentations_current) {
+            continue;
+        }
+        // Distinct routes or local/module policies can expose different conflicts.
+        let key = (resolved.module_dependency, resolved.dependencies.clone());
+        if !*portability.entry(key).or_insert_with(|| {
+            let policy = if resolved.module_dependency {
+                configs
+            } else {
+                &local_configs
+            };
+            cases.portable_for(&resolved.dependencies, policy)
+        }) {
             continue;
         }
         let Some(target) = exact(&resolved.path, resolved.target)

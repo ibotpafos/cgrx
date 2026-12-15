@@ -555,6 +555,12 @@ snapshot identity, and whether the warmup or any measured sample observed a
 graph change. It is a tool microbenchmark; compare identical repositories,
 revisions, build profiles, and sample counts.
 
+To measure cold startup with an existing index, launch a fresh server for each
+sample and time from process creation through the first MCP `status` response.
+Use the same worktree and index generation. CGRX checks TypeScript imports
+and references again when opening the index and after worktree changes.
+The filename lookup used to check case conflicts is local to each pass.
+
 For end-to-end measurements, time the MCP `status` request separately.
 Start the server with `CGRX_STATUS_TIMINGS=1` and the full response profile
 to see `refresh_timing.refresh_us` and `refresh_timing.lock_wait_us`.

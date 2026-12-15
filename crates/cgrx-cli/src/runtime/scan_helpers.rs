@@ -552,7 +552,6 @@ pub(super) fn normalize_stored(stored: &mut StoredIndex) {
         stored.arcs = migrated;
     }
     super::php_resolution::normalize(stored);
-    super::ts_dependency_resolution::normalize(stored);
     refresh_proof_gaps(stored);
     // QueryIndex stores positions into the normalized documents/arcs vectors.
     // Rebuild it unconditionally after every normalization pass so an early
@@ -564,6 +563,7 @@ pub(super) fn normalize_stored(stored: &mut StoredIndex) {
 // discharged only by the expected relation with a current source hash. The v1
 // coverage schema stores these binding gaps in its legacy dynamic_dispatch list.
 pub(super) fn refresh_proof_gaps(stored: &mut StoredIndex) {
+    super::ts_dependency_resolution::normalize(stored);
     super::python_import_resolution::normalize(stored);
     if cgrx_languages::EXPERIMENTAL_JAVASCRIPT_ENABLED {
         super::javascript_resolution::normalize(stored);

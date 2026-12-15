@@ -322,6 +322,33 @@ fn dependency_proofs_withdraw_on_export_source_or_resolution_changes_and_restore
 }
 
 #[test]
+fn reopened_dependencies_recheck_case_collisions_including_inventory_only_files() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import type {Payload} from './types'; export function caller(x: Payload) {}",
+        ),
+        ("types.ts", "export type Payload = string;"),
+    ]);
+    let original = f.stored();
+    let mut blocker = original["ts_files"]["types.ts"].clone();
+    blocker["inventory_only"] = serde_json::json!(true);
+    // Publish a second spelling even on case-insensitive filesystems.
+    for (path, expected) in [("Other.ts", 1), ("Types.ts", 0), ("elsewhere.ts", 1)] {
+        let mut nodes = original.clone();
+        nodes["ts_files"][path] = blocker.clone();
+        publish_metadata(&mut f, nodes);
+        for kind in ["IMPORTS", "REFERENCES"] {
+            assert_eq!(
+                dependency_targets(&f, kind).len(),
+                expected,
+                "{path} {kind}"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_or_hash_mismatched_dependency_ledger_never_retains_a_proven_arc() {
     for missing in [true, false] {
         let mut f = Fixture::new(&[
