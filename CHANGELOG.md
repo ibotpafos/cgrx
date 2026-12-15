@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Repeat lexical searches on the same graph without rescanning all symbols. After the first quality request, detected edits wake background analysis immediately.
+
 - Read up to 16 definitions with one `get_code_snippet` request. Supply a file hash and replacement per symbol to preview one verified patch across files.
 
 - Multi-repo memory searches and ordinary records can use a verified snapshot without loading the graph. No settings change is required.

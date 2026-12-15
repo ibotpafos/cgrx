@@ -439,6 +439,11 @@ resolver class. `depth` defaults to 1 and is capped at 4; transitive rows includ
 `hop` and the immediate `via` target so every step remains inspectable. It fails
 on ambiguous symbols unless `path` or `symbol_ref` disambiguates them.
 
+Repeated lexical `search_graph` calls still check the worktree first. Each
+runtime keeps up to eight recent pages in memory, skipping responses larger
+than 64 KiB of JSON. Reuse requires the same graph, query, scope, language,
+body option, offset and limit. AST searches read current source separately.
+
 For several definitions, call `get_code_snippet` with `symbols` instead of
 `symbol`. Multi-repo clients also supply the absolute worktree root in `repo`.
 

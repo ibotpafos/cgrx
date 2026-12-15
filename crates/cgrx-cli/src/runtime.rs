@@ -71,7 +71,7 @@ use ts_helpers::{
 #[cfg(test)]
 use ts_helpers::{scan_ts_inventory, scan_ts_inventory_cached, store_ts_presence_blocker};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -568,6 +568,12 @@ impl GraphPublication {
 
 type OverlayEdit = Box<dyn FnOnce(&mut StoredIndex)>;
 
+struct SearchPage {
+    graph: Weak<StoredIndex>,
+    key: blake3::Hash,
+    result: Value,
+}
+
 pub struct Runtime {
     quality_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality_deadline: Option<std::time::Instant>,
@@ -576,6 +582,7 @@ pub struct Runtime {
     publication: GraphPublication,
     similarity_background: refactors::SimilarityBackground,
     architecture_cache: RwLock<BTreeMap<String, Value>>,
+    search_pages: RwLock<VecDeque<SearchPage>>,
     bm25_cache: Bm25Cache,
     base_snapshot: RepoSnapshot,
     base_path_hashes: BTreeMap<String, Hash32>,
@@ -729,14 +736,41 @@ impl Runtime {
                 "language must be one of typescript, javascript, go, java, python, rust, c, cpp, php, swift, or kotlin",
             ));
         }
-        self.search_graph_page_with_matcher(
+        // A weak identity never pins an old graph. Even a mutation with the
+        // same revision (e.g. changed coverage) detaches it via Arc::make_mut.
+        let graph = Arc::downgrade(&self.stored.0);
+        // Search literals can be paths. This key is local, never a portable ID.
+        let key = blake3::hash(
+            &serde_json::to_vec(&(query.trim(), scope, limit, offset, language, include_body))
+                .expect("search arguments serialize"),
+        );
+        if let Ok(pages) = self.search_pages.read()
+            && let Some(page) = pages
+                .iter()
+                .find(|p| p.key == key && p.graph.ptr_eq(&graph))
+        {
+            return Ok(page.result.clone());
+        }
+        let result = self.search_graph_page_with_matcher(
             query,
             scope,
             (limit, offset),
             language,
             include_body,
             path_in_scope,
-        )
+        )?;
+        if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
+            && let Ok(mut pages) = self.search_pages.write()
+        {
+            pages.retain(|p| p.graph.ptr_eq(&graph) && p.key != key);
+            pages.truncate(7);
+            pages.push_front(SearchPage {
+                graph,
+                key,
+                result: result.clone(),
+            });
+        }
+        Ok(result)
     }
 
     pub fn check_index_coverage(
@@ -1313,6 +1347,7 @@ impl Runtime {
             publication,
             similarity_background,
             architecture_cache: RwLock::new(BTreeMap::new()),
+            search_pages: Default::default(),
             bm25_cache: Bm25Cache::default(),
             changed_paths: BTreeSet::new(),
             refresh_input_bytes: 0,

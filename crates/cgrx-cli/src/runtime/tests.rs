@@ -463,6 +463,39 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn lexical_pages_are_bounded_and_tied_to_one_publication() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("lexical-cache");
+        let search = |runtime: &Runtime, offset| {
+            runtime
+                .search_graph_page("target", &proof_scope(), 1, offset, None, false)
+                .unwrap()
+        };
+        let first = search(&runtime, 0);
+        assert_eq!(first["matches"][0]["symbol"], "target");
+        assert_eq!(search(&runtime, 0), first);
+        assert_eq!(runtime.search_pages.read().unwrap().len(), 1);
+        runtime
+            .search_graph_page("/api/example", &proof_scope(), 1, 0, None, true)
+            .unwrap();
+        let changed_options = runtime
+            .search_graph_page("target", &proof_scope(), 1, 0, Some("python"), false)
+            .unwrap();
+        assert_eq!(changed_options["matches"], json!([]));
+        for offset in 1..12 {
+            assert_eq!(search(&runtime, offset)["matches"], json!([]));
+        }
+        assert_eq!(runtime.search_pages.read().unwrap().len(), 8);
+        assert_eq!(search(&runtime, 0), first);
+        fs::write(repo.path().join("calls.rs"), "fn updated_target() {}\n").unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        assert_eq!(
+            search(&runtime, 0)["matches"][0]["symbol"],
+            "updated_target"
+        );
+        assert_eq!(runtime.search_pages.read().unwrap().len(), 1);
+    }
+
+    #[test]
     fn published_graph_survives_failed_and_successful_refreshes() {
         let (repo, state, mut runtime, _) = refresh_fixture("shared-graph");
         runtime.refresh(repo.path()).unwrap();

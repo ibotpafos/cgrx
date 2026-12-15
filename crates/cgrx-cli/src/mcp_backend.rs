@@ -211,6 +211,9 @@ impl RuntimeMcpBackend {
             self.risk_baseline = None;
         }
         if changed {
+            if let Some(worker) = &self.quality_worker {
+                worker.request_refresh();
+            }
             self.expansions.clear();
             self.expansion_order.clear();
             self.orient_preparations.clear();

@@ -271,7 +271,19 @@ impl Mcp {
     }
 
     fn start_with_options(cwd: &Path, profile: &str, usage_log: Option<&Path>) -> Self {
+        Self::start_with_poll(cwd, profile, usage_log, None)
+    }
+
+    fn start_with_poll(
+        cwd: &Path,
+        profile: &str,
+        usage_log: Option<&Path>,
+        poll: Option<u64>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
+        if let Some(ms) = poll {
+            command.env("CGRX_QUALITY_POLL_MS", ms.to_string());
+        }
         command
             .args(["serve", "--multi-repo", "--toolset", "full"])
             .env("CGRX_RESPONSE_PROFILE", profile)
@@ -785,6 +797,51 @@ fn mock_responses_follow_complete_requests_under_parallel_load() {
             });
         }
     });
+}
+
+#[test]
+fn graph_request_wakes_quality_before_next_idle_poll() {
+    let repo = Fixture::new();
+    let mut mcp = Mcp::start_with_poll(repo.path(), "full", None, Some(60000));
+    let initial = mcp.request(
+        "tools/call",
+        json!({"name":"get_quality_index_status","arguments":{"repo":repo.path()}}),
+    );
+    let report_path = repo
+        .path()
+        .join(".git/cgrx/managed/quality-worker-status.json");
+    let ready = |expected: &Value| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(bytes) = fs::read(&report_path)
+                && let Ok(report) = serde_json::from_slice::<Value>(&bytes)
+                && report["phase"] == "ready"
+                && report["snapshot"] == *expected
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no background report for {expected}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    ready(&initial["result"]["structuredContent"]["requested_snapshot"]);
+    let search = |mcp: &mut Mcp| {
+        mcp.request(
+            "tools/call",
+            json!({"name":"search_graph","arguments":{"repo":repo.path(),"query":"target"}}),
+        )
+    };
+    let before = search(&mut mcp);
+    let repeated = search(&mut mcp);
+    assert_eq!(before["result"], repeated["result"]);
+    fs::write(repo.path().join("main.rs"), "pub fn edited_target() {}\n").unwrap();
+    let changed = search(&mut mcp);
+    let page = &changed["result"]["structuredContent"];
+    assert_eq!(page["matches"][0]["symbol"], "edited_target", "{changed}");
+    ready(&page["snapshot"]);
 }
 
 #[test]

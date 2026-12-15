@@ -19,11 +19,17 @@ fn now() -> u64 {
 }
 pub struct QualityWorker {
     stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<()>, Condvar)>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
     join: Option<thread::JoinHandle<()>>,
     interval: Duration,
 }
 impl QualityWorker {
+    /// Coalesce edits, including publications during an in-flight scan.
+    pub fn request_refresh(&self) {
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_one();
+    }
+
     #[must_use]
     pub fn interval(&self) -> Duration {
         self.interval
@@ -32,7 +38,7 @@ impl QualityWorker {
 impl Drop for QualityWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.wake.1.notify_all();
+        self.request_refresh();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -122,7 +128,7 @@ impl Runtime {
     }
     pub fn start_quality_worker(&self, root: &Path) -> QualityWorker {
         let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let stopped = stop.clone();
         let signaled = wake.clone();
         let state = self.state_root.clone();
@@ -182,7 +188,8 @@ impl Runtime {
                     }
                 }
                 let guard = signaled.0.lock().unwrap();
-                let _wait = signaled.1.wait_timeout_while(guard, interval, |_| !stopped.load(Ordering::Acquire));
+                let (mut pending, _) = signaled.1.wait_timeout_while(guard, interval, |pending| !*pending && !stopped.load(Ordering::Acquire)).unwrap();
+                *pending = false;
             }
             if lease.is_some() {
                 let _ = Runtime::quality_write_json(&status_path, &json!({
@@ -223,6 +230,7 @@ impl Runtime {
                 Default::default(),
             ),
             architecture_cache: Default::default(),
+            search_pages: Default::default(),
             bm25_cache: Default::default(),
             base_snapshot,
             base_path_hashes: Default::default(),
