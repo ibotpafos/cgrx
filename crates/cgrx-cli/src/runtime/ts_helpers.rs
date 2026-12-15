@@ -191,6 +191,13 @@ pub(super) fn ts_inventory_candidates<F: Borrow<StoredTsFileFacts>>(
     }) {
         let stored = stored.borrow();
         paths.insert(caller.clone());
+        // A failed probe such as icon.svg/index.ts is not a caller. Keep
+        // checking the path without discovering configs below a regular file.
+        if stored.inventory_only
+            && stored.source_hash == Hash32(*blake3::hash(b"CGRX_TS_UNREADABLE_SOURCE").as_bytes())
+        {
+            continue;
+        }
         let mut directory: Vec<_> = caller.split('/').collect();
         directory.pop();
         let mut ancestor = directory.clone();
@@ -443,6 +450,13 @@ pub(super) fn plan_ts_inventory_cached(
             &from, &mapped,
         ));
     }
+    // Recheck existing blockers even when their last importer was just removed.
+    candidates.extend(
+        ts_files
+            .iter()
+            .filter(|(_, file)| file.inventory_only)
+            .map(|(path, _)| path.clone()),
+    );
     let mut invalid_sources = Vec::new();
     let mut nested_boundary_cache = BTreeMap::new();
     for relative in candidates {

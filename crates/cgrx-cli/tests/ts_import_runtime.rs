@@ -1012,6 +1012,65 @@ fn nested_repository_candidate_is_presence_only() {
 }
 
 #[test]
+fn asset_import_does_not_create_config_paths_inside_a_file() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './icon.svg'; function caller(){ target(); }",
+        ),
+        ("icon.svg", "<svg/>"),
+    ]);
+    f.refresh();
+    let first = f.runtime.changed_paths();
+    f.refresh();
+    assert_eq!(f.runtime.changed_paths(), first);
+    assert!(
+        !first
+            .iter()
+            .any(|p| p.starts_with("icon.svg/") && p.ends_with("config.json"))
+    );
+}
+
+#[test]
+fn removed_ignored_manifest_leaves_inventory_after_import_is_removed() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './worker'; function caller(){ target(); }",
+        ),
+        (".gitignore", "worker/\n"),
+    ]);
+    fs::create_dir(f.root.join("worker")).unwrap();
+    fs::write(f.root.join("worker/package.json"), "{}").unwrap();
+    f.refresh();
+    let manifest = "worker/package.json".to_owned();
+    assert!(f.runtime.changed_paths().contains(&manifest));
+    fs::write(f.root.join("main.ts"), "function caller() {}").unwrap();
+    fs::remove_file(f.root.join(&manifest)).unwrap();
+    f.refresh();
+    assert!(!f.runtime.changed_paths().contains(&manifest));
+}
+
+#[test]
+fn ignored_source_added_after_index_stays_inventory_only_until_git_reports_it() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './worker'; function caller(){ target(); }",
+        ),
+        (".gitignore", "worker.ts\n"),
+    ]);
+    fs::write(f.root.join("worker.ts"), "export function target() {}").unwrap();
+    f.refresh();
+    assert!(f.targets().is_empty());
+    f.refresh();
+    assert!(f.targets().is_empty());
+    fs::write(f.root.join(".gitignore"), "").unwrap();
+    f.refresh();
+    assert_eq!(f.targets(), ["worker.ts"]);
+}
+
+#[test]
 fn ignored_source_promotes_when_git_makes_same_bytes_eligible() {
     let mut f = Fixture::new(&[
         (

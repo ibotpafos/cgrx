@@ -592,6 +592,7 @@ pub struct Runtime {
     ts_verified_fingerprints: BTreeMap<String, SourceFingerprint>,
     base_traversal_truncated: bool,
     untracked_scan_cache: Option<UntrackedScanCache>,
+    status_index: std::sync::Mutex<Option<git_helpers::StatusIndex>>,
     swift_compiler: swift_compiler::CompilerCache,
 }
 
@@ -875,21 +876,7 @@ impl Runtime {
         let root = root
             .canonicalize()
             .map_err(|error| RuntimeError::new("root", error.to_string()))?;
-        let status = git_bytes(
-            &root,
-            &[
-                "-c",
-                "core.untrackedCache=true",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "-z",
-                "--untracked-files=normal",
-                "--no-renames",
-                "--",
-            ],
-        )?;
+        let status = self.worktree_status(&root)?;
         let (revision, discovered) = refresh_status(&status)?;
         if revision != self.base_snapshot.repo_revision {
             return Err(RuntimeError::new(
@@ -910,6 +897,17 @@ impl Runtime {
         };
         let traversal_truncated = self.base_traversal_truncated || untracked_truncated;
         let mut candidates = self.changed_paths.clone();
+        // The TS inventory below rechecks filesystem-only resolution candidates
+        // (including paths under non-directories). Treating them as Git edits
+        // repeatedly removes blockers or promotes ignored files to sources.
+        candidates.retain(|path| {
+            self.base_path_hashes.contains_key(path)
+                || self
+                    .stored
+                    .ts_files
+                    .get(path)
+                    .is_none_or(|f| !f.inventory_only)
+        });
         candidates.extend(discovered);
         let previous_snapshot = self.stored.snapshot.clone();
         let mut refresh_input_bytes = 0_u64;
@@ -1355,6 +1353,7 @@ impl Runtime {
             ts_verified_fingerprints: BTreeMap::new(),
             base_traversal_truncated,
             untracked_scan_cache: None,
+            status_index: Default::default(),
             swift_compiler: Default::default(),
         }
     }

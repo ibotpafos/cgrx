@@ -240,6 +240,7 @@ impl Runtime {
             ts_verified_fingerprints: Default::default(),
             base_traversal_truncated: false,
             untracked_scan_cache: None,
+            status_index: Default::default(),
             swift_compiler: Default::default(),
         }
     }

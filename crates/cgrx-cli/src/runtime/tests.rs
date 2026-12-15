@@ -463,6 +463,77 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn private_status_index_tracks_changes_without_writing_the_real_index() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("private-status");
+        let root = repo.path().canonicalize().unwrap();
+        let index = root.join(".git/index");
+        let compare = |runtime: &Runtime| {
+            let before = fs::read(&index).unwrap();
+            let expected = git_bytes(
+                &root,
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "-z",
+                    "--untracked-files=normal",
+                    "--no-renames",
+                    "--",
+                ],
+            )
+            .unwrap();
+            let actual = runtime.worktree_status(&root).unwrap();
+            assert_eq!(
+                refresh_status(&actual).unwrap(),
+                refresh_status(&expected).unwrap()
+            );
+            assert_eq!(before, fs::read(&index).unwrap());
+        };
+        compare(&runtime);
+        assert!(runtime.status_index.lock().unwrap().is_none());
+        for i in 0..900 {
+            fs::write(root.join(format!("tracked-{i:04}.txt")), "data").unwrap();
+        }
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "many paths"]);
+        compare(&runtime);
+        let private = || {
+            runtime
+                .status_index
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .path()
+        };
+        let first = private();
+        assert!(first.is_file());
+        fs::write(root.join("new.rs"), "fn added() {}\n").unwrap();
+        fs::write(root.join("calls.rs"), "fn edited() {}\n").unwrap();
+        compare(&runtime);
+        fs::write(root.join(".gitignore"), "new.rs\n").unwrap();
+        compare(&runtime);
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        compare(&runtime);
+        assert_eq!(private(), first);
+        git(&root, &["add", "new.rs", "calls.rs"]);
+        compare(&runtime);
+        assert_ne!(private(), first);
+        assert!(!first.exists());
+        fs::remove_file(root.join("new.rs")).unwrap();
+        compare(&runtime);
+        fs::remove_file(private()).unwrap();
+        compare(&runtime);
+        git(&root, &["commit", "-qm", "advance"]);
+        compare(&runtime);
+        assert_eq!(
+            runtime.refresh(&root).unwrap_err().code(),
+            "revision_changed"
+        );
+    }
+
+    #[test]
     fn lexical_pages_are_bounded_and_tied_to_one_publication() {
         let (repo, _state, mut runtime, _) = refresh_fixture("lexical-cache");
         let search = |runtime: &Runtime, offset| {

@@ -132,6 +132,16 @@ include the absolute Git worktree root in **repo**. Example status arguments:
 ~~~
 
 CGRX writes its managed index under Git metadata, not into source files.
+For Git indexes between 64 KiB and 64 MiB, repeated checks can reuse Git's
+untracked-directory cache in a temporary private index. Each refresh runs
+`git status` and checks the original index for changes. The copy is local to
+one runtime and is removed when it closes normally. The normal read-only
+check remains available for alternate Git environments, split indexes,
+worktrees with `.gitmodules` and unavailable temporary storage. No Git
+configuration changes are needed.
+TypeScript checks still probe import candidates on disk. A newly created
+ignored module can affect resolution without becoming a searchable source
+until Git reports it as tracked or untracked.
 Managed MCP serving also supports Git repositories before their first commit:
 an explicit `unborn` revision represents an empty committed baseline while the
 graph reads current worktree files. Risk scans report `NO_COMMITTED_BASELINE`

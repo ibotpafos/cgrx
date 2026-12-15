@@ -170,21 +170,7 @@ impl Runtime {
         // The graph only hashes registered language packs. Git may report edits
         // to other first-party sources (for example C++ or Swift) that would
         // otherwise disappear from a change-risk report without a warning.
-        let status = git_bytes(
-            root,
-            &[
-                "-c",
-                "core.untrackedCache=true",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "-z",
-                "--untracked-files=normal",
-                "--no-renames",
-                "--",
-            ],
-        )?;
+        let status = self.worktree_status(root)?;
         let (revision, mut worktree_paths) = refresh_status(&status)?;
         if revision != self.base_snapshot.repo_revision {
             return Err(RuntimeError::new(

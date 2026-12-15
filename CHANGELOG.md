@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Speed up repeated worktree checks on larger repositories by keeping Git's directory cache in a disposable copy of the index. No setup is required.
+
+- Avoid rebuilding the TypeScript graph for unchanged asset imports. Newly discovered ignored files stay out of the source graph until Git reports them.
+
 - Repeat lexical searches on the same graph without rescanning all symbols. After the first quality request, detected edits wake background analysis immediately.
 
 - Read up to 16 definitions with one `get_code_snippet` request. Supply a file hash and replacement per symbol to preview one verified patch across files.

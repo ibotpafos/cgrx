@@ -4664,6 +4664,18 @@ fn refresh_does_not_rewrite_linked_worktree_git_index() {
 
 fn assert_refresh_preserves_git_index(linked: bool) {
     let primary = fixture_repository();
+    if linked {
+        // Exercise the private-index path as well as the small-index control.
+        for i in 0..400 {
+            fs::write(
+                primary.path().join(format!("{i}-{}.txt", "x".repeat(120))),
+                "",
+            )
+            .unwrap();
+        }
+        git(primary.path(), &["add", "."]);
+        git(primary.path(), &["commit", "-qm", "large index"]);
+    }
     let worktree = TestDirectory::new("readonly-refresh-linked");
     let repository = if linked {
         git(
@@ -4695,6 +4707,9 @@ fn assert_refresh_preserves_git_index(linked: bool) {
         .path()
         .join(String::from_utf8(located.stdout).unwrap().trim());
     let before = fs::read(&index).unwrap();
+    if linked {
+        assert!(before.len() >= 64 * 1024);
+    }
     let source_path = repository.path().join("main.py");
     let source = fs::read(&source_path).unwrap();
     // Advance mtime deterministically without changing bytes. Git's ordinary
