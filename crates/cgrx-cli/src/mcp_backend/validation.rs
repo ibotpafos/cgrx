@@ -14,6 +14,8 @@ struct Config {
     timeout_seconds: Option<u64>,
     #[serde(default)]
     independent_files: BTreeMap<String, Vec<PathBuf>>,
+    #[serde(default)]
+    graph_tests: bool,
 }
 
 // One last successful invocation per check, owned by this worktree backend.
@@ -88,6 +90,7 @@ fn key(
     files: &BTreeMap<String, blake3::Hash>,
     independent: Option<&Vec<PathBuf>>,
     cwd: &Path,
+    graph: Option<(blake3::Hash, &Path)>,
 ) -> Option<blake3::Hash> {
     let mut h = blake3::Hasher::new();
     let program = fs::metadata(&argv[0]).ok()?;
@@ -102,11 +105,25 @@ fn key(
         ))
         .ok()?,
     );
-    if independent.is_none() {
+    if let Some((digest, _)) = graph {
+        h.update(b"test-graph").update(digest.as_bytes());
+    } else if independent.is_none() {
         h.update(&serde_json::to_vec(&impact["snapshot"]).ok()?);
     }
     for (name, hash) in files {
         let path = Path::new(name);
+        // All reachable TS contents are already included in the graph hash.
+        // Preserve configs, declarations and changes outside the test workspace.
+        if let Some((_, workspace)) = graph
+            && path.starts_with(workspace)
+            && name.ends_with(".ts")
+            && !name.ends_with(".d.ts")
+            && !name.ends_with(".config.ts")
+            && !name.ends_with("setup.ts")
+            && !argv.iter().any(|a| cwd.join(a).ends_with(path))
+        {
+            continue;
+        }
         // Only exact operator declarations may narrow the dependency set.
         // Never omit files selected as command arguments.
         if independent.is_some_and(|paths| paths.iter().any(|p| p == path))
@@ -145,6 +162,7 @@ pub(super) fn validate(
     run: bool,
     incremental: bool,
     cache: &mut Cache,
+    runtime: &Runtime,
 ) -> Result<Value, BackendError> {
     let mut report = json!({"snapshot":impact["snapshot"],"base_revision":impact["base_revision"],
         "partial":impact["partial"],"truncated":impact["truncated"],"coverage_gaps":impact["coverage_gaps"],
@@ -208,6 +226,21 @@ pub(super) fn validate(
         .filter_map(|row| selected(&cwd, root, row["path"].as_str()?))
         .collect();
     incomplete |= tests.len() != impact["tests"].as_array().unwrap().len();
+    let graph_inputs = || {
+        let workspace = cwd.strip_prefix(root).ok()?;
+        let paths = tests
+            .iter()
+            .map(|p| Some(workspace.join(p.strip_prefix("./")?).to_str()?.to_owned()))
+            .collect::<Option<Vec<_>>>()?;
+        Some((runtime.test_dependency_hash(root, paths)?, workspace))
+    };
+    let graph = (run
+        && incremental
+        && cfg.graph_tests
+        && cfg.tests.is_some()
+        && !cfg.independent_files.contains_key("tests"))
+    .then(graph_inputs)
+    .flatten();
     let mut jobs = Vec::new();
     for (name, cmd, files) in [
         ("tests", cfg.tests, tests),
@@ -248,6 +281,7 @@ pub(super) fn validate(
                 files,
                 cfg.independent_files.get(*name),
                 &cwd,
+                if *name == "tests" { graph } else { None },
             )
         }) else {
             cache.remove(name);

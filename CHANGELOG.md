@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Set `graph_tests` in a trusted worktree's validation configuration to
+  reuse successful isolated TypeScript tests after unrelated source edits.
+  Incomplete import graphs fall back to normal incremental validation.
+
 - Use `validate_change` with `run: true` and `incremental: true` to reuse
   successful checks in the current worktree session. Omit `incremental`
   for fresh results after external changes.

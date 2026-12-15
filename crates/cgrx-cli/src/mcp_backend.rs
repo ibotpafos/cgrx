@@ -439,7 +439,8 @@ impl ToolBackend for RuntimeMcpBackend {
         let impact = self.scan_risks("impact", 50, None, base)?;
         let root = self.watch_root.as_ref().expect("managed risk scan");
         let mut next = std::mem::take(&mut self.validation_cache);
-        let mut report = validation::validate(root, &impact, run, incremental, &mut next)?;
+        let mut report =
+            validation::validate(root, &impact, run, incremental, &mut next, &self.runtime)?;
         if report["executed"] == true {
             self.refresh()?;
             if json!(self.runtime.snapshot()) != impact["snapshot"] {

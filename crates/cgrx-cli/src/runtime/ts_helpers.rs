@@ -121,6 +121,67 @@ pub(super) fn ts_config_supported_for(
     ts_config::nearest(path, configs).is_none_or(|config| config.supported)
 }
 
+impl super::Runtime {
+    /// Traverse the current TS graph from all selected tests. Recheck source
+    /// hashes because an omitted edge would incorrectly permit a cache hit.
+    pub fn test_dependency_hash(&self, root: &Path, tests: Vec<String>) -> Option<blake3::Hash> {
+        let mut pending = tests;
+        let mut seen = BTreeSet::new();
+        let mut digest = blake3::Hasher::new();
+        let mut budget = 4 * 1024 * 1024u64;
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let file = self.stored.ts_files.get(&path)?;
+            if seen.len() > 256
+                || file.inventory_only
+                || !file.facts.valid
+                || !path.ends_with(".ts")
+                || path.ends_with(".d.ts")
+            {
+                return None;
+            }
+            let full = root.join(&path);
+            if full.canonicalize().ok()? != full {
+                return None;
+            }
+            budget = budget.checked_sub(std::fs::metadata(&full).ok()?.len())?;
+            let source = std::fs::read(full).ok()?;
+            if Hash32(*blake3::hash(&source).as_bytes()) != file.source_hash {
+                return None;
+            }
+            digest
+                .update(path.as_bytes())
+                .update(&[0])
+                .update(&file.source_hash.0);
+            for module in cgrx_languages::ts_imports::static_modules(&path, &source)? {
+                if matches!(
+                    module.as_str(),
+                    "node:test" | "node:assert/strict" | "node:assert" | "vitest"
+                ) {
+                    continue;
+                }
+                let relative = if module.starts_with('.') {
+                    module
+                } else {
+                    ts_config::mapped(&path, &module, &self.stored.ts_resolution_configs)?
+                };
+                let mut candidates =
+                    cgrx_languages::ts_imports::module_candidates(&path, &relative)
+                        .into_iter()
+                        .filter(|p| root.join(p).try_exists().unwrap_or(true));
+                let target = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                pending.push(target);
+            }
+        }
+        (!seen.is_empty()).then(|| digest.finalize())
+    }
+}
+
 // Only immutable specifiers are deduplicated, within one source/pass. File,
 // config and directory witnesses are still re-observed on every refresh.
 pub(super) fn ts_module_specifiers(facts: &TsFileFacts) -> BTreeSet<&str> {

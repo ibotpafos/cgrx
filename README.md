@@ -736,6 +736,25 @@ only when the check cannot depend on those files, even transitively. Such
 checks use Git-visible content instead of the full graph digest. Files passed
 directly to the command always participate. MCP callers cannot set exclusions.
 
+For isolated TypeScript test commands, set `"graph_tests":true` in the
+worktree's `CGRX_VALIDATION` entry and call `validate_change` with
+`{"run":true,"incremental":true}`. No per-file exclusions are required.
+Use this only when the runner executes the selected tests and their local
+runtime dependencies follow static imports. Keep it off for workspace-wide
+commands, custom loaders, or implicit inputs such as fixtures read from
+arbitrary TypeScript files. Use a fresh run after changing external inputs.
+
+CGRX follows indexed `.ts` sources through relative imports, supported
+tsconfig aliases, side effects and re-exports. Type-only imports do not
+participate. The key includes the selected tests and reachable source
+hashes. Unrelated `.ts` edits under the command directory can reuse the
+test result. Declarations, `*.config.ts`, `*setup.ts`, other file types and
+changes outside that directory still invalidate it. If resolution fails,
+sources disagree with the index, runtime loading is detected, or traversal
+exceeds 256 files or 4 MiB, the usual whole-snapshot key applies. An explicit
+`independent_files.tests` takes precedence. Lint and type checking keep
+their existing scope because they can inspect files outside the test graph.
+
 Without a matching configuration the result is `unconfigured`. A changed
 graph snapshot during execution produces `stale`. Nonzero exits produce
 `failed`. Partial coverage, skipped checks, timeouts or launch errors prevent

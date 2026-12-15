@@ -390,6 +390,43 @@ class ResourceTests(unittest.TestCase):
         (self.a / "new/file.ts").write_text("export function fresh() {}")
         self.assertEqual(client.tool("analyze_change_impact", self.a)["changed_paths"], ["new/file.ts"])
 
+    def test_validate_change_graph_tests(self):
+        test = self.a / "main.test.ts"
+        test.write_text("import './bridge'; export function example() {}")
+        (self.a / "bridge.ts").write_text("export * from './leaf';")
+        leaf = self.a / "leaf.ts"
+        leaf.write_text("export const answer = 1")
+        other = self.a / "other.ts"
+        other.write_text("export const n = 1")
+        cmd = [sys.executable, "-c", "pass"]
+        config = {"cwd": ".", "tests": cmd, "typecheck": cmd, "graph_tests": True}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def run():
+            return client.tool("validate_change", self.a, run=True, incremental=True)["checks"]
+        self.assertFalse(run()["tests"]["cached"])
+        other.write_text("export const n = 2")
+        checks = run()
+        self.assertTrue(checks["tests"]["cached"])
+        self.assertFalse(checks["typecheck"]["cached"])
+        (self.a / "vitest.setup.ts").write_text("export const setup = true")
+        self.assertFalse(run()["tests"]["cached"])
+        leaf.write_text("export const answer = 2")
+        self.assertFalse(run()["tests"]["cached"])
+        (self.a / "settings.json").write_text("{}")
+        self.assertFalse(run()["tests"]["cached"])
+        # A second resolution candidate invalidates the narrow graph key.
+        conflict = self.a / "leaf.js"
+        conflict.write_text("export const answer = 3")
+        self.assertFalse(run()["tests"]["cached"])
+        other.write_text("export const n = 3")
+        self.assertFalse(run()["tests"]["cached"])
+        conflict.unlink()
+        for source in ["import('./leaf')", "import './missing'", "require('./leaf')"]:
+            test.write_text(source)
+            self.assertFalse(run()["tests"]["cached"])
+            other.write_text(other.read_text() + "\n")
+            self.assertFalse(run()["tests"]["cached"])
+
     def test_validate_change_incremental(self):
         test = self.a / "main.test.ts"
         test.write_text("export function example() {}")
