@@ -19,7 +19,12 @@ pub(super) struct Vectors(Mutex<HashMap<(bool, blake3::Hash), Vec<f32>>>);
 
 impl Vectors {
     // Separate query and passage namespaces. Never retain raw user text.
-    fn get(&self, texts: &[String], query: bool) -> io::Result<Vec<Vec<f32>>> {
+    fn get(
+        &self,
+        texts: &[String],
+        query: bool,
+        functions: &super::task_vectors::Functions,
+    ) -> io::Result<Vec<Vec<f32>>> {
         let keys: Vec<_> = texts
             .iter()
             .map(|t| (query, blake3::hash(t.as_bytes())))
@@ -30,6 +35,16 @@ impl Vectors {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.len() + texts.len() > CACHE_LIMIT {
             cache.clear();
+        }
+        // Avoid re-embedding indexed candidates after term postings are rebuilt.
+        if !query {
+            for key in &keys {
+                if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(*key)
+                    && let Some(row) = functions.cached(&key.1)
+                {
+                    slot.insert(row);
+                }
+            }
         }
         let missing: Vec<_> = keys
             .iter()
@@ -46,11 +61,11 @@ impl Vectors {
 }
 
 // FastEmbed normalizes E5 vectors, so their dot product is cosine similarity.
-fn cosine(query: &[f32], passage: &[f32]) -> f32 {
+pub(super) fn cosine(query: &[f32], passage: &[f32]) -> f32 {
     query.iter().zip(passage).map(|(x, y)| x * y).sum()
 }
 
-fn passage(doc: &StoredDocument) -> String {
+pub(super) fn passage(doc: &StoredDocument) -> String {
     let file = doc.path.rsplit('/').next().unwrap_or_default();
     let stem = file.split('.').next().unwrap_or_default();
     let mut words = identifier_tokens(&doc.qualified_name);
@@ -108,6 +123,7 @@ impl TaskIndex {
         scope: &mut ScopedQuery<'a, F>,
         documents: &[&'a StoredDocument],
         roots: &mut Vec<&'a StoredDocument>,
+        functions: &super::task_vectors::Functions,
     ) -> io::Result<()> {
         let mut queries = vec![task.to_owned()];
         if documents.len() > LIMIT {
@@ -118,7 +134,7 @@ impl TaskIndex {
                     .take(12),
             );
         }
-        let vectors = self.vectors.get(&queries, true)?;
+        let vectors = self.vectors.get(&queries, true, functions)?;
         let q = &vectors[0];
         let mut candidates = Vec::new();
         let mut seen = BTreeSet::new();
@@ -138,7 +154,7 @@ impl TaskIndex {
             // Recover vocabulary from the full utterance and high-confidence
             // individual words before ranking a second set of scoped postings.
             let words = vocabulary();
-            let topics = self.vectors.get(&words, false)?;
+            let topics = self.vectors.get(&words, false, functions)?;
             let mut expansion = BTreeSet::new();
             for (i, vector) in vectors.iter().enumerate() {
                 let scores = topics.iter().map(|topic| cosine(vector, topic));
@@ -187,10 +203,20 @@ impl TaskIndex {
         let descriptions: Vec<_> = candidates.iter().map(|d| passage(d)).collect();
         let scores = self
             .vectors
-            .get(&descriptions, false)?
+            .get(&descriptions, false, functions)?
             .into_iter()
             .map(|v| cosine(q, &v));
         let mut order: Vec<_> = candidates.into_iter().zip(scores).collect();
+        let dense = if documents.len() > LIMIT {
+            functions.nearest(documents, q)
+        } else {
+            Vec::new()
+        };
+        for &(doc, score) in &dense {
+            if seen.insert(doc.node_id) {
+                order.push((doc, score));
+            }
+        }
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
         // Reciprocal ranks keep scale differences between E5 and lexical
         // scores from deciding the result. Prefer graph-supported matches.
@@ -209,7 +235,12 @@ impl TaskIndex {
                 } else {
                     0.0
                 };
-                let score = rank(roots) + 1.4 * rank(&extras) + 0.4 / (4 + i) as f32 + graph;
+                let global = dense
+                    .iter()
+                    .position(|(r, _)| r.node_id == d.node_id)
+                    .map_or(0.0, |p| 0.55 / (1 + p) as f32);
+                let score =
+                    rank(roots) + 1.4 * rank(&extras) + 0.4 / (4 + i) as f32 + graph + global;
                 (d, score)
             })
             .collect();

@@ -2247,6 +2247,20 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn task_context_maps_common_russian_code_terms() {
+        for (term, expected) in [
+            ("статистики", "stats"),
+            ("хранилище", "storage"),
+            ("подключений", "connection"),
+            ("секрета", "secret"),
+            ("авторизации", "auth"),
+            ("аварии", "incident"),
+        ] {
+            assert_eq!(super::task_terms::russian_alias(term), Some(expected));
+        }
+    }
+
+    #[test]
     fn task_context_reuses_terms_only_for_an_unchanged_graph() {
         let (repo, _state, mut runtime, _) = refresh_fixture("task-index");
         let scope = proof_scope();

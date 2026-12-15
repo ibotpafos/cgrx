@@ -28,7 +28,7 @@ pub(super) fn embed_batch(texts: &[String]) -> Option<io::Result<Vec<Vec<f32>>>>
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if worker.is_none() {
-            *worker = Some(Worker::spawn(executable)?);
+            *worker = Some(Worker::spawn(Command::new(executable))?);
         }
         let result = worker.as_mut().expect("initialized worker").embed(texts);
         if result.is_err() {
@@ -48,6 +48,31 @@ pub(super) fn release() -> bool {
     released
 }
 
+/// Independent lifetime from request-scoped inference. Drop after the last batch.
+pub struct CodeIndexWorker(Worker);
+
+impl CodeIndexWorker {
+    pub fn start() -> io::Result<Self> {
+        let executable = std::env::current_exe()?;
+        // Lower scheduling priority only for the bulk pass, never for a request.
+        #[cfg(unix)]
+        if std::path::Path::new("/usr/bin/nice").is_file() {
+            let mut command = Command::new("/usr/bin/nice");
+            command.arg("-n").arg("10").arg(executable);
+            return Worker::spawn(command).map(Self);
+        }
+        Worker::spawn(Command::new(executable)).map(Self)
+    }
+
+    pub fn passages(&mut self, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+        if texts.is_empty() || texts.len() > 128 || !crate::code_model_available() {
+            return Err(io::Error::other("code embedding batch unavailable"));
+        }
+        let batch: Vec<_> = texts.iter().map(|t| format!("passage: {t}")).collect();
+        self.0.embed(&batch)
+    }
+}
+
 struct Worker {
     child: Child,
     input: Option<ChildStdin>,
@@ -56,8 +81,8 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(executable: &PathBuf) -> io::Result<Self> {
-        let mut child = Command::new(executable)
+    fn spawn(mut command: Command) -> io::Result<Self> {
+        let mut child = command
             .arg("__memory-embed")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

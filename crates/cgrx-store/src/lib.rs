@@ -17,7 +17,9 @@ pub use agent_memory::{
 pub use delta::{
     DeltaKey, DeltaOverlay, DeltaRecord, FreshnessError, PathChange, PathError, PathId,
 };
-pub use embedding_worker::{configure_memory_model_worker, serve_memory_model_worker};
+pub use embedding_worker::{
+    CodeIndexWorker, configure_memory_model_worker, serve_memory_model_worker,
+};
 pub use generation::{CrashInjection, CrashSite, GenerationReader, GenerationWriter};
 pub use memory::{
     DEFAULT_PRIVACY_TAG, DecisionRecord, MAX_CONFIDENCE, MAX_FACT_CHARS, MEMORY_SCHEMA_VERSION,

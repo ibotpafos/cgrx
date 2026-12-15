@@ -211,6 +211,7 @@ impl RuntimeMcpBackend {
             self.risk_baseline = None;
         }
         if changed {
+            self.runtime.refresh_task_vectors();
             if let Some(worker) = &self.quality_worker {
                 worker.request_refresh();
             }
@@ -515,7 +516,7 @@ impl ToolBackend for RuntimeMcpBackend {
     fn prepare_task_context(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
         self.refresh()?;
         self.runtime
-            .prepare_task_context(task, scope)
+            .prepare_mcp_task_context(task, scope)
             .map_err(runtime_backend_error)
     }
 

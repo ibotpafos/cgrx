@@ -11,6 +11,25 @@ pub(super) const MAX_ROOTS: usize = 3;
 const MAX_ROWS: usize = 6;
 
 impl Runtime {
+    pub fn refresh_task_vectors(&self) {
+        if self.stored.functions.active() {
+            self.stored.functions.start(&self.stored.graph);
+        }
+    }
+
+    pub fn prepare_mcp_task_context(
+        &self,
+        task: &str,
+        scope: &Scope,
+    ) -> Result<Value, RuntimeError> {
+        let mut result = self.prepare_task_context(task, scope)?;
+        if result["semantic"] == "e5" {
+            self.stored.functions.start(&self.stored.graph);
+            result["vector_index"] = self.stored.functions.status();
+        }
+        Ok(result)
+    }
+
     pub fn prepare_task_context(&self, task: &str, scope: &Scope) -> Result<Value, RuntimeError> {
         let stored = &*self.stored;
         let mut query = ScopedQuery::for_task(stored, scope, path_in_scope);
@@ -40,7 +59,14 @@ impl Runtime {
                 && identifier_tokens(task).len() >= 3
                 && cgrx_store::code_model_available()
             {
-                semantic = match index.hybrid(task, stored, &mut query, &documents, &mut roots) {
+                semantic = match index.hybrid(
+                    task,
+                    stored,
+                    &mut query,
+                    &documents,
+                    &mut roots,
+                    &self.stored.functions,
+                ) {
                     Ok(()) => "e5",
                     Err(_) => "unavailable",
                 };
@@ -222,7 +248,8 @@ impl Runtime {
         }
         Ok(
             json!({"snapshot":self.snapshot(),"definitions":definitions,"callers":callers,"dependencies":dependencies,
-            "tests":tests,"test_hints":hints,"truncated":truncated,"semantic":semantic}),
+            "tests":tests,"test_hints":hints,"truncated":truncated,"semantic":semantic,
+            "vector_index":self.stored.functions.status()}),
         )
     }
 }

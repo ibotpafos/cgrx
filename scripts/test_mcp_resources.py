@@ -394,6 +394,45 @@ class ResourceTests(unittest.TestCase):
         self.assertNotIn("reset_password", str(updated))
 
     @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_background_delta(self):
+        source = self.a / "main.rs"
+        common = "".join(f"fn draw_square_{i}() {{}}\n" for i in range(40))
+        target = self.a / "travel.rs"
+        source.write_text(common)
+        target.write_text('fn third() { println!("airport flight departure timetable"); }\n')
+        client = self.client(semantic=True)
+
+        def ready():
+            end = time.monotonic() + 30
+            while True:
+                data = client.tool("prepare_task_context", self.a,
+                                   task="Во сколько вылетает самолёт из аэропорта?", include_memory=False)
+                state = data["vector_index"]
+                if state["phase"] == "ready":
+                    self.assertEqual(state["ready"], state["total"])
+                    return state, [d["symbol"] for d in data["definitions"]]
+                self.assertEqual(state["phase"], "building")
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.1)
+
+        first, names = ready()
+        self.assertIn("third", names)
+        self.assertEqual(first["computed"], 41)
+        scoped = client.tool("prepare_task_context", self.a, paths=["main.rs"],
+                             task="Во сколько вылетает самолёт из аэропорта?", include_memory=False)
+        self.assertNotIn("third", [d["symbol"] for d in scoped["definitions"]])
+        target.write_text('fn third() { println!("bread butter cheese"); }\n')
+        changed, _ = ready()
+        self.assertEqual((changed["computed"], changed["reused"]), (1, 40))
+        target.unlink()
+        deleted, names = ready()
+        self.assertEqual((deleted["computed"], deleted["reused"]), (0, 40))
+        self.assertNotIn("third", names)
+        source.write_text("fn added() {}\n" + common)
+        added, _ = ready()
+        self.assertEqual((added["computed"], added["reused"]), (1, 40))
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
     def test_semantic_code_uses_body_and_isolates_scopes(self):
         (self.a / "main.rs").write_text(
             'fn first() { println!("rain and sunshine weather forecast"); }\n'
@@ -415,6 +454,7 @@ class ResourceTests(unittest.TestCase):
         cold = self.client(semantic=True, extra_env={"CGRX_MEMORY_MODEL_CACHE": str(self.fixture / "empty")})
         plain = cold.tool("prepare_task_context", self.a, task="bread butter sandwich", include_memory=False)
         self.assertEqual(plain["semantic"], "lexical")
+        self.assertEqual(plain["vector_index"]["phase"], "idle")
         self.assertEqual(plain["definitions"][0]["symbol"], "second")
         self.assertFalse((self.fixture / "empty").exists())
 

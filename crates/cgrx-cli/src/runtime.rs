@@ -33,6 +33,7 @@ mod target_types;
 mod task_context;
 mod task_semantic;
 mod task_terms;
+mod task_vectors;
 #[cfg(test)]
 mod tests;
 mod ts_config;
@@ -515,6 +516,7 @@ struct StoredPythonFileFacts {
 struct RuntimeGraph {
     graph: Arc<StoredIndex>,
     task_terms: std::sync::OnceLock<task_terms::TaskIndex>,
+    functions: task_vectors::Functions,
 }
 
 impl RuntimeGraph {
@@ -522,6 +524,7 @@ impl RuntimeGraph {
         Self {
             graph,
             task_terms: Default::default(),
+            functions: Default::default(),
         }
     }
 }
@@ -538,6 +541,7 @@ impl std::ops::DerefMut for RuntimeGraph {
     fn deref_mut(&mut self) -> &mut StoredIndex {
         // Postings use document positions and cannot survive even a reorder.
         self.task_terms.take();
+        self.functions.invalidate();
         Arc::make_mut(&mut self.graph)
     }
 }
@@ -881,6 +885,8 @@ impl Runtime {
 
     /// Replace the managed base after a successful strict refresh, keeping readers attached.
     pub fn install_refreshed(&mut self, mut next: Self) {
+        self.stored.functions.invalidate();
+        next.stored.functions = std::mem::take(&mut self.stored.functions);
         next.publication = self.publication.clone();
         next.publication.publish(&next.stored);
         *self = next;
