@@ -170,6 +170,22 @@ The first description search builds an in-memory term index for names, paths
 and the first 16 KiB of each definition body. Later queries reuse it until
 the graph changes. Exact symbol lookups skip this step. No reindex command
 or download is needed for term matching.
+
+With the multilingual E5 model already in the [local cache](docs/decision-memory.md),
+descriptions of three or more identifier tokens also use semantic search.
+For example, try `{"task":"Как восстановить доступ, если забыл пароль?"}`.
+Search combines the original term ranking, E5 vocabulary expansion, verified
+graph neighbors and similarity to short summaries of up to 32 definitions.
+Summaries use the symbol, filename and selected words from the first 480
+characters of code. The candidate limit can miss a relevant definition in a
+large project. Narrow `paths` or include an identifier to disambiguate.
+
+The `semantic` field reports `exact` for direct identifier matches, `e5` for
+hybrid ranking, `lexical` for term-only search and `unavailable` when inference
+fails and term results are retained. The graph caches up to 1,024 vectors
+in memory. A new task can take longer than a repeated one.
+Use `CGRX_MEMORY_EMBEDDINGS=off` to disable E5 for both code and memory.
+`include_memory:false` skips project notes while keeping local code search.
 Optional `paths` restrict graph results (up to 32 patterns). Leave them out
 to include callers and tests anywhere in the repository.
 

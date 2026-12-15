@@ -7,7 +7,7 @@ use cgrx_retrieval::identifier_tokens;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const MAX_ROOTS: usize = 3;
+pub(super) const MAX_ROOTS: usize = 3;
 const MAX_ROWS: usize = 6;
 
 impl Runtime {
@@ -17,6 +17,7 @@ impl Runtime {
         let documents = query.syntax_documents(stored);
         let pool = super::extraction::worker_pool()?;
         let mut roots = query.matching_symbols(stored, task.trim(), None);
+        let mut semantic = "exact";
         // Explicit compound identifiers anchor a request. Ordinary words
         // in prose compete on combined evidence instead of ending the search.
         if roots.is_empty() {
@@ -34,6 +35,16 @@ impl Runtime {
                 .task_terms
                 .get_or_init(|| pool.install(|| TaskIndex::build(&stored.documents)));
             roots = index.select(task, &stored.documents, |path| query.contains_path(path));
+            semantic = "lexical";
+            if !documents.is_empty()
+                && identifier_tokens(task).len() >= 3
+                && cgrx_store::code_model_available()
+            {
+                semantic = match index.hybrid(task, stored, &mut query, &documents, &mut roots) {
+                    Ok(()) => "e5",
+                    Err(_) => "unavailable",
+                };
+            }
         } else {
             roots.sort_by_key(|d| (test_document(d), std::cmp::Reverse(d.qualified_name.len())));
             roots.dedup_by_key(|d| d.node_id);
@@ -211,7 +222,7 @@ impl Runtime {
         }
         Ok(
             json!({"snapshot":self.snapshot(),"definitions":definitions,"callers":callers,"dependencies":dependencies,
-            "tests":tests,"test_hints":hints,"truncated":truncated}),
+            "tests":tests,"test_hints":hints,"truncated":truncated,"semantic":semantic}),
         )
     }
 }

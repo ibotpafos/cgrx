@@ -12,7 +12,7 @@ pub use agent_memory::{
     AgentMemoryHit, AgentMemoryInput, AgentMemoryPublication, AgentMemoryQuery, AgentMemoryRecall,
     AgentMemoryRecord, MemoryCapacityExceeded, MemoryCodeCandidate, MemoryCodeExcerpt,
     MemoryCodeLink, MemoryCodeRange, MemoryFreshness, MemoryKind, MemorySourceKind,
-    MemoryWriteUncertain, release_memory_model,
+    MemoryWriteUncertain, code_embeddings, code_model_available, release_memory_model,
 };
 pub use delta::{
     DeltaKey, DeltaOverlay, DeltaRecord, FreshnessError, PathChange, PathError, PathId,

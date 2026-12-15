@@ -31,6 +31,7 @@ mod swift_compiler;
 mod swift_resolution;
 mod target_types;
 mod task_context;
+mod task_semantic;
 mod task_terms;
 #[cfg(test)]
 mod tests;

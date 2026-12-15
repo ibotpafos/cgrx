@@ -18,6 +18,10 @@ pub fn configure_memory_model_worker(executable: PathBuf) -> io::Result<()> {
 }
 
 pub(super) fn embed(text: &str) -> Option<io::Result<Vec<f32>>> {
+    embed_batch(&[text.to_owned()]).map(|r| r.map(|mut rows| rows.remove(0)))
+}
+
+pub(super) fn embed_batch(texts: &[String]) -> Option<io::Result<Vec<Vec<f32>>>> {
     let executable = EXECUTABLE.get()?;
     Some((|| {
         let mut worker = WORKER
@@ -26,7 +30,7 @@ pub(super) fn embed(text: &str) -> Option<io::Result<Vec<f32>>> {
         if worker.is_none() {
             *worker = Some(Worker::spawn(executable)?);
         }
-        let result = worker.as_mut().expect("initialized worker").embed(text);
+        let result = worker.as_mut().expect("initialized worker").embed(texts);
         if result.is_err() {
             // Never retry a failed operation or replay a request.
             *worker = None;
@@ -47,7 +51,7 @@ pub(super) fn release() -> bool {
 struct Worker {
     child: Child,
     input: Option<ChildStdin>,
-    receive: mpsc::Receiver<io::Result<Vec<f32>>>,
+    receive: mpsc::Receiver<io::Result<Vec<Vec<f32>>>>,
     reader: Option<thread::JoinHandle<()>>,
 }
 
@@ -68,9 +72,12 @@ impl Worker {
                 let mut output = BufReader::new(output);
                 loop {
                     let response = read_frame(&mut output).and_then(|line| {
-                        let vector = serde_json::from_str::<Vec<f32>>(&line)
+                        let vector = serde_json::from_str::<Vec<Vec<f32>>>(&line)
                             .map_err(|_| io::Error::other("invalid embedding worker response"))?;
-                        if vector.len() != 384 || vector.iter().any(|v| !v.is_finite()) {
+                        if vector
+                            .iter()
+                            .any(|row| row.len() != 384 || row.iter().any(|v| !v.is_finite()))
+                        {
                             return Err(io::Error::other("invalid embedding worker vector"));
                         }
                         Ok(vector)
@@ -97,14 +104,19 @@ impl Worker {
         }
     }
 
-    fn embed(&mut self, text: &str) -> io::Result<Vec<f32>> {
+    fn embed(&mut self, text: &[String]) -> io::Result<Vec<Vec<f32>>> {
         let input = self.input.as_mut().expect("live worker stdin");
         serde_json::to_writer(&mut *input, text)?;
         input.write_all(b"\n")?;
         input.flush()?;
-        self.receive
+        let rows = self
+            .receive
             .recv_timeout(Duration::from_secs(120))
-            .map_err(|_| io::Error::other("embedding worker did not respond"))?
+            .map_err(|_| io::Error::other("embedding worker did not respond"))??;
+        if rows.len() != text.len() {
+            return Err(io::Error::other("incorrect embedding count"));
+        }
+        Ok(rows)
     }
 }
 
@@ -164,9 +176,9 @@ pub fn serve_memory_model_worker() -> io::Result<()> {
         })?;
     let mut output = io::stdout().lock();
     for line in receive {
-        let text: String = serde_json::from_str(&line)
+        let text: Vec<String> = serde_json::from_str(&line)
             .map_err(|_| io::Error::other("invalid embedding worker input"))?;
-        let vector = crate::agent_memory::embed_local(&text)?;
+        let vector = crate::agent_memory::embed_local_batch(&text)?;
         serde_json::to_writer(&mut output, &vector)?;
         output.write_all(b"\n")?;
         output.flush()?;

@@ -374,6 +374,51 @@ class ResourceTests(unittest.TestCase):
         self.assertFalse(cache.exists())
 
     @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_search_without_lexical_overlap(self):
+        (self.a / "main.rs").write_text(
+            "fn calculate_tax() {}\nfn archive_logs() {}\nfn select_font() {}\n"
+            "fn reset_password() {}\nfn send_reset_email() { reset_password(); }\n")
+        query = "Забыл секретную комбинацию для входа, как восстановить её?"
+        offline = self.client()
+        args = dict(task=query, include_memory=False)
+        self.assertEqual(offline.tool("prepare_task_context", self.a, **args)["definitions"], [])
+        client = self.client(semantic=True)
+        result = client.tool("prepare_task_context", self.a, **args)
+        self.assertEqual(result["semantic"], "e5")
+        self.assertIn("reset_password", [d["symbol"] for d in result["definitions"]])
+        self.assertEqual(result["memory_status"], "disabled")
+        self.assertEqual(client.tool("prepare_task_context", self.a, paths=["missing/**"], **args)["definitions"], [])
+        (self.a / "main.rs").write_text("fn calculate_tax() {}\n")
+        updated = client.tool("prepare_task_context", self.a, **args)
+        self.assertNotEqual(result["snapshot"], updated["snapshot"])
+        self.assertNotIn("reset_password", str(updated))
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_uses_body_and_isolates_scopes(self):
+        (self.a / "main.rs").write_text(
+            'fn first() { println!("rain and sunshine weather forecast"); }\n'
+            'fn second() { println!("bread butter cheese sandwich recipe"); }\n'
+            'fn third() { println!("airport flight departure timetable"); }\n'
+            'fn fourth() { println!("football match goals championship"); }\n')
+        (self.a / "other.rs").write_text("fn departure() {}")
+        query = "Во сколько вылетает самолёт из аэропорта?"
+        client = self.client(semantic=True)
+        for _ in range(2):
+            result = client.tool("prepare_task_context", self.a, task=query, include_memory=False, paths=["main.rs"])
+            self.assertEqual(result["definitions"][0]["symbol"], "third")
+            self.assertTrue(all(d["path"] == "main.rs" for d in result["definitions"]))
+        source = (self.a / "main.rs").read_text()
+        (self.a / "main.rs").write_text(source.replace("third", "temp").replace("first", "third").replace("temp", "first"))
+        changed = client.tool("prepare_task_context", self.a, task=query, include_memory=False, paths=["main.rs"])
+        self.assertEqual(changed["definitions"][0]["symbol"], "first")
+        self.assertEqual(client.tool("prepare_task_context", self.a, task="second", include_memory=False)["semantic"], "exact")
+        cold = self.client(semantic=True, extra_env={"CGRX_MEMORY_MODEL_CACHE": str(self.fixture / "empty")})
+        plain = cold.tool("prepare_task_context", self.a, task="bread butter sandwich", include_memory=False)
+        self.assertEqual(plain["semantic"], "lexical")
+        self.assertEqual(plain["definitions"][0]["symbol"], "second")
+        self.assertFalse((self.fixture / "empty").exists())
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
     def test_semantic_model_reloads_and_persistent_versions_survive(self):
         offline = self.client()
         saved = self.save(offline, self.a, fact="Swift operators retain exact compiler identity")

@@ -21,7 +21,10 @@ type Postings = HashMap<String, Vec<(usize, u8)>>;
 
 // Independent shards avoid locking during tokenization or merging large maps.
 // The graph owns this derived index; exact-symbol requests never build it.
-pub(super) struct TaskIndex(Vec<Postings>);
+pub(super) struct TaskIndex {
+    shards: Vec<Postings>,
+    pub(super) vectors: super::task_semantic::Vectors,
+}
 
 impl TaskIndex {
     pub(super) fn build(documents: &[StoredDocument]) -> Self {
@@ -29,8 +32,8 @@ impl TaskIndex {
             .len()
             .div_ceil(rayon::current_num_threads())
             .max(1);
-        Self(
-            documents
+        Self {
+            shards: documents
                 .par_chunks(chunk)
                 .enumerate()
                 .map(|(part, docs)| {
@@ -73,7 +76,8 @@ impl TaskIndex {
                     terms
                 })
                 .collect(),
-        )
+            vectors: Default::default(),
+        }
     }
 
     pub(super) fn select<'a>(
@@ -117,7 +121,7 @@ impl TaskIndex {
             .map(|s| stem_lexical_term(s))
             .collect();
         let mut ranked = Vec::new();
-        for shard in &self.0 {
+        for shard in &self.shards {
             let mut scores = HashMap::<usize, (usize, usize, usize)>::new();
             for term in &terms {
                 if let Some(list) = shard.get(*term) {
@@ -160,72 +164,82 @@ impl TaskIndex {
 
 // Conservative query expansion for common development vocabulary. Keep
 // original words for localized source text. Memory always sees the raw task.
-fn russian_alias(word: &str) -> Option<&'static str> {
+pub(super) fn russian_alias(word: &str) -> Option<&'static str> {
     if matches!(
         word,
         "прав" | "права" | "право" | "правам" | "правами" | "правах"
     ) {
         return Some("permission");
     }
-    const ROOTS: &[(&str, &str)] = &[
-        ("админ", "admin"),
-        ("пользовател", "user"),
-        ("профил", "profile"),
-        ("аккаунт", "account"),
-        ("уведомлен", "notification"),
-        ("непрочитан", "unread"),
-        ("счётчик", "count"),
-        ("счетчик", "count"),
-        ("документ", "document"),
-        ("договор", "contract"),
-        ("контракт", "contract"),
-        ("подписант", "signer"),
-        ("подписан", "sign"),
-        ("подписат", "sign"),
-        ("подпись", "signature"),
-        ("подписи", "signature"),
-        ("артист", "artist"),
-        ("лейбл", "label"),
-        ("назнач", "assign"),
-        ("удал", "delete"),
-        ("подтвержд", "confirm"),
-        ("дат", "date"),
-        ("начал", "start"),
-        ("стар", "legacy"),
-        ("обновлен", "refresh"),
-        ("панел", "dashboard"),
-        ("ошиб", "error"),
-        ("сообщен", "message"),
-        ("токен", "token"),
-        ("доступ", "access"),
-        ("выбран", "selected"),
-        ("почт", "email"),
-        ("чтен", "read"),
-        ("сохран", "save"),
-        ("загруз", "load"),
-        ("сервер", "server"),
-        ("оплат", "payment"),
-        ("платеж", "payment"),
-        ("платёж", "payment"),
-        ("хостинг", "hosting"),
-        ("срок", "due"),
-        ("напоминан", "reminder"),
-        ("достав", "delivery"),
-        ("владел", "owner"),
-        ("поиск", "search"),
-        ("файл", "file"),
-        ("проект", "project"),
-        ("задач", "task"),
-        ("парол", "password"),
-        ("сесси", "session"),
-        ("список", "list"),
-        ("запрос", "request"),
-        ("проверк", "check"),
-        ("заказ", "order"),
-        ("отчёт", "report"),
-        ("настройк", "settings"),
-    ];
     ROOTS
         .iter()
         .find_map(|&(prefix, alias)| word.starts_with(prefix).then_some(alias))
 }
+
+pub(super) fn vocabulary() -> Vec<String> {
+    ROOTS
+        .iter()
+        .map(|(_, word)| word.to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+const ROOTS: &[(&str, &str)] = &[
+    ("админ", "admin"),
+    ("пользовател", "user"),
+    ("профил", "profile"),
+    ("аккаунт", "account"),
+    ("уведомлен", "notification"),
+    ("непрочитан", "unread"),
+    ("счётчик", "count"),
+    ("счетчик", "count"),
+    ("документ", "document"),
+    ("договор", "contract"),
+    ("контракт", "contract"),
+    ("подписант", "signer"),
+    ("подписан", "sign"),
+    ("подписат", "sign"),
+    ("подпись", "signature"),
+    ("подписи", "signature"),
+    ("артист", "artist"),
+    ("лейбл", "label"),
+    ("назнач", "assign"),
+    ("удал", "delete"),
+    ("подтвержд", "confirm"),
+    ("дат", "date"),
+    ("начал", "start"),
+    ("стар", "legacy"),
+    ("обновлен", "refresh"),
+    ("панел", "dashboard"),
+    ("ошиб", "error"),
+    ("сообщен", "message"),
+    ("токен", "token"),
+    ("доступ", "access"),
+    ("выбран", "selected"),
+    ("почт", "email"),
+    ("чтен", "read"),
+    ("сохран", "save"),
+    ("загруз", "load"),
+    ("сервер", "server"),
+    ("оплат", "payment"),
+    ("платеж", "payment"),
+    ("платёж", "payment"),
+    ("хостинг", "hosting"),
+    ("срок", "due"),
+    ("напоминан", "reminder"),
+    ("достав", "delivery"),
+    ("владел", "owner"),
+    ("поиск", "search"),
+    ("файл", "file"),
+    ("проект", "project"),
+    ("задач", "task"),
+    ("парол", "password"),
+    ("сесси", "session"),
+    ("список", "list"),
+    ("запрос", "request"),
+    ("проверк", "check"),
+    ("заказ", "order"),
+    ("отчёт", "report"),
+    ("настройк", "settings"),
+];

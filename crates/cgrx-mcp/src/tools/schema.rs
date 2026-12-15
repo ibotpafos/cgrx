@@ -169,7 +169,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "prepare_task_context" => (
             "Prepare task context",
-            "Start a coding task with definitions, callers, dependencies, tests and worktree memory. Include symbol names in task. Optional paths limit code only. Set include_memory=false to skip recall.",
+            "Find definitions, callers, dependencies, tests and worktree memory. Descriptions can use local E5. Include identifiers for precise matches. Optional paths limit code only. Set include_memory=false to skip recall.",
         ),
         "scan_risks" => (
             "Scan change risks",

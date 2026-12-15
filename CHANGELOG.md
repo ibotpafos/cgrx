@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `prepare_task_context` now ranks code using the locally cached multilingual
+  E5 model, the term index and graph links. The response reports the active
+  search mode in `semantic`. No model cache is required for lexical search.
+
 - Call `prepare_task_context` in the standard or full MCP toolset to collect
   source, callers, dependencies, tests and project memory in one bounded response.
   Task descriptions rank combined matches in identifiers, paths and source.

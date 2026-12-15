@@ -1580,7 +1580,50 @@ impl MemoryStore {
     }
 }
 
+/// Code search is optional. Do not initialize a download on a code-only request.
+pub fn code_model_available() -> bool {
+    if !matches!(
+        std::env::var("CGRX_MEMORY_EMBEDDINGS").as_deref(),
+        Ok("on" | "true" | "1") | Err(std::env::VarError::NotPresent)
+    ) {
+        return false;
+    }
+    let repo = model_cache().join(format!("models--{}", MODEL.replace('/', "--")));
+    let Ok(revision) = fs::read_to_string(repo.join("refs/main")) else {
+        return false;
+    };
+    let base = repo.join("snapshots").join(revision.trim());
+    [
+        "onnx/model.onnx",
+        "tokenizer.json",
+        "config.json",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+    ]
+    .iter()
+    .all(|f| base.join(f).is_file())
+}
+
+/// Reuse the memory model and its configured inference isolation.
+pub fn code_embeddings(texts: &[String], query: bool) -> io::Result<Vec<Vec<f32>>> {
+    if texts.is_empty() || texts.len() > 128 || !code_model_available() {
+        return Err(invalid_input("code embedding batch unavailable"));
+    }
+    let prefix = if query { "query" } else { "passage" };
+    let texts: Vec<_> = texts.iter().map(|t| format!("{prefix}: {t}")).collect();
+    crate::embedding_worker::embed_batch(&texts).unwrap_or_else(|| embed_local_batch(&texts))
+}
+
 pub(super) fn embed_local(text: &str) -> io::Result<Vec<f32>> {
+    embed_local_batch(&[text.to_owned()])?
+        .pop()
+        .ok_or_else(|| invalid_data("missing embedding"))
+}
+
+pub(super) fn embed_local_batch(texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+    if texts.is_empty() || texts.len() > 128 {
+        return Err(invalid_input("invalid embedding batch"));
+    }
     let mut guard = EMBEDDER
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1591,18 +1634,19 @@ pub(super) fn embed_local(text: &str) -> io::Result<Vec<f32>> {
             .with_show_download_progress(false);
         *guard = Some(TextEmbedding::try_new(options).map_err(memvid_error)?);
     }
-    let mut vectors = guard
+    let vectors = guard
         .as_mut()
         .expect("initialized model")
-        .embed(vec![text.to_owned()], Some(1))
+        .embed(texts.to_vec(), Some(16))
         .map_err(memvid_error)?;
-    let vector = vectors
-        .pop()
-        .ok_or_else(|| invalid_data("embedding model returned no vector"))?;
-    if vector.len() != 384 || vector.iter().any(|v| !v.is_finite()) {
+    if vectors.len() != texts.len()
+        || vectors
+            .iter()
+            .any(|vector| vector.len() != 384 || vector.iter().any(|v| !v.is_finite()))
+    {
         return Err(invalid_data("invalid multilingual embedding"));
     }
-    Ok(vector)
+    Ok(vectors)
 }
 
 fn duplicate_publication(
