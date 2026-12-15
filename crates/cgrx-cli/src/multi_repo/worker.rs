@@ -15,6 +15,7 @@ use crate::{mcp_backend::RuntimeMcpBackend, open_managed_runtime};
 
 pub(crate) const COMMAND: &str = "__repo-runtime";
 const READY: &str = "ready";
+pub(super) const SNAPSHOT: &str = "snapshot";
 const BUSY: &str = "busy";
 const TRIM: &str = "trim";
 const TRIMMED: &str = "trimmed";
@@ -242,15 +243,10 @@ fn read_hint(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn serve(args: &[String]) -> Result<(), String> {
-    if let [root, state, toolset, profile, mode] = args
+    if let [root, state, _, _, mode] = args
         && mode == "memory-snapshot"
     {
-        return serve_snapshot(
-            Path::new(root),
-            Path::new(state),
-            toolset.parse()?,
-            profile.parse()?,
-        );
+        return serve_snapshot(Path::new(root), Path::new(state));
     }
     let [root, state, toolset, profile] = args else {
         return Err("invalid repository worker arguments".to_owned());
@@ -314,12 +310,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn serve_snapshot(
-    root: &Path,
-    state: &Path,
-    toolset: Toolset,
-    profile: ResponseProfile,
-) -> Result<(), String> {
+fn serve_snapshot(root: &Path, state: &Path) -> Result<(), String> {
     let mut snapshots = cgrx_cli::MemorySnapshotReader::open(state).map_err(|e| e.to_string())?;
     let mut stdout = io::stdout().lock();
     let mut send = |line: &str| {
@@ -331,23 +322,12 @@ fn serve_snapshot(
     crate::resources::relieve();
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
-        let frame: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if frame["method"] != "tools/call"
-            || frame["params"]["name"] != "memory_recall"
-            || !frame["params"]["arguments"]
-                .as_object()
-                .is_some_and(super::exact_task_recall)
-        {
-            return Err("snapshot mode only serves exact task recall".to_owned());
+        if line != SNAPSHOT {
+            return Err("expected snapshot request".to_owned());
         }
-        // Errors in this read-only mode fall back to the normal managed path,
-        // including automatic reindex on a moved HEAD, with its normal errors.
         let snapshot = snapshots.refresh(root).map_err(|e| e.to_string())?;
-        let mut server = Server::new(snapshot)
-            .with_toolset(toolset)
-            .with_response_profile(profile);
-        server.attach_memory_store(root);
-        send(&format!("0\t{}", server.dispatch_line(&line)))?;
+        let encoded = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
+        send(&format!("0\t{encoded}"))?;
     }
     Ok(())
 }

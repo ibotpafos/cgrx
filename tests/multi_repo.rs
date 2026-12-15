@@ -606,6 +606,50 @@ fn oversize_frame_preserves_the_next_request() {
 }
 
 #[test]
+fn cold_memory_search_and_record_leave_graph_unloaded() {
+    let d = Dir::new();
+    let repo = d.repo("cold-memory", "fn parse() {}\n");
+    fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
+    let mut seed = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+    let snapshot =
+        seed.tool("status", json!({"repo":repo}))["result"]["structuredContent"]["snapshot"]
+            .clone();
+    drop(seed);
+    let log = d.0.join("cold.jsonl");
+    let mut m = Mcp::new(&d.0, "1", &log);
+    let saved = m.tool(
+        "memory_record",
+        json!({"repo":repo,"memory_kind":"semantic",
+        "path":"main.rs","fact":"Parser checkpoint.","confidence":1000,"source_kind":"code"}),
+    );
+    assert_eq!(
+        saved["result"]["structuredContent"]["snapshot"], snapshot,
+        "{saved}"
+    );
+    let search = json!({"repo":repo,"query":"Parser checkpoint"});
+    let found = m.tool("memory_recall", search.clone());
+    assert_eq!(
+        found["result"]["structuredContent"]["results"][0]["freshness"], "unchanged",
+        "{found}"
+    );
+    fs::write(repo.join("main.rs"), "fn renamed() {}\n").unwrap();
+    let stale = m.tool("memory_recall", search);
+    assert_eq!(
+        stale["result"]["structuredContent"]["results"],
+        json!([]),
+        "{stale}"
+    );
+    let code = m.tool("memory_recall", json!({"repo":repo,"include_code":true}));
+    assert!(code.get("result").is_some(), "{code}");
+    let caches: Vec<_> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["cache"].clone())
+        .collect();
+    assert_eq!(caches, ["none", "none", "none", "miss"]);
+}
+
+#[test]
 fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
     let d = Dir::new();
     let repo = d.repo("working-recall", "fn parse() {}\n");

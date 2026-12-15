@@ -586,15 +586,21 @@ impl Router {
                     "managed index path unavailable",
                 )
             })?;
-            if name == "memory_recall" && exact_task_recall(&args) {
+            if snapshot_memory(name, &args)
+                && let Some(snapshot) = self.memory_snapshot(&root, &state)
+            {
+                // Only the router runs inference and commits writes. A failed
+                // snapshot can therefore fall back without replaying a mutation.
+                let mut server = Server::new(snapshot)
+                    .with_toolset(self.toolset)
+                    .with_response_profile(self.response_profile);
+                server.attach_memory_store(&root);
                 let frame = json!({"jsonrpc":"2.0","id":request.id,
                     "method":"tools/call","params":{"name":name,"arguments":args}});
-                if let Some(mut reply) =
-                    self.recall_without_graph(&root, &state, &frame.to_string())
-                {
-                    decorate_response(&mut reply, &root, &identity, None);
-                    return Ok(reply);
-                }
+                let mut reply = serde_json::from_str(&server.dispatch_line(&frame.to_string()))
+                    .map_err(|_| error("cgrx.internal", "invalid memory response"))?;
+                decorate_response(&mut reply, &root, &identity, None);
+                return Ok(reply);
             }
             self.recall_reader = None;
             *cache = "miss";
@@ -684,7 +690,7 @@ impl Router {
         Ok(response)
     }
 
-    fn recall_without_graph(&mut self, root: &Path, state: &Path, frame: &str) -> Option<Value> {
+    fn memory_snapshot(&mut self, root: &Path, state: &Path) -> Option<RepoSnapshot> {
         if self
             .recall_reader
             .as_ref()
@@ -699,23 +705,10 @@ impl Router {
                     .ok()?;
             self.recall_reader = Some((root.to_path_buf(), worker, Instant::now()));
         }
-        let dispatched = {
-            let (_, worker, _) = self.recall_reader.as_mut()?;
-            worker.dispatch(frame)
-        };
-        let (reply, _) = match dispatched {
-            Ok(pair) => pair,
-            Err(_) => {
-                // Drop the dead snapshot worker: keeping it would make every
-                // later exact recall pay a failed dispatch before falling back.
-                self.recall_reader = None;
-                return None;
-            }
-        };
-        if let Some((_, _, last_used)) = &mut self.recall_reader {
-            *last_used = Instant::now();
-        }
-        Some(reply)
+        let (_, worker, last_used) = self.recall_reader.as_mut()?;
+        let (snapshot, _) = worker.dispatch(worker::SNAPSHOT).ok()?;
+        *last_used = Instant::now();
+        serde_json::from_value(snapshot).ok()
     }
 }
 
@@ -771,17 +764,12 @@ impl Entry {
     }
 }
 
-fn exact_task_recall(args: &serde_json::Map<String, Value>) -> bool {
-    args.get("task_id").is_some_and(Value::is_string)
-        && args
-            .get("include_code")
-            .is_none_or(|v| v == &Value::Bool(false))
-        && ["query", "id"]
-            .iter()
-            .all(|key| args.get(*key).is_none_or(Value::is_null))
-        && args
-            .get("include_history")
-            .is_none_or(|v| v == &Value::Bool(false))
+fn snapshot_memory(name: &str, args: &serde_json::Map<String, Value>) -> bool {
+    match name {
+        "memory_recall" => args.get("include_code").is_none_or(|v| v == false),
+        "memory_record" => !args.contains_key("symbol") && !args.contains_key("symbol_ref"),
+        _ => false,
+    }
 }
 
 fn decorate_response(response: &mut Value, root: &Path, identity: &str, entry: Option<&Entry>) {

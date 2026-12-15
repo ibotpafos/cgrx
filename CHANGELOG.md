@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Multi-repo memory searches and ordinary records can use a verified snapshot without loading the graph. No settings change is required.
 - Keep the next MCP request intact after rejecting an oversized frame.
 
 ## v0.1.0-alpha.28
