@@ -121,6 +121,13 @@ impl OrientArguments {
                 "budget must be greater than zero",
             ));
         }
+        if budget > 16_000 {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "budget must not exceed 16000",
+            ));
+        }
         Ok(budget)
     }
 }

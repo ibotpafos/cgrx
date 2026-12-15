@@ -520,7 +520,12 @@ pub(super) fn plan_ts_inventory_cached(
             // Source verification reads only; config discovery has its own witnesses.
             #[cfg(test)]
             SOURCE_READS.with(|count| count.set(count.get() + 1));
-            let Ok(source) = fs::read(&absolute) else {
+            let source_result = if metadata.len() > super::MAX_INDEXED_SOURCE_BYTES {
+                Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+            } else {
+                fs::read(&absolute)
+            };
+            let Ok(source) = source_result else {
                 verified_fingerprints.remove(&relative);
                 invalid_sources.push((
                     relative,
@@ -540,7 +545,11 @@ pub(super) fn plan_ts_inventory_cached(
         verified_fingerprints.remove(&relative);
         let nested =
             crosses_nested_git_boundary(root, Path::new(&relative), &mut nested_boundary_cache);
-        let source = if !plain || metadata.file_type().is_symlink() || !metadata.is_file() || nested
+        let source = if !plain
+            || metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > super::MAX_INDEXED_SOURCE_BYTES
+            || nested
         {
             b"CGRX_TS_UNSUPPORTED_PATH_KIND".to_vec()
         } else {
@@ -574,7 +583,18 @@ pub(super) fn plan_ts_inventory_cached(
             None => path_hashes.get(path).copied(),
         },
         &config_witness,
-        |p| fs::read(p),
+        |p| {
+            // Dependency files were capped at 1 MiB during collection; a
+            // replacement that grew past that is a hash mismatch, not a read.
+            let metadata = fs::metadata(p)?;
+            if metadata.len() > 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TS config dependency exceeds 1 MiB",
+                ));
+            }
+            fs::read(p)
+        },
     );
     let configs = (configs != *original_configs).then_some(configs);
     TsInventoryPlan {

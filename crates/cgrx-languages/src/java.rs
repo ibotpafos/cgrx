@@ -1,6 +1,6 @@
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, UnresolvedKind,
-    evidence_span, normalize_extraction, symbol, text, unresolved, walk_with,
+    evidence_span, normalize_extraction, symbol, text, unresolved, visit, walk_with,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Language, Node, Parser};
@@ -465,14 +465,16 @@ fn enclosing_caller_span(mut node: Node<'_>) -> Option<Span> {
     None
 }
 
-fn has_descendant(node: Node<'_>, kind: &str) -> bool {
-    if node.kind() == kind {
-        return true;
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if has_descendant(child, kind) {
+fn has_descendant(root: Node<'_>, kind: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == kind {
             return true;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
     false
@@ -576,12 +578,4 @@ fn has_ancestor(mut node: Node<'_>, kind: &str) -> bool {
         node = parent;
     }
     false
-}
-
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
-    }
 }

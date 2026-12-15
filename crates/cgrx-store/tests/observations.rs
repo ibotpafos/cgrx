@@ -210,5 +210,17 @@ fn crashes_expose_the_old_or_new_complete_observation_snapshot() {
             "{site:?} exposed a partial aggregate"
         );
         assert!(snapshot.batch_ids.len() == 1 || snapshot.batch_ids.len() == 2);
+        // Retrying the crashed publish must recover the batch exactly once,
+        // whichever side of the snapshot rename the crash landed on.
+        let store = ObservationStore::open(&root).unwrap();
+        store.publish(&batch(2, 5, 30, 40)).unwrap();
+        let recovered = store.load(REVISION).unwrap().unwrap();
+        assert_eq!(recovered.edges[0].count, 7, "{site:?} lost the batch");
+        assert_eq!(recovered.batch_ids.len(), 2, "{site:?} lost the batch id");
+        let again = store.publish(&batch(2, 5, 30, 40)).unwrap();
+        assert!(again.duplicate, "{site:?} retry must be a duplicate");
+        let settled = store.load(REVISION).unwrap().unwrap();
+        assert_eq!(settled.edges[0].count, 7, "{site:?} merged twice");
+        assert_eq!(settled.batch_ids.len(), 2);
     }
 }

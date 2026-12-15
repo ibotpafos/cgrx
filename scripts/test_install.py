@@ -46,6 +46,17 @@ cp "$TEST_RELEASE/${url##*/}" "$out"''')
         self.dest.mkdir(); (self.dest/'cgrx').write_text('OLD')
         r=self.run_install(); self.assertEqual(r.returncode,0,r.stderr)
         backups=list(self.dest.glob('cgrx.backup.*')); self.assertEqual(len(backups),1); self.assertEqual(backups[0].read_text(),'OLD')
+    def test_dangling_symlink_is_replaced_and_backed_up_as_link(self):
+        self.dest.mkdir(); (self.dest/'cgrx').symlink_to('/nonexistent-cgrx-target')
+        r=self.run_install(); self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual((self.dest/'cgrx').read_bytes(),BINARY)
+        backups=list(self.dest.glob('cgrx.backup.*')); self.assertEqual(len(backups),1)
+        self.assertTrue(backups[0].is_symlink()); self.assertEqual(str(backups[0].readlink()),'/nonexistent-cgrx-target')
+    def test_hanging_probe_times_out_and_releases_lock(self):
+        self.archive(b'#!/bin/sh\nsleep 60\n')
+        r=self.run_install(CGRX_INSTALL_PROBE_TIMEOUT='2')
+        self.assertNotEqual(r.returncode,0); self.assertFalse((self.dest/'cgrx').exists())
+        self.assertFalse((self.dest/'.cgrx-install.lock').exists())
     def test_bad_checksum_preserves_old(self):
         self.dest.mkdir(); (self.dest/'cgrx').write_text('OLD')
         (self.release/'SHA256SUMS').write_text('0'*64+'  '+self.asset+'\n')

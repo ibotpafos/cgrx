@@ -1433,10 +1433,12 @@ impl Runtime {
             )
         }) || min_score > 1000
             || !(1..=50).contains(&limit)
+            || max_documents > 1_000_000
+            || max_pairs > 1_000_000
         {
             return Err(RuntimeError::new(
                 "cgrx.invalid_arguments",
-                "language must be typescript, go, java, python, rust, c, or kotlin; min_score must be 0..1000; limit must be 1..50",
+                "language must be typescript, go, java, python, rust, c, or kotlin; min_score must be 0..1000; limit must be 1..50; max_documents and max_pairs must be at most 1000000",
             ));
         }
 

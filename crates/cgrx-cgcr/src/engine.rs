@@ -136,7 +136,22 @@ impl<O: ProbeOracle> CgcrEngine<O> {
                                 right.span.start,
                             ))
                     });
+                    // Pre-validate the whole batch: a stale fact rejects the
+                    // batch, it must not leave earlier facts half-applied.
+                    let batch_stale = emitted.iter().any(|fact| {
+                        fact.probe_id == probe.id
+                            && probe.obligation_ids.contains(&fact.obligation_id)
+                            && !fact_is_fresh(
+                                fact,
+                                &request.pinned_snapshot,
+                                &request.pinned_source_hashes,
+                            )
+                    });
                     for fact in emitted {
+                        if batch_stale {
+                            stale = true;
+                            break;
+                        }
                         if fact.probe_id != probe.id
                             || !probe.obligation_ids.contains(&fact.obligation_id)
                         {
@@ -210,7 +225,18 @@ impl<O: ProbeOracle> CgcrEngine<O> {
                 break;
             }
             budget.token_delta = budget.token_delta.saturating_sub(actual_token_delta);
-            if packed.records.len() == before_records {
+            // Record-less discharges are progress too: only a round with no
+            // new records AND no new discharges counts as no growth.
+            let discharged = |obligations: &ObligationSet| {
+                obligations
+                    .obligations
+                    .iter()
+                    .filter(|obligation| matches!(obligation.state, ObligationState::Discharged(_)))
+                    .count()
+            };
+            if packed.records.len() == before_records
+                && discharged(&request.obligations) == discharged(&obligations_before)
+            {
                 no_growth_rounds = no_growth_rounds.saturating_add(1);
             } else {
                 no_growth_rounds = 0;

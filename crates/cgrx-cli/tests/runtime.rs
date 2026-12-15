@@ -212,6 +212,103 @@ fn repository_with_file(label: &str, name: &str, source: &[u8]) -> TestDirectory
     repository
 }
 
+#[test]
+fn oversized_source_is_excluded_instead_of_loaded_whole() {
+    let repository = TestDirectory::new("oversized-source");
+    git(repository.path(), &["init", "-q"]);
+    git(
+        repository.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(repository.path(), &["config", "user.name", "CGRX Test"]);
+    fs::write(
+        repository.path().join("small.rs"),
+        b"pub fn small_target() {}\n",
+    )
+    .unwrap();
+    let mut big = b"pub fn big_target() {}\n".to_vec();
+    big.resize(16 * 1024 * 1024 + 1, b'\n');
+    fs::write(repository.path().join("big.rs"), &big).unwrap();
+    git(repository.path(), &["add", "."]);
+    git(repository.path(), &["commit", "-qm", "fixture"]);
+    let state = TestDirectory::new("oversized-state");
+    Runtime::index(repository.path(), state.path()).unwrap();
+    let mut runtime = Runtime::open(state.path()).unwrap();
+    let scope = Scope {
+        include: vec!["**".to_owned()],
+        exclude: Vec::new(),
+        relation_kinds: vec![RelationKind::Calls],
+        max_depth: 1,
+    };
+    assert_eq!(
+        runtime.search_graph("small_target", &scope, 10).unwrap()["total"],
+        1
+    );
+    assert_eq!(
+        runtime.search_graph("big_target", &scope, 10).unwrap()["total"],
+        0
+    );
+    assert!(
+        runtime
+            .coverage()
+            .excluded_paths
+            .iter()
+            .any(|p| p == "big.rs"),
+        "oversized file must be reported excluded, got {:?}",
+        runtime.coverage().excluded_paths
+    );
+    runtime.refresh(repository.path()).unwrap();
+    assert!(runtime.changed_paths().is_empty());
+    assert!(
+        runtime
+            .coverage()
+            .excluded_paths
+            .iter()
+            .any(|p| p == "big.rs")
+    );
+}
+
+#[test]
+fn indexing_many_files_across_extraction_batches_keeps_every_file() {
+    let repository = TestDirectory::new("many-files");
+    git(repository.path(), &["init", "-q"]);
+    git(
+        repository.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(repository.path(), &["config", "user.name", "CGRX Test"]);
+    for index in 0..300 {
+        fs::write(
+            repository.path().join(format!("file_{index:03}.rs")),
+            format!("pub fn target_{index}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    git(repository.path(), &["add", "."]);
+    git(repository.path(), &["commit", "-qm", "fixture"]);
+    let state = TestDirectory::new("many-files-state");
+    let report = Runtime::index(repository.path(), state.path()).unwrap();
+    assert_eq!(report.indexed_files, 300);
+    let runtime = Runtime::open(state.path()).unwrap();
+    for (name, file) in [
+        ("target_0", "file_000.rs"),
+        ("target_128", "file_128.rs"),
+        ("target_299", "file_299.rs"),
+    ] {
+        let scope = Scope {
+            include: vec![file.to_owned()],
+            exclude: Vec::new(),
+            relation_kinds: vec![RelationKind::Calls],
+            max_depth: 1,
+        };
+        assert_eq!(
+            runtime.search_graph(name, &scope, 10).unwrap()["total"],
+            1,
+            "{name} lost across extraction batches"
+        );
+    }
+}
+
 fn refactor_repository() -> TestDirectory {
     let repository = TestDirectory::new("refactor-candidates");
     git(repository.path(), &["init", "-q"]);

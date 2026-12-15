@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise deterministic change missions through the real stdio MCP server."""
 import json
+import os
 from pathlib import Path
+import select
 import statistics
 import subprocess
 import sys
@@ -46,6 +48,7 @@ class Mcp:
             bufsize=1,
         )
         self.sequence = 0
+        self._buffer = b""
         self.call("initialize", {
             "protocolVersion": "2025-06-18",
             "capabilities": {},
@@ -60,13 +63,32 @@ class Mcp:
             frame["params"] = params
         self.process.stdin.write(json.dumps(frame, separators=(",", ":")) + "\n")
         self.process.stdin.flush()
-        row = self.process.stdout.readline()
-        if not row:
-            raise RuntimeError(self.process.stderr.read())
-        response = json.loads(row)
-        if "error" in response:
-            raise RuntimeError(response["error"])
-        return response
+        deadline = time.monotonic() + 300
+        stdout_fd = self.process.stdout.fileno()
+        while True:
+            if b"\n" not in self._buffer:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"timeout waiting for response to {method}")
+                ready, _, _ = select.select([stdout_fd], [], [], remaining)
+                if not ready:
+                    raise RuntimeError(f"timeout waiting for response to {method}")
+                chunk = os.read(stdout_fd, 65536)
+                if not chunk:
+                    raise RuntimeError("server closed stdout unexpectedly")
+                self._buffer += chunk
+                continue
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            if not line:
+                continue
+            response = json.loads(line.decode("utf-8"))
+            if response.get("method") is not None and "id" not in response:
+                continue  # notification, not the pending response
+            if response.get("id") != self.sequence:
+                continue  # out-of-order or duplicate frame
+            if "error" in response:
+                raise RuntimeError(response["error"])
+            return response
 
     def call(self, method, params=None):
         return self.request(method, params)["result"]
@@ -79,9 +101,18 @@ class Mcp:
         self.process.stdin.flush()
 
     def close(self):
-        self.process.stdin.close()
-        if self.process.wait(timeout=10) != 0:
-            raise RuntimeError(self.process.stderr.read())
+        try:
+            self.process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            status = self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=10)
+            return  # hung shutdown is cleanup, not a failure to mask the real result
+        if status != 0:
+            raise RuntimeError(self.process.stderr.read() or f"server exited with status {status}")
 
 
 def main():

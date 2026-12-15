@@ -1,5 +1,6 @@
 //! Bounded producer lifecycle, cross-process locks and source-independent triage.
 use super::*;
+use std::io::Write as _;
 use std::{
     fs::{File, OpenOptions},
     sync::{
@@ -79,14 +80,26 @@ impl Runtime {
             ));
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, bytes)
-            .and_then(|_| fs::rename(&tmp, path))
-            .map_err(|_| {
-                error(
-                    "cgrx.quality_state_io",
-                    "cannot atomically write quality state",
-                )
-            })
+        // fsync the temp file before rename and the directory after, so a
+        // crash cannot leave a torn or vanished status file behind.
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        written.map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            error(
+                "cgrx.quality_state_io",
+                "cannot atomically write quality state",
+            )
+        })
     }
     pub(super) fn quality_check_cancel(&self) -> Result<(), RuntimeError> {
         if self

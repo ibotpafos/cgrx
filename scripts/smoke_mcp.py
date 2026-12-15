@@ -53,48 +53,56 @@ with tempfile.TemporaryDirectory(prefix="cgrx-smoke-") as directory:
                             input="".join(json.dumps(f) + "\n" for f in frames),
                             text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    responses = [json.loads(line) for line in result.stdout.splitlines()]
-    assert len(responses) == 9, responses
-    assert all("error" not in r for r in responses), responses
-    tool_count = len(responses[1]["result"]["tools"])
-    assert tool_count in (26, 27), responses[1]
-    nodes = responses[2]["result"]["structuredContent"]["nodes"]
-    assert len(nodes) == 1 and nodes[0]["symbol"] == "caller", responses[2]
-    matches = responses[3]["result"]["structuredContent"]["matches"]
-    assert len(matches) == 1 and matches[0]["symbol"] == "target", responses[3]
-    assert matches[0]["matched_by"] == "body", responses[3]
-    symbols = responses[4]["result"]["structuredContent"]["symbols"]
-    assert [item["symbol"] for item in symbols] == ["target", "caller", "save", "first", "second"], responses[4]
-    usages = responses[5]["result"]["structuredContent"]["usages"]
-    assert len(usages) == 1 and usages[0]["source"]["symbol"] == "caller", responses[5]
-    assert usages[0]["confidence"] == "PROVEN", responses[5]
-    assert usages[0]["hop"] == 1 and usages[0]["via"]["symbol"] == "target", responses[5]
-    assert responses[5]["result"]["structuredContent"]["depth"] == 1, responses[5]
-    refactors = responses[6]["result"]["structuredContent"]
-    assert refactors["total"] == 1 and refactors["status"] == "review_required", responses[6]
-    assert set(refactors["snapshot"]) == {"repo_revision", "working_tree_digest", "graph_generation"}, responses[6]
+    # Pair by id, never by position: correct payloads with wrong ids must fail.
+    by_id = {}
+    for line in result.stdout.splitlines():
+        response = json.loads(line)
+        request_id = response.get("id")
+        assert type(request_id) is int and 1 <= request_id <= 9 and request_id not in by_id, response
+        by_id[request_id] = response
+    assert set(by_id) == set(range(1, 10)), by_id
+    assert all("error" not in r for r in by_id.values()), by_id
+    assert "error" not in by_id[1] and isinstance(by_id[1].get("result"), dict), by_id[1]
+    responses = by_id
+    tool_count = len(responses[2]["result"]["tools"])
+    assert tool_count in (26, 27), responses[2]
+    nodes = responses[3]["result"]["structuredContent"]["nodes"]
+    assert len(nodes) == 1 and nodes[0]["symbol"] == "caller", responses[3]
+    matches = responses[4]["result"]["structuredContent"]["matches"]
+    assert len(matches) == 1 and matches[0]["symbol"] == "target", responses[4]
+    assert matches[0]["matched_by"] == "body", responses[4]
+    symbols = responses[5]["result"]["structuredContent"]["symbols"]
+    assert [item["symbol"] for item in symbols] == ["target", "caller", "save", "first", "second"], responses[5]
+    usages = responses[6]["result"]["structuredContent"]["usages"]
+    assert len(usages) == 1 and usages[0]["source"]["symbol"] == "caller", responses[6]
+    assert usages[0]["confidence"] == "PROVEN", responses[6]
+    assert usages[0]["hop"] == 1 and usages[0]["via"]["symbol"] == "target", responses[6]
+    assert responses[6]["result"]["structuredContent"]["depth"] == 1, responses[6]
+    refactors = responses[7]["result"]["structuredContent"]
+    assert refactors["total"] == 1 and refactors["status"] == "review_required", responses[7]
+    assert set(refactors["snapshot"]) == {"repo_revision", "working_tree_digest", "graph_generation"}, responses[7]
     candidate = refactors["candidates"][0]
     assert candidate["id"].startswith("refactor1."), candidate
     assert candidate["shared_callees"][0]["target"]["symbol"] == "save", candidate
     assert "projection" not in candidate and "strategies" not in candidate, candidate
-    visible = json.loads(responses[6]["result"]["content"][0]["text"])
+    visible = json.loads(responses[7]["result"]["content"][0]["text"])
     assert visible["payload_tokens"] > 0, visible
-    architecture = responses[7]["result"]["structuredContent"]
-    assert architecture["packages"][0]["name"] == ".", responses[7]
-    assert architecture["packages"][0]["symbols"] == 5, responses[7]
-    assert "CALLS" in architecture["relation_kinds"], responses[7]
+    architecture = responses[8]["result"]["structuredContent"]
+    assert architecture["packages"][0]["name"] == ".", responses[8]
+    assert architecture["packages"][0]["symbols"] == 5, responses[8]
+    assert "CALLS" in architecture["relation_kinds"], responses[8]
     assert architecture["import_resolution"] == {
         "proven": 0, "external": 0, "out_of_scope": 0, "unresolved_local": 0
-    }, responses[7]
+    }, responses[8]
     assert architecture["reference_resolution"] == {
         "proven": 0, "external": 0, "out_of_scope": 0, "unresolved_local": 0
-    }, responses[7]
+    }, responses[8]
     assert architecture["symbol_community_detection"]["method"] == \
-        "DETERMINISTIC_WEIGHTED_MODULARITY", responses[7]
-    assert architecture["totals"]["symbol_communities"] >= 1, responses[7]
-    assert architecture["symbol_communities"][0]["top_nodes"], responses[7]
-    assert set(architecture["snapshot"]) == {"repo_revision", "working_tree_digest", "graph_generation"}, responses[7]
-    repository_gate = responses[8]["result"]["structuredContent"]
-    assert repository_gate["verdict"] == "PASS", responses[8]
-    assert repository_gate["would_block"] is False and repository_gate["llm_used"] is False, responses[8]
+        "DETERMINISTIC_WEIGHTED_MODULARITY", responses[8]
+    assert architecture["totals"]["symbol_communities"] >= 1, responses[8]
+    assert architecture["symbol_communities"][0]["top_nodes"], responses[8]
+    assert set(architecture["snapshot"]) == {"repo_revision", "working_tree_digest", "graph_generation"}, responses[8]
+    repository_gate = responses[9]["result"]["structuredContent"]
+    assert repository_gate["verdict"] == "PASS", responses[9]
+    assert repository_gate["would_block"] is False and repository_gate["llm_used"] is False, responses[9]
 print(f"MCP_SMOKE=PASS; TOOLS={tool_count}; CALLER=caller; BODY_SEARCH=target; OUTLINE=5; USAGES=1; REFACTORS=1; ARCHITECTURE=1")

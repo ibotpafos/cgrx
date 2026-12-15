@@ -1,6 +1,6 @@
 //! Bounded source-based TypeScript import/export identity.
 //! The parent runtime must use these targets instead of name fallback.
-use crate::pack::text;
+use crate::pack::{text, visit};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,13 +197,6 @@ fn string(node: Node<'_>, source: &[u8]) -> Option<String> {
     let value = value.get(1..value.len().checked_sub(1)?)?;
     // Decoding escape sequences and resolver-specific paths are separate gates.
     (!value.contains(['\\', '?', '#']) && !value.is_empty()).then(|| value.to_owned())
-}
-fn visit(node: Node<'_>, f: &mut impl FnMut(Node<'_>)) {
-    f(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, f);
-    }
 }
 
 fn belongs_to_method(node: Node<'_>, method: Node<'_>) -> bool {

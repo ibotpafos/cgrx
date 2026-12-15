@@ -13,18 +13,11 @@ mod rust;
 mod swift;
 mod typescript;
 
-// These prototypes have not met the production evidence contract. Keep them
-// buildable and testable without exposing unvalidated relationships at runtime.
-#[cfg(test)]
-mod csharp;
-#[cfg(test)]
-mod elixir;
+// The PHP prototype has not met the production evidence contract either; it
+// stays buildable behind its feature without exposing unvalidated
+// relationships at runtime.
 #[cfg(any(test, feature = "experimental-php"))]
 mod php;
-#[cfg(test)]
-mod ruby;
-#[cfg(test)]
-mod scala;
 
 pub use pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, RepoPath, Span, Symbol,
@@ -65,25 +58,24 @@ mod experimental_tests {
 
     #[test]
     fn experimental_grammars_follow_the_explicit_build_policy() {
-        let packs: [&dyn LanguagePack; 5] = [
-            &csharp::CSHARP_PACK,
-            &elixir::ELIXIR_PACK,
-            &php::PHP_PACK,
-            &ruby::RUBY_PACK,
-            &scala::SCALA_PACK,
-        ];
-        for pack in packs {
-            assert!(!pack.id().is_empty());
-            for extension in pack.extensions() {
-                let path = format!("example.{extension}");
-                assert_eq!(
-                    pack_for_path(Path::new(&path)).is_some(),
-                    pack.id() == "php" && EXPERIMENTAL_PHP_ENABLED,
-                    "{path}"
-                );
-                // Parser initialization is not evidence of semantic support.
-                pack.extract(Path::new(&path), b"").unwrap();
-            }
+        let pack = &php::PHP_PACK;
+        assert!(!pack.id().is_empty());
+        for extension in pack.extensions() {
+            let path = format!("example.{extension}");
+            assert_eq!(
+                pack_for_path(Path::new(&path)).is_some(),
+                EXPERIMENTAL_PHP_ENABLED,
+                "{path}"
+            );
+            // Parser initialization is not evidence of semantic support.
+            pack.extract(Path::new(&path), b"").unwrap();
+        }
+        // Retired prototype languages stay unregistered entirely.
+        for extension in ["cs", "ex", "exs", "rb", "rake", "gemspec", "scala", "sc"] {
+            assert!(
+                pack_for_path(Path::new(&format!("example.{extension}"))).is_none(),
+                "{extension}"
+            );
         }
     }
 

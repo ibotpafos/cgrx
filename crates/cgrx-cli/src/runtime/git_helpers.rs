@@ -172,7 +172,11 @@ impl GitBlobBatch {
         })
     }
 
-    pub(super) fn read_blob(&mut self, object: &str) -> Result<Vec<u8>, RuntimeError> {
+    pub(super) fn read_blob_limited(
+        &mut self,
+        object: &str,
+        max_len: usize,
+    ) -> Result<Option<Vec<u8>>, RuntimeError> {
         let stdin = self
             .stdin
             .as_mut()
@@ -194,10 +198,25 @@ impl GitBlobBatch {
                 format!("unexpected cat-file header: {}", header.trim()),
             ));
         }
-        let mut source = vec![0; size.expect("validated blob size")];
-        self.stdout
-            .read_exact(&mut source)
-            .map_err(|error| RuntimeError::new("git_batch", error.to_string()))?;
+        let size = size.expect("validated blob size");
+        let mut source = Vec::new();
+        if size <= max_len {
+            source = vec![0; size];
+            self.stdout
+                .read_exact(&mut source)
+                .map_err(|error| RuntimeError::new("git_batch", error.to_string()))?;
+        } else {
+            // Discard without allocating so the batch stream stays in sync.
+            let mut remaining = size as u64;
+            let mut sink = [0_u8; 8192];
+            while remaining > 0 {
+                let chunk = remaining.min(sink.len() as u64) as usize;
+                self.stdout
+                    .read_exact(&mut sink[..chunk])
+                    .map_err(|error| RuntimeError::new("git_batch", error.to_string()))?;
+                remaining -= chunk as u64;
+            }
+        }
         let mut newline = [0_u8; 1];
         self.stdout
             .read_exact(&mut newline)
@@ -208,7 +227,7 @@ impl GitBlobBatch {
                 "cat-file blob was not newline terminated",
             ));
         }
-        Ok(source)
+        Ok(if size <= max_len { Some(source) } else { None })
     }
 
     pub(super) fn finish(mut self) -> Result<(), RuntimeError> {

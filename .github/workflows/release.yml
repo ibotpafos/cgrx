@@ -70,6 +70,11 @@ jobs:
 
   publish:
     if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    # Duplicate workflow_run events (e.g. a rerun mid-publish) must queue,
+    # never race `gh release create` in parallel.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: read

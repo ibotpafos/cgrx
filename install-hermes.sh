@@ -25,7 +25,17 @@ case "$CGRX_VERSION" in *[!a-zA-Z0-9._-]*|*..*) echo 'Invalid version tag' >&2; 
 
 installer=''
 if [ -n "${BASH_SOURCE[0]:-}" ]; then
-    script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    # Resolve symlinks on the wrapper itself first: delegating to an
+    # install.sh beside the symlink would run an unrelated installer.
+    script_path="${BASH_SOURCE[0]}"
+    while [ -L "$script_path" ]; do
+        link_target=$(readlink "$script_path")
+        case "$link_target" in
+            /*) script_path="$link_target" ;;
+            *) script_path="$(dirname -- "$script_path")/$link_target" ;;
+        esac
+    done
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)
     if [ -f "$script_dir/install.sh" ]; then installer="$script_dir/install.sh"; fi
 fi
 if [ -z "$installer" ]; then

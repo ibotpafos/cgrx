@@ -25,7 +25,6 @@ explicitly on each request. No embedding service, hosted index or API key.
 - Deterministic change missions that group impacts, order conflicting work and
   expose safe parallel batches to coding agents without a model.
 - Snapshot-bound similar functions with call evidence and coverage.
-- Local evidence graph explorer with current, changed and refactor-future views.
 - Snapshot-bound architecture projection with packages, proven boundaries,
   hotspots, package cycles and deterministic weighted communities.
 - Incremental working-tree refresh, isolated repo identities and writer locks.
@@ -289,56 +288,6 @@ the graph snapshot, so replacing compiler evidence invalidates old handles.
 Regenerate it after source or build-setting changes. CGRX never runs a compiler
 as a side effect of a graph query; the portable parser remains available.
 
-## Explore the graph locally
-
-Start the read-only explorer for any Git worktree:
-
-~~~sh
-cgrx visualize --repo /absolute/path/to/repository
-~~~
-
-CGRX selects an available loopback port and opens the browser. Use `--port
-4317` for a fixed port or `--no-open` to print the URL without opening it. The
-server binds only to `127.0.0.1`, gives the browser a random process-local
-capability, accepts only GET and HEAD, and never sends graph or source data to
-an external service.
-
-The **Projects** panel lists local Git repositories next to the launch repository.
-Use `cgrx visualize --repo /path/to/repo --projects-dir /path/to/projects` to choose
-another projects directory; repeat `--projects-dir` for multiple locations.
-Discovery checks only immediate children, skips hidden directories and does not
-index other projects until selected. Search the list by name or path. **New**
-means no managed index exists yet; the first selection builds it. The selected
-project is stored in the page URL, so refresh/back navigation preserve it. Every
-API request, including source and runtime evidence, selects the same
-project explicitly. Up to four project runtimes are cached; switching back reloads
-an evicted index. Refresh the project list to discover newly added repositories.
-
-The default `Project map` shows indexed symbols and their proven call / implementation
-relationships in a React 2D code atlas with a full-screen canvas,
-soft community regions and collision-aware labels, adapted from
-[Clew](https://github.com/miuuyy/Clew). The dock switches between the project map, focused graph, architecture and change missions. Search and evidence open in floating panels. Drag to pan, scroll to zoom around the pointer, and drag nodes to arrange
-them for the current view. Click a symbol to inspect its source and double-click to open its focused graph.
-The **Symbols / Files / Packages** selector changes granularity; file views retain
-internal calls as loops and aggregate calls between files. Package mode remains
-available as an architectural summary. Graph scope accepts path globs, for example
-`crates/cgrx-core/**`. The overview loads up to 5,000 symbols and 30,000 relationships,
-shows truncation explicitly, and preserves disconnected indexed symbols. Reset restores
-the layout. Source snapshot changes discard manual positions.
-
-Press `/` to search, `?` for controls and Escape to close evidence
-or help. The 2D graph supports Tab/Enter navigation. Partial coverage stays visible
-in the status strip; an edge's inspector retains its original proof metadata.
-See [adaptation notes](docs/research/clew-explorer.md) and the retained MIT notice.
-
-The focused graph keeps candidate tests below the selected symbol. Proven edges, known coverage gaps, observed calls and not-run tests have separate colors, line patterns and text marks.
-Search and the evidence inspector remain available without pointer-only
-interaction.
-
-Open **Architecture** in the dock to inspect package links and their source
-evidence. Select a package to see its file, symbol and coupling counts. Use
-`get_architecture` for paginated cycles, hotspots, communities and coverage.
-
 ## Add observed runtime calls
 
 CGRX can fuse revision-pinned runtime calls with its static graph. It accepts
@@ -396,32 +345,8 @@ cycle indexes. Use the matching architecture snapshot to inspect the evidence.
 See the
 [repository gate benchmark](docs/benchmarks/repository-quality-gates-2026-09-07.md).
 
-The explorer's **Changes** mode renders that same plan as an execution DAG.
-Columns are sequential groups, cards within a column can run in parallel, and
-each card exposes its paths, evidence indexes, candidate tests, dependencies
-and coverage blockers. **Copy agent handoff** copies the canonical
-`cgrx.agent.change-missions.v1` object returned by `scan_risks`; the UI does
-not reconstruct or reinterpret the task plan.
-
-The evidence switch independently selects **Static**, **Runtime**, or
-**Combined** traversal. Runtime edges are dashed, their logarithmic width is
-bounded by observed call count, and their opacity decays with age but never
-below 0.35. The Runtime intelligence list ranks hot paths, divergence and blast
-radius with the same `runtime_priority_v1` formula exposed to CLI agents. Copy
-runtime agent context exports the pinned snapshot, visible observed edges,
-filters, unresolved/ambiguous counts and deterministic insights; the handoff
-sets `llm_used=false` and requires snapshot revalidation before edits.
-
-- **Project map** shows repository relationships at symbol, file or package level.
-- **Current** focuses on the selected symbol and its relationship evidence.
-- **Architecture** aggregates the same proven relationships into packages and
-  exposes fan-in, fan-out, file and symbol counts in the inspector.
-- **Changes** renders the current Change Missions execution DAG.
-
-Open **Search and explore → Similar functions** to see pairs ranked by similarity. Select a
-pair to open the first function's focused evidence graph. Use
-`suggest_refactors` from the full MCP toolset to inspect both functions'
-shared callees, incoming links, coverage gaps and available runtime observations.
+Use `suggest_refactors` from the full MCP toolset to inspect similar-function
+pairs: shared callees, incoming links, coverage gaps and available runtime observations.
 Use `list_quality_candidates` with `kind: "duplicate"` to find existing
 reviews. Update a finding with `update_quality_candidate_status`.
 
@@ -577,7 +502,7 @@ gaps. A constructor shares its name with the class, so name-only callers
 traces over an explicit constructor are ambiguous the same way overloaded
 methods are. This
 conservative slice participates in graph traversal, usages, runtime overlays,
-similar-function discovery and the visualizer without an LSP or model runtime.
+similar-function discovery without an LSP or model runtime.
 
 See [the Trace MCP reference comparison](docs/reference-trace-mcp.md) for the
 evidence behind this search slice and the capabilities that remain separate.
@@ -642,8 +567,8 @@ membership are rechecked on refresh. A package-manager link may point to the
 verified workspace config package. Competing installed copies, links to a
 different package, ambiguity, local shadowing and reassignment remain unresolved.
 This is not a full TypeScript compiler resolver: JSONC, overlapping mappings,
-fallback arrays, unsupported compiler options and committed-HEAD-only inherited
-aliases can remain unresolved. Extraction revision 21 requires rebuilding older indexes;
+fallback arrays, unsupported compiler options and inherited aliases outside the
+committed tree can remain unresolved. Extraction revision 21 requires rebuilding older indexes;
 managed startup recognizes revision-18 config records and requests reindexing.
 
 External dependencies, reexports, custom module paths, macros and dynamic
@@ -669,9 +594,6 @@ cgrx usage-report --log ./cgrx-usage.jsonl --json
 
 ~~~sh
 cargo fmt --all -- --check
-npm ci
-npm run typecheck:web
-npm test
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked --release -p cgrx-cli
@@ -679,19 +601,8 @@ python3 scripts/smoke_mcp.py target/release/cgrx
 python3 scripts/eval_relationships.py target/release/cgrx
 python3 scripts/eval_change_missions.py target/release/cgrx
 python3 scripts/eval_refactors.py target/release/cgrx
-python3 scripts/benchmark_architecture.py --help
 ./target/release/cgrx bench orient --root . --samples 20 --task Runtime --budget 800 --scope 'crates/**' --json
 ~~~
-
-For local web-layout performance triage, install Fast Anything separately and
-run `npm run profile:layout` after `npm ci`. The default input is a synthetic
-repository graph; pass a local graph JSON with
-`npm run profile:layout -- /path/to/graph.json` to investigate a particular
-shape. The command runs only `scan` and prints ranked candidates; its local
-`.fast/` artifacts are ignored. Treat candidates as hypotheses until layout
-checks and a repeatable before/after benchmark confirm a gain. It does not
-launch an agent, generate a port or apply changes. For the native Rust runtime,
-use CGRX's own benchmarks below, not the Node profiling wrapper.
 
 `bench orient` separates cold runtime open, working-tree refresh, full warm
 orientation, one-time preparation, and prepared repacking. This makes the cost

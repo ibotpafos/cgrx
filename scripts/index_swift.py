@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -45,29 +46,91 @@ def semantic_arguments(arguments):
                '-parseable-output', '-emit-objc-header'}
     pairs = {'-index-store-path', '-module-cache-path', '-emit-objc-header-path',
              '-output-file-map', '-o', '-emit-module-path', '-serialize-diagnostics-path'}
-    result = []
+
+    def is_output_option(argument):
+        if argument in pairs or argument in singles:
+            return True
+        if any(argument.startswith(pair + '=') for pair in pairs):
+            return True
+        # Joined short form: -o<path> (long options are handled above).
+        return argument.startswith('-o') and len(argument) > 2 and not argument.startswith('-output')
+
+    def kept_indices(tokens):
+        kept = set()
+        cursor = 0
+        while cursor < len(tokens):
+            argument = tokens[cursor]
+            if argument in pairs:
+                cursor += 2
+            elif is_output_option(argument):
+                cursor += 1
+            elif argument in singles or (argument.startswith('-j') and argument[2:].isdigit()):
+                cursor += 1
+            else:
+                kept.add(cursor)
+                cursor += 1
+        return kept
+
+    # -Xfrontend/-Xcc each forward exactly one token into a separate argv
+    # level, where output options can be reconstructed across pairs
+    # (-Xfrontend -serialize-diagnostics-path -Xfrontend <path>). Collect
+    # those tokens, filter them at their own level, then re-emit the kept
+    # occurrences at their original positions.
+    events = []  # ('driver', token) | ('joined', flag, token) | (level, index)
+    frontend, cc = [], []
     cursor = 0
     while cursor < len(arguments):
         argument = arguments[cursor]
         if argument in ('-Xcc', '-Xfrontend'):
             if cursor + 1 >= len(arguments):
                 raise ValueError('missing forwarded compiler argument')
-            result.extend(arguments[cursor:cursor + 2])
+            level = cc if argument == '-Xcc' else frontend
+            events.append((argument, len(level)))
+            level.append(arguments[cursor + 1])
             cursor += 2
+        elif argument.startswith(('-Xfrontend', '-Xcc')) and len(argument) > 10:
+            for prefix, level in (('-Xfrontend', frontend), ('-Xcc', cc)):
+                if argument.startswith(prefix):
+                    remainder = argument[len(prefix):]
+                    events.append(('joined', argument, len(level)))
+                    level.append(remainder)
+                    if remainder in pairs and cursor + 1 < len(arguments):
+                        # The option's value is the next driver token; it
+                        # belongs to the forwarded level, not the driver argv.
+                        level.append(arguments[cursor + 1])
+                        cursor += 1
+                    break
+            cursor += 1
         elif argument in pairs:
             cursor += 2
+        elif is_output_option(argument):
+            cursor += 1
         elif argument in singles or (argument.startswith('-j') and argument[2:].isdigit()):
             cursor += 1
         else:
-            result.append(argument)
+            events.append(('driver', argument))
             cursor += 1
+    kept = {'-Xfrontend': kept_indices(frontend), '-Xcc': kept_indices(cc)}
+    levels = {'-Xfrontend': frontend, '-Xcc': cc}
+    result = []
+    for event in events:
+        if event[0] == 'driver':
+            result.append(event[1])
+        elif event[0] == 'joined':
+            flag = '-Xfrontend' if event[1].startswith('-Xfrontend') else '-Xcc'
+            if event[2] in kept[flag]:
+                result.append(event[1])
+        elif event[1] in kept[event[0]]:
+            result.extend((event[0], levels[event[0]][event[1]]))
     return result
-
 
 def ordered_modules(description, repo, members):
     modules = {c['moduleName']: c for c in description['swiftCommands'].values()
                if any(str(Path(s).relative_to(repo)) in members for s in c['sources']
                       if Path(s).is_relative_to(repo))}
+    for name in modules:
+        if not name or name in ('.', '..') or '/' in name or '\\' in name or '\x00' in name:
+            raise ValueError(f'invalid Swift module name: {name!r}')
     ordered = []
     pending = dict(modules)
     while pending:
@@ -90,7 +153,7 @@ def ordered_modules(description, repo, members):
 
 def produce(repo, description_path, roots, workdir, module_cache, output):
     repo = repo.resolve(strict=True)
-    git_root = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], text=True).strip()).resolve()
+    git_root = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], text=True, timeout=60).strip()).resolve()
     if repo != git_root:
         raise ValueError('--repo must be the canonical Git worktree root')
     if any(Path(r).is_absolute() or '..' in Path(r).parts or r in ('', '.') for r in roots):
@@ -98,78 +161,80 @@ def produce(repo, description_path, roots, workdir, module_cache, output):
     workdir.mkdir(parents=True, exist_ok=True)
     module_cache.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix='swift-index-', dir=workdir))
-    modules_dir = run / 'modules'
-    modules_dir.mkdir()
-    temporary = run / 'tmp'
-    temporary.mkdir()
-    env = dict(os.environ, TMPDIR=str(temporary), XDG_CACHE_HOME=str(workdir / 'xdg'),
-               CLANG_MODULE_CACHE_PATH=str(module_cache), SWIFTPM_MODULECACHE_OVERRIDE=str(module_cache))
-    swiftc = Path(subprocess.check_output(['xcrun', '--find', 'swiftc'], text=True, env=env).strip())
-    library = swiftc.parent.parent / 'lib/libIndexStore.dylib'
-    toolchain = subprocess.check_output([str(swiftc), '--version'], text=True, env=env).strip()
-    members = inventory(repo, roots)
-    description = json.loads(description_path.read_text())
-    modules = ordered_modules(description, repo, members)
-    if not modules:
-        raise ValueError('no SwiftPM modules match the source inventory')
-    source_paths = {Path(s) for c in modules for s in c['sources']}
-    if any(not p.is_relative_to(repo) or p.is_symlink() for p in source_paths):
-        raise ValueError('external or symlinked source inputs are unsupported')
-    sources = {str(p.relative_to(repo)): p.read_bytes().decode('utf-8') for p in sorted(source_paths)}
-    input_paths = {description_path.resolve(), swiftc.resolve(), library.resolve()}
-    input_paths.update(p for p in (repo / 'Package.swift', repo / 'Package.resolved') if p.is_file())
-    module_names = {c['moduleName'] for c in modules}
-    commands = []
-    for command in modules:
-        args = semantic_arguments(command['otherArguments'])
-        for i, arg in enumerate(args[:-1]):
-            if arg == '-sdk':
-                settings = Path(args[i + 1]) / 'SDKSettings.json'
-                if settings.is_file():
-                    input_paths.add(settings.resolve())
-        for dependency in command['inputs']:
-            path = Path(dependency['name'])
-            if dependency['kind'] != 'file' or path in source_paths:
-                continue
-            if path.suffix == '.swiftmodule' and path.stem in module_names:
-                continue  # Recompiled into the private modules directory below.
-            if path.is_file():
-                input_paths.add(path.resolve())
-        commands.append([str(swiftc), '-emit-module', '-module-name', command['moduleName'],
-                         '-I', str(modules_dir), '-I', command['importPath'], *args,
-                         '-j2', '-module-cache-path', str(module_cache),
-                         '-index-store-path', str(run / 'index'), '-index-include-locals',
-                         *command['sources'], '-emit-module-path',
-                         str(modules_dir / (command['moduleName'] + '.swiftmodule'))])
-    inputs = {str(p): digest(p) for p in sorted(input_paths)}
-    for command in commands:
-        print('Indexing ' + command[command.index('-module-name') + 1], flush=True)
-        with (run / (command[command.index('-module-name') + 1] + '.log')).open('wb') as log:
-            subprocess.run(command, cwd=repo, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    native = read_indexstore(run / 'index', repo, library)
-    observed = {o['path'] for o in native['occurrences']}
-    if members - observed:
-        raise ValueError('compiler IndexStore omitted source records')
-    if inventory(repo, roots) != members or any((repo / p).read_bytes().decode('utf-8') != text for p, text in sources.items()) or any(digest(p) != value for p, value in inputs.items()):
-        raise ValueError('sources, membership or compiler inputs changed during indexing; output was not published')
-    payload = dict(schema=1, repo=str(repo), toolchain=toolchain,
-                   configuration=commands, inventory_roots=roots,
-                   sources=sources, inputs=inputs, occurrences=native['occurrences'])
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if len(encoded) > 32 * 1024 * 1024:
-        raise ValueError('compiler evidence exceeds 32 MiB')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, staged = tempfile.mkstemp(prefix='.swift-compiler-', dir=output.parent)
     try:
-        with os.fdopen(descriptor, 'wb') as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(staged, output)
+        modules_dir = run / 'modules'
+        modules_dir.mkdir()
+        temporary = run / 'tmp'
+        temporary.mkdir()
+        env = dict(os.environ, TMPDIR=str(temporary), XDG_CACHE_HOME=str(workdir / 'xdg'),
+                   CLANG_MODULE_CACHE_PATH=str(module_cache), SWIFTPM_MODULECACHE_OVERRIDE=str(module_cache))
+        swiftc = Path(subprocess.check_output(['xcrun', '--find', 'swiftc'], text=True, env=env, timeout=60).strip())
+        library = swiftc.parent.parent / 'lib/libIndexStore.dylib'
+        toolchain = subprocess.check_output([str(swiftc), '--version'], text=True, env=env, timeout=60).strip()
+        members = inventory(repo, roots)
+        description = json.loads(description_path.read_text())
+        modules = ordered_modules(description, repo, members)
+        if not modules:
+            raise ValueError('no SwiftPM modules match the source inventory')
+        source_paths = {Path(s) for c in modules for s in c['sources']}
+        if any(not p.is_relative_to(repo) or p.is_symlink() for p in source_paths):
+            raise ValueError('external or symlinked source inputs are unsupported')
+        sources = {str(p.relative_to(repo)): p.read_bytes().decode('utf-8') for p in sorted(source_paths)}
+        input_paths = {description_path.resolve(), swiftc.resolve(), library.resolve()}
+        input_paths.update(p for p in (repo / 'Package.swift', repo / 'Package.resolved') if p.is_file())
+        module_names = {c['moduleName'] for c in modules}
+        commands = []
+        for command in modules:
+            args = semantic_arguments(command['otherArguments'])
+            for i, arg in enumerate(args[:-1]):
+                if arg == '-sdk':
+                    settings = Path(args[i + 1]) / 'SDKSettings.json'
+                    if settings.is_file():
+                        input_paths.add(settings.resolve())
+            for dependency in command['inputs']:
+                path = Path(dependency['name'])
+                if dependency['kind'] != 'file' or path in source_paths:
+                    continue
+                if path.suffix == '.swiftmodule' and path.stem in module_names:
+                    continue  # Recompiled into the private modules directory below.
+                if path.is_file():
+                    input_paths.add(path.resolve())
+            commands.append([str(swiftc), '-emit-module', '-module-name', command['moduleName'],
+                             '-I', str(modules_dir), '-I', command['importPath'], *args,
+                             '-j2', '-module-cache-path', str(module_cache),
+                             '-index-store-path', str(run / 'index'), '-index-include-locals',
+                             *command['sources'], '-emit-module-path',
+                             str(modules_dir / (command['moduleName'] + '.swiftmodule'))])
+        inputs = {str(p): digest(p) for p in sorted(input_paths)}
+        for command in commands:
+            print('Indexing ' + command[command.index('-module-name') + 1], flush=True)
+            with (run / (command[command.index('-module-name') + 1] + '.log')).open('wb') as log:
+                subprocess.run(command, cwd=repo, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=3600)
+        native = read_indexstore(run / 'index', repo, library)
+        observed = {o['path'] for o in native['occurrences']}
+        if members - observed:
+            raise ValueError('compiler IndexStore omitted source records')
+        if inventory(repo, roots) != members or any((repo / p).read_bytes().decode('utf-8') != text for p, text in sources.items()) or any(digest(p) != value for p, value in inputs.items()):
+            raise ValueError('sources, membership or compiler inputs changed during indexing; output was not published')
+        payload = dict(schema=1, repo=str(repo), toolchain=toolchain,
+                       configuration=commands, inventory_roots=roots,
+                       sources=sources, inputs=inputs, occurrences=native['occurrences'])
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(encoded) > 32 * 1024 * 1024:
+            raise ValueError('compiler evidence exceeds 32 MiB')
+        output.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, staged = tempfile.mkstemp(prefix='.swift-compiler-', dir=output.parent)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(staged, output)
+        finally:
+            Path(staged).unlink(missing_ok=True)
+        print(json.dumps(dict(output=str(output), sources=len(sources), occurrences=len(native['occurrences']), toolchain=toolchain), ensure_ascii=False))
     finally:
-        Path(staged).unlink(missing_ok=True)
-    print(json.dumps(dict(output=str(output), sources=len(sources), occurrences=len(native['occurrences']), toolchain=toolchain, build_directory=str(run)), ensure_ascii=False))
-
+        shutil.rmtree(run, ignore_errors=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

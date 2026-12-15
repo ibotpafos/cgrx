@@ -34,9 +34,34 @@ struct Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         if self._lease.owner_pid == std::process::id() {
-            let _ = fs::remove_file(&self.path);
+            // Unlock before unlinking: a scanner holding the old inode must
+            // never delete a new ticket that reused this path.
+            let _ = self._lease.file.unlock();
+            remove_if_same_inode(&self.path, &self._lease.file);
         }
     }
+}
+
+/// Unlink `path` only if it still names the inode behind `file`. Between an
+/// owner's unlink and a new waiter's create, the same path can be recycled;
+/// removing by path alone would delete the new waiter's live ticket.
+fn remove_if_same_inode(path: &std::path::Path, file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => return,
+        };
+        let held = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => return,
+        };
+        if current.dev() != held.dev() || current.ino() != held.ino() {
+            return;
+        }
+    }
+    let _ = fs::remove_file(path);
 }
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -210,10 +235,10 @@ fn waiting(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if let Some(_stale) = try_lease(file)? {
+        if let Some(stale) = try_lease(file)? {
             // Only unlocked queue tickets are removed. Active-slot inodes and
             // the queue mutex are stable for the lifetime of every server.
-            let _ = fs::remove_file(path);
+            remove_if_same_inode(&path, &stale.file);
         } else {
             result.push((ticket, path));
         }

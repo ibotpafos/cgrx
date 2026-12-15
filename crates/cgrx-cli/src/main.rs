@@ -2,12 +2,11 @@ mod mcp_backend;
 mod multi_repo;
 mod resources;
 mod skill;
-mod visualize;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -34,7 +33,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, memory, serve, visualize, search, orient, status, check-gates, schema, skill, usage-report, or bench"
+            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, or bench"
                 .to_owned(),
         );
     };
@@ -53,9 +52,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "__memory-embed" if args.len() == 1 => {
             cgrx_store::serve_memory_model_worker().map_err(|_| "embedding worker failed")?;
         }
-        "visualize" => visualize::run(&args[1..])?,
         "search" => search(&args[1..])?,
         "orient" => {
+            validate_flags(
+                &args[1..],
+                &[
+                    "--root", "--state", "--task", "--budget", "--mode", "--scope",
+                ],
+            )?;
             if let Some(state) = optional_flag(&args[1..], "--state") {
                 runtime_orient(Path::new(state), &args[1..])?;
             } else {
@@ -65,7 +69,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "status" => {
             let root = optional_flag(&args[1..], "--root").unwrap_or(".");
-            invoke_managed("status", status_arguments(&args[1..]), Path::new(root))?;
+            invoke_managed("status", status_arguments(&args[1..])?, Path::new(root))?;
         }
         "check-gates" => check_gates(&args[1..])?,
         "schema" => schema(&args[1..])?,
@@ -229,7 +233,13 @@ fn read_observation_input(path: &str) -> Result<Vec<u8>, String> {
 }
 
 fn validate_flags(args: &[String], allowed: &[&str]) -> Result<(), String> {
-    let boolean = ["--json", "--dry-run", "--apply", "--include-probes"];
+    let boolean = [
+        "--json",
+        "--dry-run",
+        "--apply",
+        "--include-probes",
+        "--multi-repo",
+    ];
     let mut cursor = 0;
     while cursor < args.len() {
         let flag = args[cursor].as_str();
@@ -564,12 +574,16 @@ fn usage_report(args: &[String]) -> Result<(), String> {
     let mut events = Vec::new();
     let mut ignored_events = 0_u64;
     for (file_index, path) in paths.iter().enumerate() {
-        let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
-        for (line_index, line) in contents.lines().enumerate() {
+        // Stream lines instead of loading the whole log: usage logs are
+        // append-only and grow without bound while a server runs.
+        let file = fs::File::open(path).map_err(|error| error.to_string())?;
+        let reader = io::BufReader::new(file);
+        for (line_index, line) in reader.lines().enumerate() {
+            let line = line.map_err(|error| error.to_string())?;
             if line.trim().is_empty() {
                 continue;
             }
-            let Ok(kind) = serde_json::from_str::<UsageEventKind>(line) else {
+            let Ok(kind) = serde_json::from_str::<UsageEventKind>(&line) else {
                 ignored_events = ignored_events.saturating_add(1);
                 continue;
             };
@@ -577,7 +591,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
                 ignored_events = ignored_events.saturating_add(1);
                 continue;
             }
-            let Ok(event) = serde_json::from_str::<UsageEvent>(line) else {
+            let Ok(event) = serde_json::from_str::<UsageEvent>(&line) else {
                 ignored_events = ignored_events.saturating_add(1);
                 continue;
             };
@@ -689,6 +703,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
 }
 
 fn index(args: &[String]) -> Result<(), String> {
+    validate_flags(args, &["--root", "--state", "--scip", "--json"])?;
     if !args.iter().any(|argument| argument == "--json") {
         return Err("index requires --json".to_owned());
     }
@@ -764,6 +779,23 @@ fn query_request(args: &[String]) -> Result<QueryRequest, String> {
 }
 
 fn serve(args: &[String]) -> Result<(), String> {
+    validate_flags(
+        args,
+        &[
+            "--root",
+            "--state",
+            "--watch-root",
+            "--scip",
+            "--toolset",
+            "--response-profile",
+            "--multi-repo",
+            "--max-repos",
+            "--idle-seconds",
+            "--memory-budget-mib",
+            "--max-active-requests",
+            "--resource-wait-seconds",
+        ],
+    )?;
     if args.iter().any(|a| a == "--multi-repo") {
         if optional_flag(args, "--scip").is_some() {
             return Err("serve --scip requires a single --root repository".to_owned());
@@ -850,7 +882,17 @@ fn serve(args: &[String]) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     loop {
         let line = match multi_repo::recv_stdio_frame(&input, server.maintenance_wait()) {
-            Ok(line) => line?,
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32700, "message": error},
+                });
+                writeln!(stdout, "{response}").map_err(|error| error.to_string())?;
+                stdout.flush().map_err(|error| error.to_string())?;
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 server.maintain();
                 continue;
@@ -1280,7 +1322,7 @@ fn schema(args: &[String]) -> Result<(), String> {
 
 fn orient_arguments(args: &[String]) -> Result<Value, String> {
     let task = flag(args, "--task")?.to_owned();
-    let budget = parse_u32(flag(args, "--budget")?, "budget")?;
+    let budget = parse_bounded_usize(flag(args, "--budget")?, "budget", 1, 16000)? as u32;
     let mode = flag_or(args, "--mode", "BOUNDED");
     let scope = flag_or(args, "--scope", "**/*");
     let include = if scope.trim_start().starts_with('[') {
@@ -1297,27 +1339,35 @@ fn orient_arguments(args: &[String]) -> Result<Value, String> {
     }))
 }
 
-fn status_arguments(args: &[String]) -> Value {
+fn status_arguments(args: &[String]) -> Result<Value, String> {
     let mut paths = Vec::new();
     let mut cursor = 0;
     while cursor < args.len() {
         if args[cursor] == "--root" {
+            if cursor + 1 >= args.len() || args[cursor + 1].starts_with("--") {
+                return Err("--root requires a value".to_owned());
+            }
             cursor += 2;
         } else if args[cursor].starts_with('-') {
-            cursor += 1;
+            return Err(format!("unexpected argument {}", args[cursor]));
         } else {
             paths.push(args[cursor].clone());
             cursor += 1;
         }
     }
-    json!({"paths_or_scope": if paths.is_empty() { json!(["**/*"]) } else { json!(paths) }})
+    Ok(json!({"paths_or_scope": if paths.is_empty() { json!(["**/*"]) } else { json!(paths) }}))
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Result<&'a str, String> {
-    args.windows(2)
+    let value = args
+        .windows(2)
         .find(|pair| pair[0] == name)
         .map(|pair| pair[1].as_str())
-        .ok_or_else(|| format!("missing {name}"))
+        .ok_or_else(|| format!("missing {name}"))?;
+    if value.starts_with("--") {
+        return Err(format!("missing {name}"));
+    }
+    Ok(value)
 }
 
 fn optional_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

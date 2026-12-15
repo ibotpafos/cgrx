@@ -257,6 +257,13 @@ fn local_constructor_target(
         }
     }
     let body = callable.child_by_field_name("body")?;
+    // A `var` declaration of the same name or a write hidden in a closure
+    // breaks the sole-write proof: the call may read a different binding.
+    if body_declares_var(body, &binding_name, source)
+        || closure_writes_binding(body, &binding_name, source)
+    {
+        return None;
+    }
     let mut writes = Vec::new();
     collect_binding_writes(body, source, &binding_name, &mut writes);
     let [write] = writes.as_slice() else {
@@ -280,6 +287,21 @@ fn local_constructor_target(
     {
         return None;
     }
+    // The write must be in the call's own block or an ancestor block: a
+    // short-var inside a nested block does not bind the name after the block.
+    let write_block = enclosing_block(*write)?;
+    let mut ancestor = function.parent();
+    let mut in_scope = false;
+    while let Some(parent) = ancestor {
+        if parent.id() == write_block.id() {
+            in_scope = true;
+            break;
+        }
+        ancestor = parent.parent();
+    }
+    if !in_scope {
+        return None;
+    }
     Some(Provenance::GoLocalConstructor {
         package: context.package?,
         caller: Span::from(caller),
@@ -289,12 +311,94 @@ fn local_constructor_target(
     })
 }
 
+fn enclosing_block(mut node: Node<'_>) -> Option<Node<'_>> {
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "block_statement" | "block" | "statement_list"
+        ) {
+            return Some(parent);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn body_declares_var(body: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "func_literal" | "function_declaration" | "method_declaration"
+        ) {
+            continue;
+        }
+        if node.kind() == "var_spec"
+            && let Some(name_field) = node.child_by_field_name("name")
+        {
+            let mut names = BTreeSet::new();
+            collect_identifiers(name_field, source, &mut names);
+            if names.contains(name) {
+                return true;
+            }
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn closure_writes_binding(body: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let mut stack = vec![(body, false)];
+    while let Some((node, in_closure)) = stack.pop() {
+        let in_closure = in_closure || node.kind() == "func_literal";
+        if in_closure
+            && matches!(
+                node.kind(),
+                "short_var_declaration"
+                    | "assignment_statement"
+                    | "range_clause"
+                    | "receive_statement"
+            )
+            && node.child_by_field_name("left").is_some_and(|left| {
+                let mut names = BTreeSet::new();
+                collect_identifiers(left, source, &mut names);
+                names.contains(name)
+            })
+        {
+            return true;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, in_closure));
+        }
+    }
+    false
+}
+
 fn collect_binding_writes<'tree>(
     node: Node<'tree>,
     source: &[u8],
     name: &str,
     writes: &mut Vec<Node<'tree>>,
 ) {
+    collect_binding_writes_depth(node, source, name, writes, 0);
+}
+
+fn collect_binding_writes_depth<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    name: &str,
+    writes: &mut Vec<Node<'tree>>,
+    depth: usize,
+) {
+    if depth > 512 {
+        return;
+    }
     if matches!(
         node.kind(),
         "function_declaration" | "method_declaration" | "func_literal"
@@ -313,7 +417,7 @@ fn collect_binding_writes<'tree>(
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_binding_writes(child, source, name, writes);
+        collect_binding_writes_depth(child, source, name, writes, depth + 1);
     }
 }
 
@@ -386,13 +490,19 @@ fn root(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn any_node(node: Node<'_>, predicate: &impl Fn(Node<'_>) -> bool) -> bool {
-    if predicate(node) {
-        return true;
+fn any_node(root: Node<'_>, predicate: &impl Fn(Node<'_>) -> bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if predicate(node) {
+            return true;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
     }
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .any(|child| any_node(child, predicate))
+    false
 }
 
 // One context per extraction, never shared between sources or parser trees.
@@ -442,6 +552,13 @@ impl<'tree> GoContext<'tree> {
     }
 
     fn collect(&mut self, node: Node<'tree>, source: &[u8]) {
+        self.collect_depth(node, source, 0);
+    }
+
+    fn collect_depth(&mut self, node: Node<'tree>, source: &[u8], depth: usize) {
+        if depth > 512 {
+            return;
+        }
         match node.kind() {
             "package_clause" => self.package = node.named_child(0).map(Span::from),
             "type_spec" | "type_alias" => {
@@ -515,7 +632,7 @@ impl<'tree> GoContext<'tree> {
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            self.collect(child, source);
+            self.collect_depth(child, source, depth + 1);
         }
     }
 }
@@ -533,6 +650,19 @@ fn collect_bindings_except(
     names: &mut BTreeSet<String>,
     excluded: Option<usize>,
 ) {
+    collect_bindings_except_depth(node, source, names, excluded, 0);
+}
+
+fn collect_bindings_except_depth(
+    node: Node<'_>,
+    source: &[u8],
+    names: &mut BTreeSet<String>,
+    excluded: Option<usize>,
+    depth: usize,
+) {
+    if depth > 512 {
+        return;
+    }
     if excluded == Some(node.id()) {
         return;
     }
@@ -557,11 +687,23 @@ fn collect_bindings_except(
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_bindings_except(child, source, names, excluded);
+        collect_bindings_except_depth(child, source, names, excluded, depth + 1);
     }
 }
 
 fn collect_identifiers(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    collect_identifiers_depth(node, source, names, 0);
+}
+
+fn collect_identifiers_depth(
+    node: Node<'_>,
+    source: &[u8],
+    names: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 512 {
+        return;
+    }
     if matches!(node.kind(), "identifier" | "type_identifier") {
         names.insert(text(node, source));
     } else if node.kind() == "expression_list" {
@@ -569,7 +711,7 @@ fn collect_identifiers(node: Node<'_>, source: &[u8], names: &mut BTreeSet<Strin
         // s.Field = x and s.Map[key] = value do not rebind s.
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            collect_identifiers(child, source, names);
+            collect_identifiers_depth(child, source, names, depth + 1);
         }
     }
 }

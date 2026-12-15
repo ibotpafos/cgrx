@@ -652,10 +652,17 @@ impl MemoryStore {
         let _lock = acquire_writer_lock(&self.root)?;
         let mut memory = self.open_agent_memory(&_lock)?;
         let versions = read_versions(&mut memory)?;
-        let current = latest(&versions)
-            .remove(id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "memory not found"))?
-            .1;
+        let current = match latest(&versions).remove(id) {
+            Some((_, record)) => record,
+            None => {
+                // A previous forget may have committed but failed to reach
+                // backup cleanup; retrying forget must still clean the orphan.
+                // Propagate failures: swallowing them would report a clean
+                // NotFound while forgotten content survives on disk.
+                self.remove_legacy_backup(id)?;
+                return Err(io::Error::new(io::ErrorKind::NotFound, "memory not found"));
+            }
+        };
         if current.version != expected_version {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -673,9 +680,11 @@ impl MemoryStore {
                 removed += 1;
             }
         }
-        self.commit_agent_write(memory, pending)?;
+        // Remove the legacy backup BEFORE committing: after the commit the
+        // record is gone, so a cleanup failure could never be retried.
         self.remove_legacy_backup(id)
             .map_err(|error| PendingAgentWrite::Forget(id, expected_version).uncertain(error))?;
+        self.commit_agent_write(memory, pending)?;
         Ok(removed)
     }
 
@@ -923,15 +932,17 @@ impl MemoryStore {
         }
         if !dry_run && !removed_frames.is_empty() {
             drop(memory);
+            // Backups first: after publishing, a cleanup failure could not
+            // be retried (the records would no longer look expired).
+            for id in &expired {
+                self.remove_legacy_backup(id)?;
+            }
             self.edit_agent_copy(&retained_versions, |memory| {
                 for &frame in &removed_frames {
                     memory.delete_frame(frame).map_err(memvid_backend_error)?;
                 }
                 Ok(())
             })?;
-            for id in expired {
-                self.remove_legacy_backup(&id)?;
-            }
         }
         Ok(report)
     }
@@ -1227,6 +1238,15 @@ impl MemoryStore {
                 if pending_wal {
                     detach_sketch_before_replay(&snapshot.0)?;
                 }
+                // Baseline BEFORE Memvid replays the WAL on open: replay is
+                // the only known-lossy step, so a post-replay inventory
+                // compared against itself would prove nothing. Sketch detach
+                // above only drops the derived index, so a read-only open
+                // after it still inventories the pre-replay committed records.
+                let mut baseline_memory =
+                    Memvid::open_read_only(&snapshot.0).map_err(memvid_backend_error)?;
+                let baseline_versions = read_versions(&mut baseline_memory)?;
+                drop(baseline_memory);
                 let mut memory = open(&snapshot.0).map_err(memvid_backend_error)?;
                 if pending_wal {
                     // Memvid can retain stale frame bounds in the handle that replayed the WAL.
@@ -1262,6 +1282,27 @@ impl MemoryStore {
                 {
                     return Err(invalid_data(
                         "recovered memory changed history, metadata or embeddings on close",
+                    ));
+                }
+                let baseline_inventory =
+                    record_inventory(baseline_versions.iter().map(|(_, record)| record))?;
+                let recovered_inventory =
+                    record_inventory(actual.iter().map(|(_, record)| record))?;
+                let forgotten_inventory = record_inventory(
+                    baseline_versions
+                        .iter()
+                        .filter(|(_, record)| {
+                            matches!(pending, Some(PendingAgentWrite::Forget(id, _)) if &record.decision.id == id)
+                        })
+                        .map(|(_, record)| record),
+                )?;
+                let baseline_preserved = baseline_inventory.iter().all(|(fp, count)| {
+                    forgotten_inventory.contains_key(fp)
+                        || recovered_inventory.get(fp).copied().unwrap_or(0) >= *count
+                });
+                if !baseline_preserved {
+                    return Err(invalid_data(
+                        "recovery lost committed records outside the pending write",
                     ));
                 }
                 Ok(actual)

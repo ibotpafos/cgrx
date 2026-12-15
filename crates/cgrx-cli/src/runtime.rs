@@ -125,6 +125,13 @@ const TERMS_MARKER: &[u8] = b"CGRXTERMS1";
 const GRAPH_FANOUT_LIMIT: usize = 8;
 #[allow(dead_code)]
 const UNTRACKED_SCAN_ENTRY_LIMIT: usize = 8192;
+/// Per-file read bound for indexing (parity with AST search). A larger file
+/// is excluded from the index instead of being loaded whole into memory.
+const MAX_INDEXED_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn readable_indexed_file(absolute: &Path) -> bool {
+    fs::metadata(absolute).is_ok_and(|m| m.is_file() && m.len() <= MAX_INDEXED_SOURCE_BYTES)
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexReport {
@@ -712,18 +719,14 @@ impl Runtime {
                     | "rust"
                     | "c"
                     | "cpp"
-                    | "csharp"
-                    | "ruby"
                     | "php"
                     | "swift"
-                    | "scala"
-                    | "elixir"
                     | "kotlin"
             )
         }) {
             return Err(RuntimeError::new(
                 "cgrx.invalid_arguments",
-                "language must be one of typescript, javascript, go, java, python, rust, c, cpp, csharp, ruby, php, swift, scala, elixir, or kotlin",
+                "language must be one of typescript, javascript, go, java, python, rust, c, cpp, php, swift, or kotlin",
             ));
         }
         self.search_graph_page_with_matcher(
@@ -910,7 +913,7 @@ impl Runtime {
                     .to_string_lossy()
                     .into_owned();
                 let absolute = root.join(&relative_path);
-                if absolute.is_file() {
+                if readable_indexed_file(&absolute) {
                     let source = fs::read(&absolute)
                         .map_err(|e| RuntimeError::new("source_read", e.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
@@ -942,7 +945,7 @@ impl Runtime {
                     .to_string_lossy()
                     .into_owned();
                 let absolute = root.join(&relative_path);
-                if absolute.is_file() {
+                if readable_indexed_file(&absolute) {
                     let source = fs::read(&absolute)
                         .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
@@ -966,7 +969,7 @@ impl Runtime {
             }
             if is_ts_inventory_path(&relative_path) && pack_for_path(&relative_path).is_none() {
                 let absolute = root.join(&relative_path);
-                if absolute.is_file() {
+                if readable_indexed_file(&absolute) {
                     let source = fs::read(&absolute)
                         .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
@@ -1027,6 +1030,23 @@ impl Runtime {
             let metadata = fs::metadata(&absolute)
                 .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
             let fingerprint = source_fingerprint(&metadata);
+            if metadata.len() > MAX_INDEXED_SOURCE_BYTES {
+                // Oversized sources leave the index (and are reported as
+                // excluded) instead of being loaded whole on every refresh.
+                self.source_fingerprints.remove(&relative);
+                if self.stored.path_hashes.contains_key(&relative)
+                    || !self.stored.coverage.excluded_paths.contains(&relative)
+                {
+                    edits.push(Box::new(move |stored| {
+                        remove_path(stored, &relative);
+                        if !stored.coverage.excluded_paths.contains(&relative) {
+                            stored.coverage.excluded_paths.push(relative);
+                        }
+                    }));
+                    requires_normalize = true;
+                }
+                continue;
+            }
             let needs_ts_extraction = matches!(
                 relative_path
                     .extension()

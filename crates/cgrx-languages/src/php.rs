@@ -79,26 +79,32 @@ impl FileFacts {
         facts
     }
 
-    fn visit(&mut self, node: Node<'_>, source: &[u8]) {
-        if node.kind() == "namespace_definition"
-            || node
-                .child_by_field_name("type")
-                .is_some_and(|kind| text(kind, source).eq_ignore_ascii_case("function"))
-        {
-            self.blocked = true;
-        }
-        if node.kind() == "function_definition"
-            && let Some(name) = node.child_by_field_name("name")
-        {
-            let spelling = text(name, source);
-            let unconditional = node.parent().is_some_and(|p| p.kind() == "program");
-            self.functions
-                .entry(spelling.to_ascii_lowercase())
-                .and_modify(|target| *target = None)
-                .or_insert_with(|| unconditional.then_some((spelling, Span::from(name))));
-        }
-        for child in node.named_children(&mut node.walk()) {
-            self.visit(child, source);
+    fn visit(&mut self, root: Node<'_>, source: &[u8]) {
+        // Explicit stack: deeply nested code must not overflow the call stack.
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "namespace_definition"
+                || node
+                    .child_by_field_name("type")
+                    .is_some_and(|kind| text(kind, source).eq_ignore_ascii_case("function"))
+            {
+                self.blocked = true;
+            }
+            if node.kind() == "function_definition"
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                let spelling = text(name, source);
+                let unconditional = node.parent().is_some_and(|p| p.kind() == "program");
+                self.functions
+                    .entry(spelling.to_ascii_lowercase())
+                    .and_modify(|target| *target = None)
+                    .or_insert_with(|| unconditional.then_some((spelling, Span::from(name))));
+            }
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.named_children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
         }
     }
 }

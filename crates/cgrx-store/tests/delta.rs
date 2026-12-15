@@ -37,6 +37,33 @@ fn extraction(name: &str, target: &str) -> Extraction {
 }
 
 #[test]
+fn rename_to_traversal_path_leaves_old_path_untouched() {
+    let mut overlay = DeltaOverlay::new(7);
+    let result = overlay.rename(
+        Path::new("src/old.ts"),
+        Path::new("../evil.ts"),
+        hash(1),
+        hash(2),
+        extraction("caller", "target"),
+    );
+    assert!(result.is_err());
+    assert!(
+        overlay.records().is_empty(),
+        "rejected rename must not append delete records for the old path"
+    );
+    // A corrected retry applies cleanly exactly once.
+    overlay
+        .rename(
+            Path::new("src/old.ts"),
+            Path::new("src/new.ts"),
+            hash(1),
+            hash(2),
+            extraction("caller", "target"),
+        )
+        .unwrap();
+}
+
+#[test]
 fn changed_file_shadows_base_edges_without_rewriting_generation() {
     let root = std::env::temp_dir().join(format!("cgrx-delta-{}", std::process::id()));
     let generation = root.join(".cgrx/generations/0000000000000007");

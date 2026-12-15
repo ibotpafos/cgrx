@@ -235,6 +235,10 @@ fn local_declaration_matches(
     namespace: Namespace,
     source: &[u8],
 ) -> bool {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return false;
+    }
     if matches!(
         node.kind(),
         "switch_case" | "switch_default" | "expression_statement" | "ambient_declaration"
@@ -271,6 +275,10 @@ fn local_declaration_matches(
 }
 
 fn reference_shadowed(mut node: Node<'_>, name: &str, namespace: Namespace, source: &[u8]) -> bool {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return false;
+    }
     while let Some(parent) = node.parent() {
         if parent.kind() == "program" {
             break;

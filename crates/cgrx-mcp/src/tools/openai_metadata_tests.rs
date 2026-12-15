@@ -87,12 +87,8 @@ fn openai_tool_contract() {
             "rust",
             "c",
             "cpp",
-            "csharp",
-            "ruby",
             "php",
             "swift",
-            "scala",
-            "elixir",
             "kotlin"
         ])
     );

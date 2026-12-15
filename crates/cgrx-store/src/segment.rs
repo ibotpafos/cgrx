@@ -43,19 +43,36 @@ pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Read bytes from disk, decompressing if the file starts with the magic header.
 pub(crate) fn read_decompressed(path: &Path) -> io::Result<Vec<u8>> {
+    read_decompressed_limited(path, u64::MAX)
+}
+
+/// Bounded read: decompression never allocates past `max_len`. A crafted
+/// segment must fail the manifest size check without expanding unboundedly
+/// in memory first (zstd bombs expand ~1000x their on-disk size).
+pub(crate) fn read_decompressed_limited(path: &Path, max_len: u64) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let mut header = [0u8; 4];
     let header_read = file.read(&mut header)?;
+    let limit = max_len.saturating_add(1);
+    let mut bytes = Vec::new();
     if header_read == 4 && header == *COMPRESSED_MAGIC {
-        let mut compressed = Vec::new();
-        file.read_to_end(&mut compressed)?;
-        zstd::decode_all(&compressed[..]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        zstd::Decoder::new(file)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     } else {
-        let mut bytes = Vec::with_capacity(header_read + 4096);
         bytes.extend_from_slice(&header[..header_read]);
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
+        file.take(limit.saturating_sub(header_read as u64))
+            .read_to_end(&mut bytes)?;
     }
+    if bytes.len() as u64 > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "segment exceeds expected size",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Inspect a segment file: read it, decompress if needed, and return manifest.
@@ -69,7 +86,7 @@ pub(crate) fn inspect(path: &Path, name: &str) -> io::Result<SegmentManifest> {
 }
 
 pub(crate) fn read_verified(path: &Path, expected: &SegmentManifest) -> io::Result<Vec<u8>> {
-    let bytes = read_decompressed(path)?;
+    let bytes = read_decompressed_limited(path, expected.size)?;
     if bytes.len() as u64 != expected.size || blake3::hash(&bytes).as_bytes() != &expected.hash.0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -81,4 +98,36 @@ pub(crate) fn read_verified(path: &Path, expected: &SegmentManifest) -> io::Resu
 
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn zstd_expansion_beyond_manifest_size_is_rejected_without_full_decode() {
+        let dir = std::env::temp_dir().join(format!("cgrx-segment-bomb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nodes.seg");
+        // 64 MiB of zeros compresses to a few KiB: a bomb relative to the
+        // 1 KiB the manifest claims this segment holds.
+        let compressed = zstd::encode_all(vec![0u8; 64 * 1024 * 1024].as_slice(), 3).unwrap();
+        let mut on_disk = COMPRESSED_MAGIC.to_vec();
+        on_disk.extend_from_slice(&compressed);
+        fs::write(&path, &on_disk).unwrap();
+        let expected = SegmentManifest {
+            name: "nodes.seg".to_owned(),
+            size: 1024,
+            hash: Hash32([0; 32]),
+        };
+        let error = read_verified(&path, &expected).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("exceeds expected size"),
+            "bomb must be stopped by the size bound, got: {error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

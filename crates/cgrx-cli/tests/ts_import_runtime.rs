@@ -1161,6 +1161,24 @@ fn gd_config_alias_workspace_chain_exact_identity() {
 }
 
 #[test]
+fn gd_config_alias_committed_head_index_keeps_cross_file_calls() {
+    let mut f = gd_alias_fixture();
+    // Dirty the worktree so committed-head content differs from disk: the
+    // committed tsconfig (workspace extends + paths) must still prove calls.
+    fs::write(
+        f.root.join("apps/CRM/tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    let state = f.root.parent().unwrap().join("gd-committed-state");
+    let _ = fs::remove_dir_all(&state);
+    Runtime::index_committed_head(&f.root, &state).unwrap();
+    f.runtime = Runtime::open(&state).unwrap();
+    assert_eq!(gd_targets(&f), ["apps/CRM/utils/time.utils.ts"]);
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[test]
 fn gd_config_alias_retarget_delete_and_hash_dependencies() {
     let mut f = gd_alias_fixture();
     let stored = f.stored();

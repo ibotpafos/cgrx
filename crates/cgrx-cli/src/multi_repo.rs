@@ -162,7 +162,7 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     loop {
         router.reap_idle();
-        let timeout = router
+        let mut timeout = router
             .entries
             .values()
             .map(|entry| {
@@ -174,8 +174,24 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
                 }
             })
             .min();
+        if let Some((_, _, last_used)) = &router.recall_reader {
+            let recall_timeout = router.limits.idle.saturating_sub(last_used.elapsed());
+            timeout = Some(timeout.map_or(recall_timeout, |current| current.min(recall_timeout)));
+        }
         let line = match recv_stdio_frame(&receive, timeout) {
-            Ok(line) => line?,
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                // One junk frame must not kill the session: answer a parse
+                // error and resync at the next frame boundary.
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32700, "message": error},
+                });
+                writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 router.reap_idle();
                 for entry in router.entries.values_mut() {
@@ -212,14 +228,32 @@ pub(super) fn read_stdio_frames() -> mpsc::Receiver<Result<String, String>> {
             let result = (&mut input)
                 .take(16 * 1024 * 1024 + 1)
                 .read_until(b'\n', &mut line);
+            let mut terminal = false;
             let frame = match result {
                 Ok(0) => return,
-                Ok(_) if line.len() > 16 * 1024 * 1024 => Err("MCP frame exceeds16MiB".to_owned()),
+                Ok(_) if line.len() > 16 * 1024 * 1024 && !line.ends_with(b"\n") => {
+                    // The take() limit stopped mid-line: drain the remainder
+                    // so the next read resyncs at a frame boundary, then
+                    // report the oversize frame without ending the session.
+                    let mut sink = [0_u8; 8192];
+                    loop {
+                        match input.read(&mut sink) {
+                            Ok(0) => return,
+                            Ok(count) if sink[..count].contains(&b'\n') => break,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    Err("MCP frame exceeds 16MiB".to_owned())
+                }
+                Ok(_) if line.len() > 16 * 1024 * 1024 => Err("MCP frame exceeds 16MiB".to_owned()),
                 Ok(_) => String::from_utf8(line).map_err(|_| "MCP frame must be UTF-8".to_owned()),
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    terminal = true;
+                    Err(error.to_string())
+                }
             };
-            let failed = frame.is_err();
-            if send.send(frame).is_err() || failed {
+            if send.send(frame).is_err() || terminal {
                 return;
             }
         }
@@ -328,12 +362,22 @@ impl Router {
         self.model_releases += u64::from(cgrx_store::release_memory_model());
         resources::relieve();
         // Reclaim speculative work before dropping a verified graph.
-        for entry in self.entries.values_mut() {
+        let mut dead_workers = Vec::new();
+        for (repo_id, entry) in &mut self.entries {
             match &mut entry.backend {
                 EntryBackend::Worker(worker) => {
-                    let _ = worker.relieve();
+                    if worker.relieve().is_err() {
+                        dead_workers.push(repo_id.clone());
+                    }
                 }
                 EntryBackend::Local(server) => server.relieve_backend_memory(),
+            }
+        }
+        // A worker that no longer answers is removed now, not retained until
+        // its (near-zero) footprint happens to trigger eviction later.
+        for repo_id in dead_workers {
+            if self.entries.remove(&repo_id).is_some() {
+                self.reclaimed += 1;
             }
         }
         resources::relieve();
@@ -661,9 +705,22 @@ impl Router {
                     .ok()?;
             self.recall_reader = Some((root.to_path_buf(), worker, Instant::now()));
         }
-        let (_, worker, last_used) = self.recall_reader.as_mut()?;
-        let (reply, _) = worker.dispatch(frame).ok()?;
-        *last_used = Instant::now();
+        let dispatched = {
+            let (_, worker, _) = self.recall_reader.as_mut()?;
+            worker.dispatch(frame)
+        };
+        let (reply, _) = match dispatched {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Drop the dead snapshot worker: keeping it would make every
+                // later exact recall pay a failed dispatch before falling back.
+                self.recall_reader = None;
+                return None;
+            }
+        };
+        if let Some((_, _, last_used)) = &mut self.recall_reader {
+            *last_used = Instant::now();
+        }
         Some(reply)
     }
 }

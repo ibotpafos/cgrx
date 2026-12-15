@@ -30,6 +30,9 @@ pub struct ExcludedRecord {
 pub struct PackResult {
     pub records: Vec<EvidenceRecord>,
     pub excluded: Vec<ExcludedRecord>,
+    /// Token count of the records array only (see `packed_records_tokens`).
+    /// `excluded` and `residual` are metadata and are not counted here; the
+    /// pack budget bounds this record count during selection.
     pub tokens: u32,
     pub residual: Vec<ResidualObligation>,
     pub accounting: IoAccounting,
@@ -108,7 +111,9 @@ impl EvidencePacker {
                 continue;
             };
             let proposed = with_bundle(&selected, &path);
-            if fits_budget(input.tokenizer, &records, &proposed, input.budget) {
+            let packed = sorted_records(&records, &proposed);
+            let full_tokens = packed_records_tokens(input.tokenizer, &packed);
+            if fits_budget(input.tokenizer, &packed, full_tokens, input.budget) {
                 selected = proposed;
                 for node_id in path {
                     excluded.remove(&node_id);
@@ -153,8 +158,9 @@ impl EvidencePacker {
                     continue;
                 };
                 let proposed = with_bundle(&selected, &path);
-                let proposed_tokens = token_count(input.tokenizer, &records, &proposed);
-                if !fits_budget(input.tokenizer, &records, &proposed, input.budget) {
+                let packed = sorted_records(&records, &proposed);
+                let proposed_tokens = packed_records_tokens(input.tokenizer, &packed);
+                if !fits_budget(input.tokenizer, &packed, proposed_tokens, input.budget) {
                     excluded
                         .entry(candidate.node_id)
                         .or_insert_with(|| "budget".to_owned());
@@ -235,6 +241,9 @@ fn record_source_bytes(records: &[EvidenceRecord]) -> Result<u64, crate::Capsule
 
 #[must_use]
 pub fn packed_records_tokens(tokenizer: &Tokenizer, records: &[EvidenceRecord]) -> u32 {
+    if records.is_empty() {
+        return 0;
+    }
     to_canonical_json(&records)
         .map(|json| tokenizer.count(&json))
         .unwrap_or(u32::MAX)
@@ -348,12 +357,12 @@ fn token_count(
 
 fn fits_budget(
     tokenizer: &Tokenizer,
-    records: &BTreeMap<u64, EvidenceRecord>,
-    selected: &BTreeSet<u64>,
+    packed: &[EvidenceRecord],
+    full_tokens: u32,
     budget: u32,
 ) -> bool {
-    let packed = sorted_records(records, selected);
-    (0..=packed.len()).all(|end| packed_records_tokens(tokenizer, &packed[..end]) <= budget)
+    full_tokens <= budget
+        && (0..packed.len()).all(|end| packed_records_tokens(tokenizer, &packed[..end]) <= budget)
 }
 
 fn record_key(

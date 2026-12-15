@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -270,7 +271,15 @@ impl RuntimeMcpBackend {
             let Some(evicted) = self.orient_preparation_order.pop_front() else {
                 break;
             };
-            self.orient_preparations.remove(&evicted);
+            if let Some(prepared) = self.orient_preparations.remove(&evicted) {
+                // Handles pin their preparation by Arc; evicting the cache
+                // entry alone would retain it indefinitely. Drop pinned
+                // expansions too so the byte bound actually frees memory.
+                self.expansions
+                    .retain(|_, state| !Arc::ptr_eq(&state.prepared, &prepared));
+                self.expansion_order
+                    .retain(|handle| self.expansions.contains_key(handle));
+            }
         }
         self.orient_preparations
             .insert(cache_key, Arc::clone(&prepared));
@@ -338,12 +347,16 @@ impl ToolBackend for RuntimeMcpBackend {
         revision: Option<&str>,
         environment: Option<&str>,
     ) -> Result<Value, BackendError> {
-        let (Some(root), Some(state)) = (&self.watch_root, &self.managed_state) else {
+        let (Some(root), Some(state)) = (self.watch_root.clone(), self.managed_state.clone())
+        else {
             return Err(BackendError::new(
                 "cgrx.runtime_evidence_unavailable",
                 "runtime evidence import requires serve --root or --multi-repo",
             ));
         };
+        // Import against the current graph like every other tool: evidence
+        // accepted under a stale snapshot would be invisible to later queries.
+        self.refresh()?;
         let candidate = Path::new(input_path);
         let candidate = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -357,8 +370,9 @@ impl ToolBackend for RuntimeMcpBackend {
             )
         })?;
         let import_root = state.join(".cgrx/imports").canonicalize().ok();
+        let allowed_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         if !canonical.is_file()
-            || (!canonical.starts_with(root)
+            || (!canonical.starts_with(&allowed_root)
                 && !import_root
                     .as_ref()
                     .is_some_and(|allowed| canonical.starts_with(allowed)))
@@ -368,7 +382,10 @@ impl ToolBackend for RuntimeMcpBackend {
                 "runtime input must be a file inside the repository or managed imports directory",
             ));
         }
-        let metadata = fs::metadata(&canonical)
+        let file = fs::File::open(&canonical)
+            .map_err(|error| BackendError::new("cgrx.runtime_input", error.to_string()))?;
+        let metadata = file
+            .metadata()
             .map_err(|error| BackendError::new("cgrx.runtime_input", error.to_string()))?;
         if metadata.len() > cgrx_core::MAX_TRACE_BYTES as u64 {
             return Err(BackendError::new(
@@ -376,8 +393,16 @@ impl ToolBackend for RuntimeMcpBackend {
                 "runtime input exceeds the configured byte limit",
             ));
         }
-        let input = fs::read(&canonical)
+        let mut input = Vec::new();
+        file.take(cgrx_core::MAX_TRACE_BYTES as u64 + 1)
+            .read_to_end(&mut input)
             .map_err(|error| BackendError::new("cgrx.runtime_input", error.to_string()))?;
+        if input.len() > cgrx_core::MAX_TRACE_BYTES {
+            return Err(BackendError::new(
+                "cgrx.runtime_evidence_too_large",
+                "runtime input exceeds the configured byte limit",
+            ));
+        }
         let format = match format {
             "auto" => RuntimeEvidenceFormat::Auto,
             "ndjson" => RuntimeEvidenceFormat::Ndjson,
@@ -391,7 +416,7 @@ impl ToolBackend for RuntimeMcpBackend {
         };
         let report = self
             .runtime
-            .import_runtime_evidence(root, &input, format, revision, environment)
+            .import_runtime_evidence(&root, &input, format, revision, environment)
             .map_err(runtime_backend_error)?;
         serde_json::to_value(report)
             .map_err(|error| BackendError::new("cgrx.runtime_evidence", error.to_string()))
@@ -1028,14 +1053,18 @@ fn status_scope(paths_or_scope: &Value) -> Result<Scope, BackendError> {
                     format!("invalid status scope: {error}"),
                 )
             })?;
-        return Ok(Scope {
+        let scope = Scope {
             include: partial.include.unwrap_or_default(),
             exclude: partial.exclude.unwrap_or_default(),
             relation_kinds: partial
                 .relation_kinds
                 .unwrap_or_else(|| vec![RelationKind::Calls]),
             max_depth: partial.max_depth.unwrap_or(4),
-        });
+        };
+        scope
+            .validate_patterns()
+            .map_err(|error| BackendError::new("cgrx.invalid_arguments", error))?;
+        return Ok(scope);
     }
     let include = if let Some(path) = paths_or_scope.as_str() {
         vec![path.to_owned()]
@@ -1057,15 +1086,20 @@ fn status_scope(paths_or_scope: &Value) -> Result<Scope, BackendError> {
             "status paths_or_scope must be a path, path array, or scope object",
         ));
     };
-    Ok(Scope {
+    let scope = Scope {
         include,
         exclude: Vec::new(),
         relation_kinds: vec![RelationKind::Calls],
         max_depth: 4,
-    })
+    };
+    scope
+        .validate_patterns()
+        .map_err(|error| BackendError::new("cgrx.invalid_arguments", error))?;
+    Ok(scope)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PartialScope {
     include: Option<Vec<String>>,
     exclude: Option<Vec<String>>,

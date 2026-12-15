@@ -33,5 +33,4 @@ cgrx-store = { path = "crates/cgrx-store" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 strip = "symbols"

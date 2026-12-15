@@ -1,6 +1,7 @@
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, Symbol,
-    UnresolvedKind, evidence_span, normalize_extraction, symbol, text, unresolved, walk_with,
+    UnresolvedKind, evidence_span, normalize_extraction, symbol, text, unresolved, visit,
+    walk_with,
 };
 use std::collections::BTreeSet;
 use tree_sitter::{Language, Node, Parser};
@@ -150,14 +151,6 @@ fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context:
             }
         }
         _ => {}
-    }
-}
-
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
     }
 }
 

@@ -3,6 +3,7 @@
 set -eu
 version=${CGRX_VERSION:-v0.1.0-alpha.28}
 dest=${CGRX_INSTALL_DIR:-"$HOME/.local/bin"}
+probe_timeout=${CGRX_INSTALL_PROBE_TIMEOUT:-30}
 source_install=0
 for arg in "$@"; do
     case "$arg" in
@@ -15,6 +16,7 @@ done
 case "$version" in v[0-9]*) ;; *) echo 'Invalid version tag' >&2; exit 2 ;; esac
 case "$version" in *[!a-zA-Z0-9._-]*|*..*) echo 'Invalid version tag' >&2; exit 2 ;; esac
 case "$dest" in /*) ;; *) echo 'CGRX_INSTALL_DIR must be absolute' >&2; exit 2 ;; esac
+case "$probe_timeout" in ''|*[!0-9]*) echo 'CGRX_INSTALL_PROBE_TIMEOUT must be a non-negative integer' >&2; exit 2 ;; esac
 os=$(uname -s)
 arch=$(uname -m)
 case "$os" in Darwin|Linux) ;; *) echo "Unsupported platform: $os; use Linux/WSL or macOS" >&2; exit 2 ;; esac
@@ -58,13 +60,32 @@ else
     tar -xzOf "$stage/$asset" cgrx > "$stage/cgrx"
 fi
 chmod 755 "$stage/cgrx"
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cgrx-installer","version":"1"}}}' | "$stage/cgrx" serve --multi-repo > "$stage/probe.json"
+# Bounded probe: a broken binary that ignores stdin EOF must not hang the
+# install (holding the lock) forever. Poll the probe job; on deadline SIGKILL
+# it (a shell blocked in wait() defers SIGTERM until its child exits).
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cgrx-installer","version":"1"}}}' | "$stage/cgrx" serve --multi-repo > "$stage/probe.json" 2>&1 &
+probe_pid=$!
+elapsed=0
+timed_out=0
+while [ "$(ps -o stat= -p "$probe_pid" 2>/dev/null | cut -c1)" != "Z" ] && kill -0 "$probe_pid" 2>/dev/null; do
+    if [ "$elapsed" -ge "$probe_timeout" ]; then
+        timed_out=1
+        kill -9 "$probe_pid" 2>/dev/null || :
+        break
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+probe_status=0
+wait "$probe_pid" || probe_status=$?
+[ "$timed_out" = 0 ] && [ "$probe_status" = 0 ] || { echo 'MCP initialization check failed' >&2; exit 1; }
 grep -q '"protocolVersion"' "$stage/probe.json" || { echo 'MCP initialization check failed' >&2; exit 1; }
 if [ -d "$dest/cgrx" ]; then echo 'Destination cgrx is a directory' >&2; exit 1; fi
 backup=''
 if [ -e "$dest/cgrx" ] || [ -L "$dest/cgrx" ]; then
     backup=$(mktemp "$dest/cgrx.backup.XXXXXX")
-    cp -p "$dest/cgrx" "$backup"
+    # -P preserves a symlink itself: a dangling link must be replaceable.
+    cp -pP "$dest/cgrx" "$backup"
 fi
 # Same filesystem: rename replaces the executable only after verification.
 mv -f "$stage/cgrx" "$dest/cgrx"

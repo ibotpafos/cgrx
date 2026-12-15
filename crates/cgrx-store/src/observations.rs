@@ -139,13 +139,31 @@ impl ObservationStore {
             if &existing != batch {
                 return Err(invalid_data("runtime batch identity collision"));
             }
-            let edges = self
-                .load(&batch.snapshot.repo_revision)?
-                .map_or(0, |snapshot| snapshot.edges.len());
+            if existing_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.batch_ids.contains(&batch.batch_id))
+            {
+                return Ok(ObservationPublication {
+                    batch_id: batch.batch_id,
+                    duplicate: true,
+                    edges: existing_snapshot.map_or(0, |snapshot| snapshot.edges.len()),
+                });
+            }
+            // The batch reached disk but a crash stopped the snapshot publish;
+            // merge it now instead of reporting a duplicate that drops data.
+            let mut snapshot = existing_snapshot.unwrap_or_else(|| ObservationSnapshot {
+                snapshot: batch.snapshot.clone(),
+                edges: Vec::new(),
+                batch_ids: Vec::new(),
+                unresolved: 0,
+                ambiguous: 0,
+            });
+            merge_batch(&mut snapshot, batch);
+            self.publish_snapshot(&snapshot)?;
             return Ok(ObservationPublication {
                 batch_id: batch.batch_id,
                 duplicate: true,
-                edges,
+                edges: snapshot.edges.len(),
             });
         }
 

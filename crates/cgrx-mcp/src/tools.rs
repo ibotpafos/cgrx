@@ -963,6 +963,17 @@ impl Server {
                 "task must be non-empty",
             ));
         }
+        if arguments.scope.max_depth > 4 {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "orient scope max_depth must be at most 4",
+            ));
+        }
+        arguments
+            .scope
+            .validate_patterns()
+            .map_err(|error| JsonRpcError::typed(-32602, "cgrx.invalid_arguments", error))?;
         let budget = arguments.resolved_budget()?;
         let query = QueryRequest {
             task: arguments.task,
@@ -1317,6 +1328,13 @@ impl Server {
                 -32004,
                 "cgrx.handle_not_found",
                 "handle is unknown or belongs to another snapshot",
+            ));
+        }
+        if arguments.budget > 16_000 {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "budget must not exceed 16000",
             ));
         }
         if let Some(backend) = &mut self.backend {

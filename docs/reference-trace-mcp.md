@@ -109,11 +109,6 @@ file; it is a response-size measurement, not a tokenizer or task-accuracy claim.
 The median per-project ratio is 0.232. The aggregate is dominated by CGRX's
 large runtime file, so both figures are retained.
 
-Reproduce with:
-
-```sh
-python3 scripts/eval_outlines.py target/release/cgrx
-```
 
 ## Deliberately separate capabilities
 

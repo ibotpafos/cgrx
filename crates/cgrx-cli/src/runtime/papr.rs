@@ -113,7 +113,17 @@ impl Runtime {
             let expected = self.stored.path_hashes.get(path);
             let actual = match root.join(path).canonicalize() {
                 Ok(file) if file.starts_with(&root) => {
-                    fs::read(file).map(|bytes| Some(Hash32(*blake3::hash(&bytes).as_bytes())))
+                    // Indexed sources are capped at index time; a file that
+                    // grew past the cap since then is stale by definition.
+                    // Hashing it whole would allocate unboundedly here.
+                    let capped = fs::metadata(&file)
+                        .map(|metadata| metadata.len() <= super::MAX_INDEXED_SOURCE_BYTES)
+                        .unwrap_or(false);
+                    if capped {
+                        fs::read(file).map(|bytes| Some(Hash32(*blake3::hash(&bytes).as_bytes())))
+                    } else {
+                        Ok(Some(Hash32([0; 32])))
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 _ => Err(std::io::Error::other("cannot resolve scoped Papr source")),
@@ -144,6 +154,12 @@ impl Runtime {
                 let hash = self.stored.path_hashes.get(path)?;
                 let file = root.join(path).canonicalize().ok()?;
                 if !file.starts_with(&root) {
+                    return None;
+                }
+                if fs::metadata(&file)
+                    .map(|metadata| metadata.len() > super::MAX_INDEXED_SOURCE_BYTES)
+                    .unwrap_or(true)
+                {
                     return None;
                 }
                 let source = fs::read(file).ok()?;
@@ -247,17 +263,49 @@ fn exchange(socket: &Path, request: &Value) -> std::io::Result<Reply> {
     use std::time::{Duration, Instant};
 
     let timeout = Duration::from_secs(3);
+    // Overall deadline across attempts and reads: per-read socket timeouts
+    // restart on every chunk, so a trickling provider would otherwise block
+    // the call (and the dispatcher) indefinitely.
+    let deadline = Instant::now() + Duration::from_secs(6);
     let mut attempt = 1;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "Papr exchange deadline exceeded",
+            ));
+        }
+        let phase_timeout = timeout.min(remaining);
         let mut stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(phase_timeout))?;
+        stream.set_write_timeout(Some(phase_timeout))?;
         serde_json::to_writer(&mut stream, request)?;
         stream.write_all(b"\n")?;
         let mut bytes = Vec::new();
         let started = Instant::now();
-        if let Err(error) = stream.take(16_385).read_to_end(&mut bytes) {
-            if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+        let read_result = loop {
+            if Instant::now() >= deadline {
+                break Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "Papr exchange deadline exceeded",
+                ));
+            }
+            let mut chunk = [0_u8; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(count) => {
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if bytes.len() > 16_384 {
+                        break Err(std::io::Error::other("Papr response exceeds limit"));
+                    }
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        match read_result {
+            Ok(()) => return Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 let action = if attempt == 1 { "retry" } else { "fail" };
                 eprintln!(
                     "PAPR_TIMEOUT reason=socket_read_timeout phase=read_reply attempt={attempt} max_attempts=2 timeout_ms={} elapsed_ms={} io_kind={:?} os_errno={:?} action={action}",
@@ -266,17 +314,14 @@ fn exchange(socket: &Path, request: &Value) -> std::io::Result<Reply> {
                     error.kind(),
                     error.raw_os_error(),
                 );
-                if attempt == 1 {
+                if attempt == 1 && Instant::now() < deadline {
                     attempt += 1;
                     continue;
                 }
+                return Err(error);
             }
-            return Err(error);
+            Err(error) => return Err(error),
         }
-        if bytes.len() > 16_384 {
-            return Err(std::io::Error::other("Papr response exceeds limit"));
-        }
-        return Ok(serde_json::from_slice(&bytes)?);
     }
 }
 

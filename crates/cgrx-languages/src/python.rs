@@ -1,6 +1,6 @@
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, UnresolvedKind,
-    evidence_span, has_ancestor, normalize_extraction, symbol, text, unresolved, walk_with,
+    evidence_span, has_ancestor, normalize_extraction, symbol, text, unresolved, visit, walk_with,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -308,6 +308,18 @@ fn identifier(name: &str) -> bool {
 }
 
 fn module_bindings(node: Node<'_>, source: &[u8], counts: &mut BTreeMap<String, usize>) {
+    module_bindings_depth(node, source, counts, 0);
+}
+
+fn module_bindings_depth(
+    node: Node<'_>,
+    source: &[u8],
+    counts: &mut BTreeMap<String, usize>,
+    depth: usize,
+) {
+    if depth > 512 {
+        return; // deeper scopes stay unresolved gaps, never a stack overflow
+    }
     let mut names = BTreeSet::new();
     match node.kind() {
         "function_definition" | "class_definition" => {
@@ -366,7 +378,7 @@ fn module_bindings(node: Node<'_>, source: &[u8], counts: &mut BTreeMap<String, 
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        module_bindings(child, source, counts);
+        module_bindings_depth(child, source, counts, depth + 1);
     }
     if counts.contains_key("*") {
         for count in counts.values_mut() {
@@ -421,6 +433,41 @@ fn python_reference_imports(root: Node<'_>, source: &[u8]) -> BTreeMap<String, S
         {
             collect_binding_names(name, source, &mut shadows);
         }
+        // Plain (unannotated) parameters and lambda parameters bind too;
+        // nested definition names and with/except targets shadow as well.
+        if matches!(node.kind(), "function_definition" | "lambda")
+            && let Some(parameters) = node.child_by_field_name("parameters")
+        {
+            let mut cursor = parameters.walk();
+            for parameter in parameters.named_children(&mut cursor) {
+                let binding = parameter
+                    .child_by_field_name("name")
+                    .or_else(|| {
+                        matches!(
+                            parameter.kind(),
+                            "typed_parameter"
+                                | "default_parameter"
+                                | "typed_default_parameter"
+                                | "list_splat_pattern"
+                                | "dictionary_splat_pattern"
+                        )
+                        .then(|| parameter.named_child(0))
+                        .flatten()
+                    })
+                    .unwrap_or(parameter);
+                collect_binding_names(binding, source, &mut shadows);
+            }
+        }
+        if matches!(node.kind(), "function_definition" | "class_definition")
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            collect_binding_names(name, source, &mut shadows);
+        }
+        if node.kind() == "as_pattern"
+            && let Some(alias) = node.child_by_field_name("alias")
+        {
+            collect_binding_names(alias, source, &mut shadows);
+        }
     });
 
     imports
@@ -432,25 +479,30 @@ fn python_reference_imports(root: Node<'_>, source: &[u8]) -> BTreeMap<String, S
         .collect()
 }
 
-fn collect_binding_names(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
-    if node.kind() == "identifier" {
-        names.insert(text(node, source));
-        return;
-    }
-    if matches!(
-        node.kind(),
-        "list"
-            | "tuple"
-            | "list_pattern"
-            | "tuple_pattern"
-            | "pattern_list"
-            | "as_pattern_target"
-            | "list_splat_pattern"
-            | "dictionary_splat_pattern"
-    ) {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            collect_binding_names(child, source, names);
+fn collect_binding_names(root: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    // Iterative: destructuring patterns can nest arbitrarily deep.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" {
+            names.insert(text(node, source));
+            continue;
+        }
+        if matches!(
+            node.kind(),
+            "list"
+                | "tuple"
+                | "list_pattern"
+                | "tuple_pattern"
+                | "pattern_list"
+                | "as_pattern_target"
+                | "list_splat_pattern"
+                | "dictionary_splat_pattern"
+        ) {
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.named_children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
         }
     }
 }
@@ -462,14 +514,6 @@ fn direct_call_function(node: Node<'_>) -> bool {
                 .child_by_field_name("function")
                 .is_some_and(|function| function.id() == node.id())
     })
-}
-
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
-    }
 }
 
 #[cfg(test)]

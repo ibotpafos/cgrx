@@ -498,6 +498,28 @@ fn rebuild(input: &Input, input_hash: Hash32, stored: &StoredIndex) -> (Vec<Stor
             break;
         }
     }
+    // Per-occurrence lookups below are grouped once by path and token span;
+    // scanning every document/site per occurrence is quadratic at repo scale.
+    let mut documents_by_path: BTreeMap<&str, Vec<&StoredDocument>> = BTreeMap::new();
+    for doc in documents.values() {
+        documents_by_path
+            .entry(doc.path.as_str())
+            .or_default()
+            .push(doc);
+    }
+    let mut call_spans: BTreeMap<(&str, Span), Vec<Span>> = BTreeMap::new();
+    let mut type_spans: BTreeMap<(&str, Span), Vec<Span>> = BTreeMap::new();
+    for (path, file) in &sites {
+        for (call, callee) in &file.syntax.calls {
+            call_spans.entry((*path, *callee)).or_default().push(*call);
+        }
+        for (reference, head) in &file.syntax.types {
+            type_spans
+                .entry((*path, *head))
+                .or_default()
+                .push(*reference);
+        }
+    }
     let (mut dynamic, mut missing_target, mut missing_owner, mut calls, mut references) =
         (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
     let mut arcs = Vec::new();
@@ -554,20 +576,24 @@ fn rebuild(input: &Input, input_hash: Hash32, stored: &StoredIndex) -> (Vec<Stor
         }
         let owner = documents[owner_ids.first().unwrap()];
         let span = if is_call {
-            file.syntax
-                .calls
-                .iter()
-                .filter(|(_, callee)| **callee == token)
-                .map(|(call, _)| *call)
-                .min_by_key(|call| call.end - call.start)
+            call_spans
+                .get(&(occurrence.path.as_str(), token))
+                .and_then(|spans| {
+                    spans
+                        .iter()
+                        .min_by_key(|call| call.end - call.start)
+                        .copied()
+                })
                 .unwrap_or(token)
         } else {
-            file.syntax
-                .types
-                .iter()
-                .filter(|(_, head)| **head == token)
-                .map(|(reference, _)| *reference)
-                .min_by_key(|reference| reference.end - reference.start)
+            type_spans
+                .get(&(occurrence.path.as_str(), token))
+                .and_then(|spans| {
+                    spans
+                        .iter()
+                        .min_by_key(|reference| reference.end - reference.start)
+                        .copied()
+                })
                 .unwrap_or(token)
         };
         if owner.path != occurrence.path
@@ -577,21 +603,27 @@ fn rebuild(input: &Input, input_hash: Hash32, stored: &StoredIndex) -> (Vec<Stor
             missing_owner += 1;
             continue;
         }
-        let mut nearest = documents
-            .values()
-            .filter(|doc| {
-                doc.path == occurrence.path
-                    && doc.body_start <= span.start
-                    && span.end <= doc.body_end
-            })
-            .map(|doc| (doc.body_end - doc.body_start, doc.node_id))
-            .collect::<Vec<_>>();
-        nearest.sort_unstable();
-        if nearest.first().map(|(_, id)| *id) != Some(owner.node_id)
-            || nearest
-                .get(1)
-                .is_some_and(|(length, _)| *length == nearest[0].0)
-        {
+        let mut min_size = usize::MAX;
+        let mut min_id: Option<u64> = None;
+        let mut min_count = 0_usize;
+        if let Some(path_documents) = documents_by_path.get(occurrence.path.as_str()) {
+            for doc in path_documents {
+                if doc.body_start <= span.start && span.end <= doc.body_end {
+                    let size = doc.body_end - doc.body_start;
+                    if size < min_size {
+                        min_size = size;
+                        min_id = Some(doc.node_id);
+                        min_count = 1;
+                    } else if size == min_size {
+                        min_count += 1;
+                        if doc.node_id < min_id.unwrap_or(u64::MAX) {
+                            min_id = Some(doc.node_id);
+                        }
+                    }
+                }
+            }
+        }
+        if min_id != Some(owner.node_id) || min_count != 1 {
             missing_owner += 1;
             continue;
         }

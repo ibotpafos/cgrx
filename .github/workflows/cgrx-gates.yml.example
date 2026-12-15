@@ -51,7 +51,7 @@ jobs:
   cgrx-gates:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust toolchain
         run: rustup toolchain install 1.89.0 --profile minimal
@@ -86,7 +86,7 @@ jobs:
 
       - name: Upload change-gate SARIF
         if: always() && steps.change.outputs.report != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           sarif_file: ${{ steps.change.outputs.report }}
           category: cgrx-change-gates
@@ -117,7 +117,7 @@ jobs:
 
       - name: Upload repository-gate SARIF
         if: always() && steps.repository.outputs.report != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           sarif_file: ${{ steps.repository.outputs.report }}
           category: cgrx-repository-gates

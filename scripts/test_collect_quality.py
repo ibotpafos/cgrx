@@ -319,6 +319,15 @@ class StdioMockTests(unittest.TestCase):
     def test_mock_process_bad_id(self):
         t=self.transport('import sys,json; sys.stdin.readline(); print(json.dumps(dict(jsonrpc="2.0",id=9,result={})))')
         with self.assertRaisesRegex(ValueError,'id mismatch'): t.request('mock',{})
+    def test_late_response_to_timed_out_attempt_is_skipped_on_retry(self):
+        body=('import sys,json,time\n'
+              'q=json.loads(sys.stdin.readline()); time.sleep(.3); print(json.dumps(dict(jsonrpc="2.0",id=q["id"],result={"n":1})),flush=True)\n'
+              'q=json.loads(sys.stdin.readline()); print(json.dumps(dict(jsonrpc="2.0",id=q["id"],result={"n":2})),flush=True)\n')
+        t=self.transport(body,timeout=.15)
+        with self.assertRaisesRegex(ValueError,'timeout'): t.request('mock',{})
+        t.timeout=2
+        value,_=t.request('mock',{})
+        self.assertEqual(value['n'],2)
     def test_mock_process_timeout(self):
         t=self.transport('import sys,time; sys.stdin.readline(); time.sleep(5)',timeout=.05)
         with self.assertRaisesRegex(ValueError,'timeout'): t.request('mock',{})

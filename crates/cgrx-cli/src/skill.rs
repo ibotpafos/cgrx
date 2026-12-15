@@ -121,33 +121,93 @@ fn installed_files_match(destination: &Path) -> bool {
 
 fn migrate_legacy_agents(home: &Path) -> Result<bool, String> {
     let agents = home.join(".codex/AGENTS.md");
-    let Ok(existing) = fs::read_to_string(&agents) else {
-        return Ok(false);
-    };
-    let Some(start) = existing.find(LEGACY_START) else {
-        return Ok(false);
-    };
-    let end_tail = &existing[start..];
-    let end_relative = end_tail
-        .find(LEGACY_END)
-        .ok_or_else(|| "legacy CGRX agent block has no closing marker".to_owned())?;
-    let mut end = start + end_relative + LEGACY_END.len();
-    if existing[end..].starts_with("\r\n") {
-        end += 2;
-    } else if existing[end..].starts_with('\n') {
-        end += 1;
-    }
-    let mut migrated = String::with_capacity(existing.len());
-    migrated.push_str(&existing[..start]);
-    migrated.push_str(&existing[end..]);
-    if migrated == existing {
-        return Ok(false);
-    }
+    // Agents rewrite AGENTS.md often; re-read and recompute from fresh content
+    // if it changed under us, instead of renaming stale bytes over the edit.
+    for _ in 0..3 {
+        let Ok(existing) = fs::read_to_string(&agents) else {
+            return Ok(false);
+        };
+        let Some(start) = existing.find(LEGACY_START) else {
+            return Ok(false);
+        };
+        let end_tail = &existing[start..];
+        let end_relative = end_tail
+            .find(LEGACY_END)
+            .ok_or_else(|| "legacy CGRX agent block has no closing marker".to_owned())?;
+        let mut end = start + end_relative + LEGACY_END.len();
+        if existing[end..].starts_with("\r\n") {
+            end += 2;
+        } else if existing[end..].starts_with('\n') {
+            end += 1;
+        }
+        let mut migrated = String::with_capacity(existing.len());
+        migrated.push_str(&existing[..start]);
+        migrated.push_str(&existing[end..]);
+        if migrated == existing {
+            return Ok(false);
+        }
 
-    let backup = agents.with_extension("md.cgrx-backup");
-    fs::write(&backup, &existing).map_err(|error| error.to_string())?;
-    let temporary = agents.with_extension(format!("md.cgrx-{}-tmp", std::process::id()));
-    fs::write(&temporary, migrated).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, &agents).map_err(|error| error.to_string())?;
-    Ok(true)
+        let backup = agents.with_extension("md.cgrx-backup");
+        let backup_tmp =
+            agents.with_extension(format!("md.cgrx-{}-backup-tmp", std::process::id()));
+        let temporary = agents.with_extension(format!("md.cgrx-{}-tmp", std::process::id()));
+        let prepared = fs::write(&backup_tmp, &existing)
+            .and_then(|()| fs::write(&temporary, &migrated))
+            .map_err(|error| error.to_string());
+        if let Err(error) = prepared {
+            let _ = fs::remove_file(&backup_tmp);
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        let current = fs::read_to_string(&agents).map_err(|error| error.to_string());
+        let current = match current {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = fs::remove_file(&backup_tmp);
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        };
+        if current != existing {
+            let _ = fs::remove_file(&backup_tmp);
+            let _ = fs::remove_file(&temporary);
+            continue;
+        }
+        fs::rename(&backup_tmp, &backup).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, &agents).map_err(|error| error.to_string())?;
+        return Ok(true);
+    }
+    Err("AGENTS.md kept changing during migration; retry `cgrx skill install`".to_owned())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn legacy_block_is_removed_and_backup_keeps_original() {
+        let home = std::env::temp_dir().join(format!(
+            "cgrx-skill-migrate-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let agents = home.join(".codex/AGENTS.md");
+        fs::create_dir_all(agents.parent().unwrap()).unwrap();
+        let original = format!("keep me\n{LEGACY_START}\nlegacy\n{LEGACY_END}\nand me\n");
+        fs::write(&agents, &original).unwrap();
+
+        assert!(migrate_legacy_agents(&home).unwrap());
+        assert_eq!(fs::read_to_string(&agents).unwrap(), "keep me\nand me\n");
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/AGENTS.md.cgrx-backup")).unwrap(),
+            original
+        );
+
+        // Second run is a no-op: no legacy block left to remove.
+        assert!(!migrate_legacy_agents(&home).unwrap());
+        let _ = fs::remove_dir_all(&home);
+    }
 }

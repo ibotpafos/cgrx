@@ -14,6 +14,7 @@ enum Behavior {
     DischargeRecord,
     Residual,
     BadHash,
+    MixedFreshStale,
 }
 
 struct ScriptedOracle {
@@ -39,19 +40,32 @@ impl ProbeOracle for ScriptedOracle {
         Ok(probe
             .obligation_ids
             .iter()
-            .map(|obligation_id| {
-                let mut fact = match self.behavior {
-                    Behavior::Discharge | Behavior::DischargeRecord | Behavior::BadHash => {
-                        ProbeFact::discharged(
-                            &probe.id,
-                            snapshot.clone(),
-                            obligation_id.clone(),
-                            EvidenceRef {
-                                handle: format!("probe:{}", probe.id),
-                            },
-                            span.clone(),
-                        )
+            .enumerate()
+            .map(|(index, obligation_id)| {
+                // MixedFreshStale: only the second fact carries a bad hash.
+                let span = if matches!(self.behavior, Behavior::BadHash)
+                    || (matches!(self.behavior, Behavior::MixedFreshStale) && index == 1)
+                {
+                    RevisionBoundSpan {
+                        source_hash: Hash32([99; 32]),
+                        ..span.clone()
                     }
+                } else {
+                    span.clone()
+                };
+                let mut fact = match self.behavior {
+                    Behavior::Discharge
+                    | Behavior::DischargeRecord
+                    | Behavior::BadHash
+                    | Behavior::MixedFreshStale => ProbeFact::discharged(
+                        &probe.id,
+                        snapshot.clone(),
+                        obligation_id.clone(),
+                        EvidenceRef {
+                            handle: format!("probe:{}", probe.id),
+                        },
+                        span.clone(),
+                    ),
                     Behavior::Residual => ProbeFact::residual(
                         &probe.id,
                         snapshot.clone(),
@@ -343,6 +357,38 @@ fn mismatched_source_span_hash_returns_stale() {
     ));
     assert_eq!(result.status, CapsuleStatus::Stale);
     assert!(result.facts.is_empty());
+}
+
+#[test]
+fn mixed_fresh_and_stale_batch_applies_nothing() {
+    let request = query("all calls", 800);
+    let engine = CgcrEngine::new(
+        ScriptedOracle {
+            behavior: Behavior::MixedFreshStale,
+        },
+        CostTable::default(),
+    );
+    let result = engine.compile(compile_request(
+        request,
+        snapshot(7),
+        RemainingBudget::unlimited(),
+        vec![counterexample(
+            UncertaintyKind::DynamicDispatch,
+            &["O1", "O2", "O3"],
+        )],
+    ));
+    assert_eq!(result.status, CapsuleStatus::Stale);
+    assert!(
+        result.facts.is_empty(),
+        "stale batch must not partially apply its fresh facts"
+    );
+    assert!(
+        result
+            .residual
+            .iter()
+            .any(|item| item.obligation_id.0 == "O1"),
+        "O1 must remain residual, not discharged by a rejected batch"
+    );
 }
 
 #[test]
