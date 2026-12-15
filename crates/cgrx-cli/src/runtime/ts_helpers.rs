@@ -605,6 +605,17 @@ pub(super) struct TsProbes {
 }
 
 impl TsProbes {
+    // Only rebase files just read and hashed by the overlay. valid() still
+    // checks live stamps, directories, missing candidates and file kinds.
+    pub(super) fn rebase_sources(&mut self, proofs: &[(String, SourceFingerprint)]) {
+        let updates: BTreeMap<_, _> = proofs.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        for (path, stamp) in &mut self.sources {
+            if let Some(new) = updates.get(path.as_str()) {
+                *stamp = *new;
+            }
+        }
+    }
+
     fn still_missing(&self, root: &Path) -> bool {
         let absent = |p: &String| {
             fs::symlink_metadata(root.join(p))

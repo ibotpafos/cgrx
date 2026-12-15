@@ -30,6 +30,14 @@ pub(super) fn syntax_containment_arcs(
     documents: &[StoredDocument],
     path_hashes: &BTreeMap<String, Hash32>,
 ) -> Vec<StoredArc> {
+    syntax_containment_arcs_for(documents, path_hashes, |_| true)
+}
+
+pub(super) fn syntax_containment_arcs_for(
+    documents: &[StoredDocument],
+    path_hashes: &BTreeMap<String, Hash32>,
+    include: impl Fn(&str) -> bool,
+) -> Vec<StoredArc> {
     let mut identity_counts = BTreeMap::<u64, usize>::new();
     let mut symbols_by_path = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     for document in documents
@@ -37,7 +45,8 @@ pub(super) fn syntax_containment_arcs(
         .filter(|document| document.provenance == "SYNTAX")
     {
         *identity_counts.entry(document.node_id).or_default() += 1;
-        if !document.path.is_empty()
+        if include(&document.path)
+            && !document.path.is_empty()
             && document.span_start < document.span_end
             && document.body_start < document.body_end
             && document.span_end <= document.body_end

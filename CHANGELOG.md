@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Refresh existing TypeScript and TSX files incrementally after the initial
+  worktree rebuild. Unaffected TypeScript relations stay available across
+  edits. Changes to resolution inputs still trigger full reconstruction.
+
 - Speed up graph refresh after TypeScript edits by sharing path checks
   within each resolution pass. No configuration change is needed.
 

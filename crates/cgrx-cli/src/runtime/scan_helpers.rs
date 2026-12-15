@@ -508,6 +508,17 @@ impl GitIgnoreMatcher {
 }
 
 pub(super) fn normalize_stored(stored: &mut StoredIndex) {
+    normalize_documents(stored);
+    if stored.arcs.iter().any(|arc| arc.evidence.is_none()) {
+        migrate_arcs(stored);
+    }
+    super::php_resolution::normalize(stored);
+    refresh_proof_gaps(stored);
+    // QueryIndex stores positions into normalized documents and arcs.
+    rebuild_query_index(stored);
+}
+
+pub(super) fn normalize_documents(stored: &mut StoredIndex) {
     for document in &mut stored.documents {
         if document.provenance == "SYNTAX" && document.body_start == 0 && document.body_end == 0 {
             document.body_start = document.span_start;
@@ -530,33 +541,28 @@ pub(super) fn normalize_stored(stored: &mut StoredIndex) {
     stored.coverage.dynamic_dispatch.dedup();
     stored.coverage.stale_paths.sort();
     stored.coverage.stale_paths.dedup();
-    if stored.arcs.iter().any(|arc| arc.evidence.is_none()) {
-        let mut migrated = rebuild_arcs_with_cargo(
-            &stored.documents,
-            &stored.path_hashes,
-            &stored.go_modules,
-            &stored.cargo_manifests,
-            &stored.rust_files,
-            &stored.ts_files,
-            &stored.ts_resolution_configs,
-        );
-        migrated.extend(
-            stored
-                .arcs
-                .iter()
-                .filter(|arc| arc.evidence.is_some())
-                .cloned(),
-        );
-        migrated.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
-        migrated.dedup();
-        stored.arcs = migrated;
-    }
-    super::php_resolution::normalize(stored);
-    refresh_proof_gaps(stored);
-    // QueryIndex stores positions into the normalized documents/arcs vectors.
-    // Rebuild it unconditionally after every normalization pass so an early
-    // proof-gap return cannot leave indices from the previous watched snapshot.
-    rebuild_query_index(stored);
+}
+
+fn migrate_arcs(stored: &mut StoredIndex) {
+    let mut migrated = rebuild_arcs_with_cargo(
+        &stored.documents,
+        &stored.path_hashes,
+        &stored.go_modules,
+        &stored.cargo_manifests,
+        &stored.rust_files,
+        &stored.ts_files,
+        &stored.ts_resolution_configs,
+    );
+    migrated.extend(
+        stored
+            .arcs
+            .iter()
+            .filter(|arc| arc.evidence.is_some())
+            .cloned(),
+    );
+    migrated.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
+    migrated.dedup();
+    stored.arcs = migrated;
 }
 
 // Re-evaluate unresolved bindings, including PHP type references. A site is
@@ -1172,7 +1178,19 @@ pub(super) fn syntax_document(stored: &StoredIndex, node_id: u64) -> Option<&Sto
     matches.next().is_none().then_some(document)
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static FULL_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(super) fn rebuild_refreshed_arcs(stored: &StoredIndex) -> Vec<StoredArc> {
+    #[cfg(test)]
+    FULL_REBUILDS.set(FULL_REBUILDS.get() + 1);
+    rebuild_document_arcs(stored, |_| true)
+}
+
+pub(super) fn rebuild_document_arcs(
+    stored: &StoredIndex,
+    include: impl Fn(&str) -> bool,
+) -> Vec<StoredArc> {
     // Rebuild CALLS and syntax containment from the effective documents and
     // hashes. Other relation proofs lack a refresh rebuilder and are invalidated.
     let mut arcs = rebuild_arcs_with_cargo(
@@ -1185,9 +1203,10 @@ pub(super) fn rebuild_refreshed_arcs(stored: &StoredIndex) -> Vec<StoredArc> {
         &stored.ts_resolution_configs,
     );
 
-    arcs.extend(super::containment::syntax_containment_arcs(
+    arcs.extend(super::containment::syntax_containment_arcs_for(
         &stored.documents,
         &stored.path_hashes,
+        include,
     ));
     arcs.sort_by(|a, b| {
         (a.source, a.target, a.kind, &a.evidence).cmp(&(b.source, b.target, b.kind, &b.evidence))

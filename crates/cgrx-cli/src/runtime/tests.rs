@@ -481,6 +481,112 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn ts_delta_matches_complete_refresh_across_reexports_and_reverts() {
+        use super::scan_helpers::FULL_REBUILDS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta");
+        let root = repo.path();
+        let leaf = root.join("leaf.ts");
+        let initial = "export function work(){return 1}";
+        fs::write(&leaf, initial).unwrap();
+        fs::write(root.join("bridge.ts"), "export {work} from './leaf'").unwrap();
+        fs::write(
+            root.join("client.ts"),
+            "import {work} from './bridge'; export function use(){work()}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("other.ts"),
+            "function other(){} function stay(){other()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        let check = |runtime: &mut Runtime, full| {
+            FULL_REBUILDS.set(0);
+            assert!(runtime.refresh(root).unwrap());
+            assert_eq!(FULL_REBUILDS.get(), usize::from(full));
+            let mut reference = Runtime::open(state.path()).unwrap();
+            reference.refresh(root).unwrap();
+            assert_eq!(*runtime.stored, *reference.stored);
+        };
+        let pinned = runtime.pin_graph();
+        for source in [
+            "export function work(){return 2}",
+            "export function gone(){return 2}",
+            "export function work(){return helper()} function helper(){}",
+            initial,
+        ] {
+            fs::write(&leaf, source).unwrap();
+            check(&mut runtime, false);
+        }
+        assert_eq!(pinned.snapshot(), runtime.snapshot());
+        fs::remove_file(leaf).unwrap();
+        check(&mut runtime, true);
+    }
+
+    #[test]
+    fn ts_delta_rechecks_missing_probes_without_reexpanding_unchanged_imports() {
+        use super::ts_helpers::INVENTORY_BUILDS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta-probes");
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "ignored.ts\n").unwrap();
+        let path = root.join("main.ts");
+        let code = "import {run} from './ignored'; export function use(){run(1)}";
+        fs::write(&path, code).unwrap();
+        runtime.refresh(root).unwrap();
+        runtime.refresh(root).unwrap();
+        INVENTORY_BUILDS.set(0);
+        fs::write(&path, code.replace("run(1)", "run(2)")).unwrap();
+        assert!(runtime.refresh(root).unwrap());
+        assert_eq!(INVENTORY_BUILDS.get(), 0);
+        fs::write(root.join("ignored.ts"), "export function run(){}").unwrap();
+        fs::write(&path, code).unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(runtime.stored.ts_files["ignored.ts"].inventory_only);
+        let mut reference = Runtime::open(state.path()).unwrap();
+        reference.refresh(root).unwrap();
+        assert_eq!(*runtime.stored, *reference.stored);
+    }
+
+    #[test]
+    fn ts_delta_batches_alias_changes_and_falls_back_on_config_changes() {
+        use super::scan_helpers::FULL_REBUILDS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta-alias");
+        let root = repo.path();
+        let config = root.join("tsconfig.json");
+        fs::write(&config, r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#).unwrap();
+        let a = root.join("a.ts");
+        let b = root.join("b.ts");
+        let caller = root.join("caller.ts");
+        fs::write(&a, "export function one(){return 1}").unwrap();
+        fs::write(&b, "export function two(){return 2}").unwrap();
+        fs::write(
+            &caller,
+            "import {one} from '@/a'; export function use(){one()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        let compare = |runtime: &mut Runtime, full| {
+            FULL_REBUILDS.set(0);
+            assert!(runtime.refresh(root).unwrap());
+            assert_eq!(FULL_REBUILDS.get(), usize::from(full));
+            let mut reference = Runtime::open(state.path()).unwrap();
+            reference.refresh(root).unwrap();
+            assert_eq!(*runtime.stored, *reference.stored);
+        };
+        fs::write(&a, "export function renamed(){return 3}").unwrap();
+        fs::write(&b, "export function two(){return 4}").unwrap();
+        compare(&mut runtime, false);
+        fs::write(
+            &caller,
+            "import {two} from '@/b'; export function use(){two()}",
+        )
+        .unwrap();
+        compare(&mut runtime, false);
+        fs::write(&config, "{}").unwrap();
+        compare(&mut runtime, true);
+    }
+
+    #[test]
     fn warm_ts_refresh_reuses_candidates_but_observes_ignored_paths_and_edits() {
         use super::ts_helpers::INVENTORY_BUILDS;
         let (repo, _state, mut runtime, _) = refresh_fixture("warm-ts");

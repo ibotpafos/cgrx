@@ -37,6 +37,7 @@ mod task_vectors;
 #[cfg(test)]
 mod tests;
 mod ts_config;
+mod ts_delta;
 mod ts_dependency_resolution;
 mod ts_helpers;
 
@@ -515,6 +516,8 @@ struct StoredPythonFileFacts {
 
 struct RuntimeGraph {
     graph: Arc<StoredIndex>,
+    // The first overlay rebuild drops persisted and compiler-only proofs.
+    native_overlay: bool,
     task_terms: std::sync::OnceLock<task_terms::TaskIndex>,
     functions: task_vectors::Functions,
 }
@@ -523,6 +526,7 @@ impl RuntimeGraph {
     fn new(graph: Arc<StoredIndex>) -> Self {
         Self {
             graph,
+            native_overlay: false,
             task_terms: Default::default(),
             functions: Default::default(),
         }
@@ -962,6 +966,7 @@ impl Runtime {
         let mut requires_normalize = false;
         // Do not mutate a publication until the fallible source reads have succeeded.
         let mut edits: Vec<OverlayEdit> = Vec::new();
+        let mut delta = ts_delta::Delta::default();
         let mut source_proofs = Vec::new();
         for relative in candidates {
             let relative_path = PathBuf::from(&relative);
@@ -1153,8 +1158,20 @@ impl Runtime {
             {
                 continue;
             }
-            let extracted = extract_path(&relative, &source)?;
+            let mut extracted = extract_path(&relative, &source)?;
             requires_normalize = true;
+            if graph
+                && self.stored.native_overlay
+                && let Some(range) = delta.record(&self.stored, &relative, &mut extracted)
+            {
+                // In-place edits must precede removals that shift document positions.
+                delta.replacements.push(Box::new(move |stored| {
+                    stored.documents[range].clone_from_slice(&extracted.documents);
+                    stored.ts_files.get_mut(&relative).unwrap().source_hash = source_hash;
+                    stored.path_hashes.insert(relative, source_hash);
+                }));
+                continue;
+            }
             edits.push(Box::new(move |stored| {
                 remove_path(stored, &relative);
                 stored.path_hashes.insert(relative.clone(), source_hash);
@@ -1188,17 +1205,27 @@ impl Runtime {
                     .extend(extracted.dynamic_dispatch);
             }));
         }
-        if !edits.is_empty() && git_helpers::managed_base_revision(&root)? != revision {
+        let mut incremental =
+            graph && self.stored.native_overlay && edits.len() == delta.structural.len();
+        if (!edits.is_empty() || !delta.replacements.is_empty())
+            && git_helpers::managed_base_revision(&root)? != revision
+        {
             return Err(RuntimeError::new(
                 "revision_changed",
                 "watched HEAD changed during refresh",
             ));
         }
         self.excluded_edits = excluded_edits;
-        if !edits.is_empty() {
-            self.ts_probes = None;
+        if !edits.is_empty() || !delta.replacements.is_empty() {
+            if incremental && !delta.imports_changed {
+                if let Some(probes) = &mut self.ts_probes {
+                    probes.rebase_sources(&source_proofs);
+                }
+            } else {
+                self.ts_probes = None;
+            }
         }
-        for edit in edits {
+        for edit in delta.replacements.drain(..).chain(edits) {
             edit(&mut self.stored);
         }
         self.source_fingerprints.extend(source_proofs);
@@ -1213,6 +1240,7 @@ impl Runtime {
             &mut self.ts_verified_fingerprints,
             &mut self.ts_probes,
         );
+        incremental &= !inventory.changed && inventory.invalid_sources.is_empty();
         let invalid_ts_sources = if inventory.changed {
             let stored = &mut *self.stored;
             let (_, invalid) = inventory.apply(
@@ -1242,7 +1270,9 @@ impl Runtime {
             requires_normalize = true;
         }
         self.refresh_input_bytes = refresh_input_bytes;
-        requires_normalize |= self.swift_compiler.refresh(&root, &self.stored.path_hashes);
+        let compiler_changed = self.swift_compiler.refresh(&root, &self.stored.path_hashes);
+        requires_normalize |= compiler_changed;
+        incremental &= !compiler_changed && self.swift_compiler.valid_hash.is_none();
         if !requires_normalize {
             if graph {
                 self.publication.publish(&self.stored);
@@ -1250,9 +1280,14 @@ impl Runtime {
             return Ok(false);
         }
         if graph {
-            self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
-            self.swift_compiler.apply(&mut self.stored);
-            normalize_stored(&mut self.stored);
+            if incremental {
+                delta.apply(&mut self.stored);
+            } else {
+                self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
+                self.swift_compiler.apply(&mut self.stored);
+                normalize_stored(&mut self.stored);
+                self.stored.native_overlay = self.swift_compiler.valid_hash.is_none();
+            }
             self.bm25_cache.clear();
             self.stored.similarity_index = Default::default();
         }

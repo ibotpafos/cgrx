@@ -144,6 +144,16 @@ up to 131,072 candidates with at most 16 MiB of path text. It checks files, miss
 and configuration again on disk. A newly created
 ignored module can affect resolution without becoming a searchable source
 until Git reports it as tracked or untracked.
+
+The first graph edit after opening an index rebuilds native relations.
+On later edits to existing TypeScript and TSX files, CGRX replaces text
+and source hashes in place when extracted bindings, spans and graph metadata
+match. Structural edits recompute relations for changed sources, transitive
+importers (including re-exports), possible name matches and non-TypeScript
+sources with global lookup. Structural edits also rebuild the query indexes.
+New or deleted sources, changes to resolution inputs, parser errors and
+ambient module changes use the full rebuild. No MCP setting is required.
+
 Managed MCP serving also supports Git repositories before their first commit:
 an explicit `unborn` revision represents an empty committed baseline while the
 graph reads current worktree files. Risk scans report `NO_COMMITTED_BASELINE`
