@@ -428,7 +428,7 @@ impl ToolBackend for RuntimeMcpBackend {
 
     fn scan_risks(
         &mut self,
-        _mode: &str,
+        mode: &str,
         limit: usize,
         runs: Option<Value>,
         base: Option<&str>,
@@ -466,6 +466,14 @@ impl ToolBackend for RuntimeMcpBackend {
             );
         }
         let baseline = self.risk_baseline.as_ref().expect("baseline loaded");
+        if mode == "impact" {
+            let mut result = self
+                .runtime
+                .analyze_change_impact(baseline, root, limit)
+                .map_err(runtime_backend_error)?;
+            result["baseline_cache_hit"] = json!(cache_hit);
+            return Ok(result);
+        }
         let mut result = match runs {
             Some(value) => {
                 let parsed =

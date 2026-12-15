@@ -52,6 +52,7 @@ pub(super) fn model_visible_schema() -> Value {
     let mut tools = json!([
         {"name":"prepare_task_context","inputSchema":task_schema},
         {"name":"prepare_change_plan","inputSchema":task_schema},
+        {"name":"analyze_change_impact","inputSchema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}}},
         {"name":"scan_risks","inputSchema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["changes"],"default":"changes"},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"runs":test_runs.clone()}}},
         {"name":"check_change_gates","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_warning_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_blocked_missions":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_unverified_impacts":{"type":"integer","minimum":0,"maximum":10000,"default":0},"runs":test_runs}}},
         {"name":"check_repository_gates","description":"Snapshot-bound architecture gate over package cycles, graph coupling, unresolved local dependencies and coverage; no LLM executed.","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4,"default":2},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_package_cycles":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_package_fan_out":{"type":"integer","minimum":0,"maximum":1000000,"default":20},"max_symbol_fan_in":{"type":"integer","minimum":0,"maximum":1000000,"default":50},"max_unresolved_local_dependencies":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
@@ -86,7 +87,7 @@ pub(super) fn model_visible_schema() -> Value {
         {"name":"check_security_gates","description":"Snapshot-bound security gate over working-tree secrets, Cargo.lock dependency hygiene and license allowlist with explicit PASS/WARN/FAIL/INCONCLUSIVE verdict; no LLM executed.","inputSchema":{"type":"object","properties":{"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_secret_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_dependency_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_license_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"allowlist_paths":{"type":"array","items":{"type":"string"}},"allowlist_licenses":{"type":"array","items":{"type":"string"}}}}}
     ]);
     for tool in tools.as_array_mut().unwrap() {
-        if tool["name"] == "scan_risks" {
+        if tool["name"] == "scan_risks" || tool["name"] == "analyze_change_impact" {
             tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Git commit revision: full/short OID, tag, branch or HEAD~N. Defaults to HEAD; resolved once to base_revision."});
         }
         if tool["name"] == "trace_path" {
@@ -176,6 +177,10 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         "prepare_task_context" => (
             "Prepare task context",
             "Find definitions, callers, dependencies, tests and worktree memory. Descriptions can use local E5. Include identifiers for precise matches. Optional paths limit code only. Set include_memory=false to skip recall.",
+        ),
+        "analyze_change_impact" => (
+            "Analyze change impact",
+            "After edits, compare the working tree with base (default HEAD). Review changed definitions, potential contract changes, consumers, retained calls and suggested tests. Limit per section. Does not execute tests.",
         ),
         "scan_risks" => (
             "Scan change risks",

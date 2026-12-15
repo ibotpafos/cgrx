@@ -419,6 +419,19 @@ divergence and caller blast radius. Every row includes the formula inputs,
 signals, `refactor_priority`, and `next_action`; it uses no LLM, prompt,
 embedding model, model weights, or external AI API.
 
+`analyze_change_impact` in standard and full MCP compares your current tree
+with HEAD after edits. Pass `{"base":"HEAD~1","limit":10}` to include the last
+commit. The default limit is 20 per section (1–50), with a shared cap for
+warnings and proven impacts. Start with retained calls to removed definitions,
+then inspect changed definitions and consumers with `file_changed: false`.
+`review_contract` flags removals and changed declaration prefixes before
+the first opening brace. Null means no comparison was available. This
+heuristic cannot prove compatibility. Import names and test filenames are
+hints. A sibling such as `auth.boundary.test.ts` can match `auth.ts`.
+Ambiguous names suppress import hints. Check `partial`, coverage gaps
+and truncation before drawing conclusions.
+The tool leaves files untouched and suggests tests without executing them.
+
 `scan_risks` turns the current working-tree diff into snapshot-bound Change
 Missions. Calls into the same changed target are grouped, independent path sets
 share a parallel group, overlapping path sets gain explicit dependencies, and
@@ -474,6 +487,7 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | orient | Budgeted task context |
 | prepare_task_context | Definitions, callers, dependencies, tests and project memory in one call |
 | prepare_change_plan | Ranked change candidates and ordered review, edit and test steps |
+| analyze_change_impact | Changed definitions, consumer review, retained calls and test suggestions |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
 | memory_record_batch | Record 1–16 independent notes in one scope with ordered result statuses |

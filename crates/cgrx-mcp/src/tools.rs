@@ -719,7 +719,18 @@ impl Server {
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
-            "scan_risks" => {
+            "scan_risks" | "analyze_change_impact" => {
+                let impact = call.name == "analyze_change_impact";
+                if impact
+                    && (call.arguments.get("runs").is_some()
+                        || call.arguments.get("mode").is_some())
+                {
+                    return Err(JsonRpcError::typed(
+                        -32602,
+                        "cgrx.invalid_arguments",
+                        "expected base and limit only",
+                    ));
+                }
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Args {
@@ -764,7 +775,12 @@ impl Server {
                             "managed repository required",
                         )
                     })?
-                    .scan_risks(mode, limit, args.runs, args.base.as_deref())
+                    .scan_risks(
+                        if impact { "impact" } else { mode },
+                        limit,
+                        args.runs,
+                        args.base.as_deref(),
+                    )
                     .map_err(backend_error)?
             }
             "check_change_gates" => {

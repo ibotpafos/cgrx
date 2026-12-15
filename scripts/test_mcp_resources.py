@@ -373,6 +373,46 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_change_impact_does_not_link_unrelated_handlers(self):
+        for path in ["one.ts", "two.ts"]:
+            (self.a / path).write_text("export function POST() { return 1; }")
+        (self.a / "client.ts").write_text("import { POST } from './two';\n")
+        (self.a / "other.ts").write_text("import { uniqueItem } from './one';\n")
+        (self.a / "one.ts").write_text("export function POST() {}\nexport function uniqueItem() {}")
+        result = self.client().tool("analyze_change_impact", self.a)
+        self.assertTrue(any(x["basis"] == "import_name" and x["path"] == "other.ts"
+                            for x in result["consumers"]), result)
+        self.assertFalse(any(x["basis"] == "import_name" and x.get("symbol") == "POST"
+                             for x in result["consumers"]), result)
+
+    def test_change_impact_refresh_and_evidence(self):
+        source = self.a / "main.rs"
+        caller = "fn caller() { target(); }\n"
+        source.write_text("fn target() {}\n" + caller)
+        (self.a / "main.test.rs").write_text("fn example() {}\n")
+        (self.a / "main.boundary.test.ts").write_text("export function check() {}\n")
+        for args in [["add", "."], ["-c", "user.name=Test", "-c",
+                                  "user.email=test@example.invalid", "commit", "-qm", "calls"]]:
+            subprocess.run(["git", "-C", str(self.a), *args], check=True)
+        client = self.client("--toolset", "standard")
+        def impact(**kw):
+            return client.tool("analyze_change_impact", self.a, **kw)
+        self.assertEqual(impact()["changes"], [])
+        source.write_text("fn target(x: u32) {}\n" + caller)
+        result = impact()
+        self.assertEqual([(i["symbol"], i["change"]) for i in result["changes"]], [("target", "modified")])
+        self.assertTrue(result["changes"][0]["review_contract"])
+        self.assertTrue(any(i["caller"] == "caller" for i in result["consumers"]), result)
+        self.assertTrue(any(i["path"] == "main.test.rs" for i in result["tests"]), result)
+        self.assertIn("main.boundary.test.ts", [i["path"] for i in result["tests"]])
+        source.write_text(caller)
+        removed = impact()
+        self.assertEqual(removed["changes"][0]["change"], "removed")
+        self.assertEqual(removed["warnings"][0]["rule"], "REMOVED_TARGET_RETAINED_CALL")
+        self.assertTrue(impact(base="HEAD~1", limit=1)["partial"])
+        (self.a / "extra.xyz").write_text("unknown")
+        self.assertIn("extra.xyz", impact()["unindexed_changed_paths"])
+
     def test_change_plan_import_hints_are_scoped(self):
         (self.a / "lib.ts").write_text("export function lookupItem() { return 1; }")
         for path in ["page.ts", "cart.test.ts"]:

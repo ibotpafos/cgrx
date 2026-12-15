@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- After editing, call `analyze_change_impact` in standard or full MCP to
+  review affected definitions, callers, possible contract changes and tests.
+  Supply a Git revision in `base` to include committed changes.
+
 - Call `prepare_change_plan` in the standard or full MCP toolset to review
   candidate edits, dependencies, callers, usage examples and tests from one
   graph snapshot. It accepts the same arguments as `prepare_task_context`

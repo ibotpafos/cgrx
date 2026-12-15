@@ -1,6 +1,7 @@
 //! Conservative change-risk candidates, not a whole-program bug detector.
 use super::RuntimeConfig;
 use super::*;
+mod impact;
 mod missions;
 mod review;
 mod test_runs;
@@ -67,6 +68,7 @@ struct RiskSymbol {
     symbol: String,
     span: ByteRange,
     body_hash: Hash32,
+    header: Option<Hash32>,
 }
 
 impl RiskBaseline {
@@ -102,6 +104,7 @@ impl RiskBaseline {
                             symbol: d.qualified_name.to_string(),
                             span: ByteRange::new(d.span_start, d.span_end),
                             body_hash: body_hash(d),
+                            header: impact::header(d),
                         },
                     )
                 })
@@ -156,6 +159,25 @@ impl Runtime {
         root: &Path,
         limit: usize,
         runs: &[TestRunRecord],
+    ) -> Result<Value, RuntimeError> {
+        self.scan_changes(baseline, root, limit, Some(runs))
+    }
+
+    pub fn analyze_change_impact(
+        &self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+    ) -> Result<Value, RuntimeError> {
+        self.scan_changes(baseline, root, limit, None)
+    }
+
+    fn scan_changes(
+        &self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+        runs: Option<&[TestRunRecord]>,
     ) -> Result<Value, RuntimeError> {
         if !(1..=50).contains(&limit) {
             return Err(RuntimeError::new(
@@ -455,6 +477,33 @@ impl Runtime {
             }
             gaps.insert((".".to_owned(), "RESULT_LIMIT".to_owned()));
         }
+        let Some(runs) = runs else {
+            let mut result = impact::summarize(
+                &self.stored,
+                baseline,
+                &changed,
+                &current,
+                &findings,
+                &impacts,
+                limit,
+            );
+            let truncated = result["truncated"] == true
+                || changed.len() > limit
+                || unindexed_changed_paths.len() > limit
+                || gaps.len() > limit;
+            let incomplete =
+                partial || !gaps.is_empty() || truncated || result["ambiguous_symbols"] == true;
+            result.as_object_mut().unwrap().extend(json!({
+                "snapshot":self.snapshot(),"base_revision":baseline.revision(),
+                "changed_paths":changed.iter().take(limit).collect::<Vec<_>>(),"changed_path_count":changed.len(),
+                "unindexed_changed_paths":unindexed_changed_paths.iter().take(limit).collect::<Vec<_>>(),
+                "unindexed_changed_path_count":unindexed_changed_paths.len(),
+                "coverage_gaps":gaps.iter().take(limit).map(|(path,code)|json!({"path":path,"code":code})).collect::<Vec<_>>(),
+                "partial":incomplete,"partial_reason":partial_reason,
+                "truncated":truncated || gaps.contains(&(".".to_owned(),"RESULT_LIMIT".to_owned()))
+            }).as_object().unwrap().clone());
+            return Ok(result);
+        };
         let mut verification_plan = review::build(
             &self.stored,
             &impacts,

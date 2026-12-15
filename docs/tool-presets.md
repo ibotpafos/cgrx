@@ -9,8 +9,8 @@ managed calls may refresh persistent indexes and session state.
 | Preset | Count | Tools |
 | --- | ---: | --- |
 | `minimal` | 10 | `status`, `memory_recall`, `search_graph`, `get_outline`, `trace_path`, `find_usages`, `get_code_snippet`, `check_index_coverage`, `check_framework_gates`, `check_security_gates` |
-| `standard` | 19 (+ Papr) | `minimal` + `orient`, `prepare_task_context`, `prepare_change_plan`, `papr_search_calls`, `expand`, `get_architecture`, `memory_record`, `memory_record_batch`, `memory_update`, `memory_forget` |
-| `full` | 28 (+ Papr) | `standard` + `scan_risks`, `check_change_gates`, `check_repository_gates`, `ingest_runtime_evidence`, `suggest_refactors`, `list_quality_candidates`, `get_candidate_details`, `get_quality_index_status`, `update_quality_candidate_status` |
+| `standard` | 20 (+ Papr) | `minimal` + `orient`, `prepare_task_context`, `prepare_change_plan`, `analyze_change_impact`, `papr_search_calls`, `expand`, `get_architecture`, `memory_record`, `memory_record_batch`, `memory_update`, `memory_forget` |
+| `full` | 29 (+ Papr) | `standard` + `scan_risks`, `check_change_gates`, `check_repository_gates`, `ingest_runtime_evidence`, `suggest_refactors`, `list_quality_candidates`, `get_candidate_details`, `get_quality_index_status`, `update_quality_candidate_status` |
 
 Both serving modes default to **standard**. To keep using tools from the
 previous multi-repository default, add `--toolset full` to the server arguments

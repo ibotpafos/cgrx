@@ -64,6 +64,10 @@ try {
     }
    }
    await invoke('check_index_coverage',{paths:['service.ts']});
+   assert.deepEqual((await invoke('analyze_change_impact',{})).text.changes,[]);
+   await invoke('analyze_change_impact',{limit:0},e=>e.data?.code==='cgrx.invalid_arguments');
+   await invoke('analyze_change_impact',{base:'--help'},e=>e.data?.code==='cgrx.invalid_arguments');
+   await invoke('analyze_change_impact',{runs:[]},e=>e.data?.code==='cgrx.invalid_arguments');
    await invoke('check_framework_gates',{paths:['service.ts']});await invoke('check_security_gates',{fail_on:'none'});await invoke('scan_risks',{limit:10});await invoke('check_change_gates',{fail_on:'none',limit:10});await invoke('check_repository_gates',{scope:'**',fail_on:'none'});
    const oriented=await invoke('orient',{task:'Find alpha callers',mode:'BOUNDED',budget:400,scope:{include:['**'],exclude:[],relation_kinds:['CALLS','IMPLEMENTS'],max_depth:2}});
    const handle=oriented.raw.next_handles?.[0]??oriented.text.handle??oriented.text.next_handles?.[0]??oriented.text.next?.[0];
