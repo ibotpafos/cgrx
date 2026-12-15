@@ -449,7 +449,15 @@ fn symbol_selection_schema_keeps_legacy_arguments_and_optional_references() {
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap();
-        assert_eq!(tool["inputSchema"]["required"], json!(["symbol"]));
+        if name == "get_code_snippet" {
+            assert_eq!(
+                tool["inputSchema"]["oneOf"],
+                json!([{"required":["symbol"]},{"required":["symbols"]}])
+            );
+            assert_eq!(tool["inputSchema"]["properties"]["symbols"]["maxItems"], 16);
+        } else {
+            assert_eq!(tool["inputSchema"]["required"], json!(["symbol"]));
+        }
         assert_eq!(
             tool["inputSchema"]["properties"]["symbol_ref"]["type"],
             "string"

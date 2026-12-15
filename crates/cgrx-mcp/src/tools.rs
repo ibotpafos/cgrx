@@ -224,6 +224,16 @@ pub trait ToolBackend: Send + Sync {
     }
     fn get_code_snippet(&mut self, symbol: &str, path: Option<&str>)
     -> Result<Value, BackendError>;
+    fn snippet_batch(
+        &mut self,
+        _selectors: &[SymbolSelector<'_>],
+        _edits: &[(Hash32, &str)],
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.index_adapter_not_connected",
+            "batch snippets require an indexed runtime",
+        ))
+    }
     /// Resolve a persistent code link within the already-refreshed snapshot.
     fn memory_symbol_ref(&self, _path: &str, _link: &MemoryCodeLink) -> Option<String> {
         None
@@ -1230,9 +1240,46 @@ impl Server {
                 "get_code_snippet requires an indexed runtime backend",
             ));
         };
+        let invalid = |message| JsonRpcError::typed(-32602, "cgrx.invalid_arguments", message);
+        if let Some(items) = arguments.symbols {
+            if !(1..=16).contains(&items.len())
+                || arguments.symbol.is_some()
+                || arguments.path.is_some()
+                || arguments.symbol_ref.is_some()
+            {
+                return Err(invalid("use either a single selector or 1–16 symbols"));
+            }
+            let mut selectors = Vec::with_capacity(items.len());
+            let mut edits = Vec::new();
+            for item in &items {
+                selectors.push(SymbolSelector {
+                    symbol: &item.symbol,
+                    path: item.path.as_deref(),
+                    symbol_ref: item.symbol_ref.as_deref(),
+                });
+                match (item.source_hash, item.replacement.as_deref()) {
+                    (Some(hash), Some(text)) => edits.push((hash, text)),
+                    (None, None) => {}
+                    _ => {
+                        return Err(invalid(
+                            "replacement and source_hash must be supplied together",
+                        ));
+                    }
+                }
+            }
+            if !edits.is_empty() && edits.len() != items.len() {
+                return Err(invalid("do not mix edits and reads in a batch"));
+            }
+            return backend
+                .snippet_batch(&selectors, &edits)
+                .map_err(backend_error);
+        }
         backend
             .get_code_snippet_selected(SymbolSelector {
-                symbol: &arguments.symbol,
+                symbol: arguments
+                    .symbol
+                    .as_deref()
+                    .ok_or_else(|| invalid("provide symbol or symbols"))?,
                 path: arguments.path.as_deref(),
                 symbol_ref: arguments.symbol_ref.as_deref(),
             })

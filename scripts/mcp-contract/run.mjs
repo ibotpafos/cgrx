@@ -45,6 +45,12 @@ try {
    assert.ok(!Object.hasOwn(architecture.text,'architecture_planner'));
    await invoke('trace_path',{symbol:'alpha',path:'service.ts',direction:'callers',depth:1,limit:10});await invoke('find_usages',{symbol:'alpha',path:'service.ts',limit:10});
    await invoke('get_code_snippet',{symbol:'alpha',path:'service.ts'});
+   const symbols=['beta','alpha'].map(symbol=>({symbol,path:'service.ts'}));
+   const snippets=await invoke('get_code_snippet',{symbols});
+   assert.deepEqual(snippets.text.items.map(item=>item.symbol),['beta','alpha']);
+   const preview=await invoke('get_code_snippet',{symbols:snippets.text.items.map(({symbol,path,source_hash,source})=>({symbol,path,source_hash,replacement:source.replace('+ 1','+ 2')}))});
+   assert.match(preview.text.patch,/^\*\*\* Begin Patch\n\*\*\* Update File: service.ts\n/);
+   assert.ok(fs.readFileSync(path.join(repo,'service.ts'),'utf8').includes('x + 1'));
    const refactors=await invoke('suggest_refactors',{limit:10,min_score:760});
    assert.equal(refactors.text.status,'review_required');
    assert.ok(refactors.text.cols.includes('candidate_id'));

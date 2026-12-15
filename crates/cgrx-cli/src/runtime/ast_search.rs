@@ -119,7 +119,7 @@ fn pattern(query: &str, language: IndexedLanguage) -> Result<Pattern, RuntimeErr
 
 // Read each selected file once per request. The bytes, source hash and ranges
 // are checked independently of the refresh that preceded this request.
-fn source(
+pub(super) fn source(
     root: &Path,
     path: &str,
     expected: Hash32,

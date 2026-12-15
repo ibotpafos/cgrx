@@ -819,6 +819,17 @@ impl ToolBackend for RuntimeMcpBackend {
             .map_err(runtime_backend_error)
     }
 
+    fn snippet_batch(
+        &mut self,
+        selectors: &[SymbolSelector<'_>],
+        edits: &[(Hash32, &str)],
+    ) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .snippet_batch(self.watch_root.as_deref(), selectors, edits)
+            .map_err(runtime_backend_error)
+    }
+
     fn memory_symbol_ref(&self, path: &str, link: &cgrx_store::MemoryCodeLink) -> Option<String> {
         self.runtime.memory_symbol_ref(path, link)
     }

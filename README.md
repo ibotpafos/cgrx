@@ -365,7 +365,7 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | get_architecture | Paginated packages, proven call, implementation, local-import and static-reference boundaries, hotspots, cycles and weighted semantic communities |
 | trace_path | Caller/callee traversal |
 | find_usages | Proven direct or transitive incoming call/implementation sites |
-| get_code_snippet | Exact source definition |
+| get_code_snippet | Read one definition or a batch, or preview a multi-file patch |
 | check_index_coverage | Recorded gaps for paths/scopes |
 | orient | Budgeted task context |
 | expand | Follow-up context using a returned handle |
@@ -438,6 +438,25 @@ of being assigned speculatively.
 resolver class. `depth` defaults to 1 and is capped at 4; transitive rows include
 `hop` and the immediate `via` target so every step remains inspectable. It fails
 on ambiguous symbols unless `path` or `symbol_ref` disambiguates them.
+
+For several definitions, call `get_code_snippet` with `symbols` instead of
+`symbol`. Multi-repo clients also supply the absolute worktree root in `repo`.
+
+~~~json
+{"symbols":[{"symbol":"parse","path":"src/parser.rs"},{"symbol":"render","path":"src/view.rs"}]}
+~~~
+
+The server refreshes once and returns 1–16 ordered `items` with one shared
+snapshot. A missing or ambiguous definition fails the entire request. Add
+`path` or `symbol_ref` to disambiguate. Split batches over 1 MiB of source.
+
+To preview edits, send the same selectors with the returned file `source_hash`
+and a `replacement` for the entire `source` of each item. The server verifies
+the current file bytes, groups edits in source order and returns one `patch`.
+Review it and run `apply_patch` from the same worktree root. CGRX writes no
+source files. Regenerate the preview if the files change before application.
+Preview requires UTF-8 files with LF endings and a final newline. The server
+rejects overlapping lines, ambiguous source text and oversized patches.
 
 `search_graph` and `get_outline` return an opaque `symbol_ref` for each
 definition. Copy that string into `get_code_snippet`, `trace_path`, or

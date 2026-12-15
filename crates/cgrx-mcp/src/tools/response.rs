@@ -1050,6 +1050,20 @@ pub(super) fn compact_uncertainty_counts(uncertainties: Option<&Value>) -> Value
 }
 
 pub(super) fn compact_snippet(value: &Value) -> Value {
+    if let Some(patch) = value.get("patch") {
+        return json!({"at":snapshot_tag(value.get("snapshot")), "patch":patch});
+    }
+    if let Some(items) = value["items"].as_array() {
+        let rows: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let mut row = compact_snippet(item);
+                row.as_object_mut().expect("snippet object").remove("at");
+                row
+            })
+            .collect();
+        return json!({"at":snapshot_tag(value.get("snapshot")), "items":rows});
+    }
     let mut compact = json!({
         "at":snapshot_tag(value.get("snapshot")),
         "symbol":value.get("symbol"),

@@ -581,6 +581,62 @@ fn multi_repo_memory_survives_eviction_restart_and_checks_current_sources() {
 }
 
 #[test]
+fn snippet_batches_preserve_order_and_preview_only_verified_edits() {
+    let d = Dir::new();
+    let original = "fn first() {}\nfn second() {}\n";
+    let repo = d.repo("batch", original);
+    fs::write(repo.join("extra.rs"), "fn third() {}\n").unwrap();
+    let mut m = Mcp::new(&d.0, "1", &d.0.join("batch.jsonl"));
+    let mut batch = |items: Value| m.tool("get_code_snippet", json!({"repo":repo,"symbols":items}));
+    let read = batch(json!([{"symbol":"second"},{"symbol":"third"},{"symbol":"first"}]));
+    let items = &read["result"]["structuredContent"]["items"];
+    assert_eq!(items[0]["source"], "fn second() {}", "{read}");
+    assert_eq!(items[1]["path"], "extra.rs");
+    let pinned = batch(json!([{"symbol":"second","symbol_ref":items[0]["symbol_ref"]}]));
+    assert_eq!(pinned["result"]["structuredContent"]["items"][0], items[0]);
+    error(
+        &batch(json!([{"symbol":"first"},{"symbol":"missing"}])),
+        "cgrx.symbol_not_found",
+    );
+    error(
+        &batch(json!([{"symbol":"first","replacement":"fn first() {}"}])),
+        "cgrx.invalid_arguments",
+    );
+    let edits = json!([{"symbol":"second","source_hash":items[0]["source_hash"],"replacement":"fn second() { first(); }"},
+        {"symbol":"third","source_hash":items[1]["source_hash"],"replacement":"fn third() { first(); }"},
+        {"symbol":"first","source_hash":items[2]["source_hash"],"replacement":"fn first() { return; }"}]);
+    let preview = batch(edits.clone());
+    assert_eq!(
+        preview["result"]["structuredContent"]["patch"],
+        "*** Begin Patch\n*** Update File: extra.rs\n@@\n-fn third() {}\n+fn third() { first(); }\n*** Update File: main.rs\n@@\n-fn first() {}\n+fn first() { return; }\n@@\n-fn second() {}\n+fn second() { first(); }\n*** End Patch\n",
+        "{preview}"
+    );
+    assert_eq!(fs::read_to_string(repo.join("main.rs")).unwrap(), original);
+    error(
+        &batch(json!([edits[0], edits[0]])),
+        "cgrx.invalid_arguments",
+    );
+    error(
+        &batch(json!([edits[0],{"symbol":"first"}])),
+        "cgrx.invalid_arguments",
+    );
+    error(&batch(json!([])), "cgrx.invalid_arguments");
+    error(
+        &batch(json!(vec![json!({"symbol":"first"}); 17])),
+        "cgrx.invalid_arguments",
+    );
+    fs::write(repo.join("extra.rs"), "fn third() { return; }\n").unwrap();
+    error(&batch(edits), "cgrx.stale_snapshot");
+    error(
+        &m.tool(
+            "get_code_snippet",
+            json!({"repo":repo,"symbol":"first","symbols":[{"symbol":"second"}]}),
+        ),
+        "cgrx.invalid_arguments",
+    );
+}
+
+#[test]
 fn oversize_frame_preserves_the_next_request() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
         .args(["serve", "--multi-repo"])
