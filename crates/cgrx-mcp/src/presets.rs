@@ -121,6 +121,7 @@ impl Toolset {
                 "check_index_coverage",
                 "orient",
                 "prepare_task_context",
+                "prepare_change_plan",
                 "papr_search_calls",
                 "memory_record",
                 "memory_record_batch",
@@ -142,6 +143,7 @@ impl Toolset {
                 "check_index_coverage",
                 "orient",
                 "prepare_task_context",
+                "prepare_change_plan",
                 "papr_search_calls",
                 "memory_record",
                 "memory_record_batch",
@@ -282,7 +284,8 @@ mod tests {
             assert!(names.contains(&memory));
         }
         assert!(names.contains(&"prepare_task_context"));
-        assert_eq!(names.len(), 19);
+        assert!(names.contains(&"prepare_change_plan"));
+        assert_eq!(names.len(), 20);
     }
 
     #[test]
@@ -299,7 +302,7 @@ mod tests {
         assert!(!names.contains(&"detect_dead_code"));
         assert!(!names.contains(&"prepare_candidate_patch"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 29);
     }
 
     #[test]

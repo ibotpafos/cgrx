@@ -513,6 +513,13 @@ impl ToolBackend for RuntimeMcpBackend {
         }
     }
 
+    fn prepare_change_plan(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .prepare_change_plan(task, scope)
+            .map_err(runtime_backend_error)
+    }
+
     fn prepare_task_context(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
         self.refresh()?;
         self.runtime

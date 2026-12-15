@@ -156,6 +156,26 @@ remains an explicit coverage gap; the bounded prefix follows filesystem order.
 See [installation](docs/installation.md) for OpenCode, binary installation,
 updates, uninstalling and troubleshooting.
 
+For an ordered change plan in the standard or full toolset, call
+`prepare_change_plan` with the same arguments as `prepare_task_context`.
+For example, try `{"task":"Handle expired sessions in refreshSession","paths":["src/**","tests/**"]}`.
+In multi-repository mode also supply the absolute worktree root as `repo`.
+Use `include_memory:false` to skip project memory. Paths constrain graph
+evidence only. The default response budget is 2,000 tokens (512–8,000).
+
+Review the ranked `candidates` before editing. Each has a source preview
+and ordered `steps`. Inspect dependencies and compare uses of the same
+callee, then change the candidate only if it matches the task. Review
+callers and selected second-hop callers via the named intermediate symbol.
+`run_test` identifies a graph-linked test. Confirm `inspect_import_hint`
+and `inspect_test_hint` matches before relying on them. A shared import name
+alone does not prove a call. A filename hint can also come from a caller
+or importing module. Add a regression test if coverage is missing.
+No changes or tests are executed. This is a bounded static plan and can
+miss dynamic calls. Narrow the task or supply an identifier for `no_match`.
+If `truncated` is true, use the symbol reference to fetch more source or
+increase the budget for additional steps.
+
 For a first pass on a task, call `prepare_task_context` in the standard or full
 toolset. For example, in multi-repo mode use
 `{"repo":"/absolute/repo","task":"Change parse_header","paths":["src/**","tests/**"]}`.
@@ -453,6 +473,7 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | check_index_coverage | Recorded gaps for paths/scopes |
 | orient | Budgeted task context |
 | prepare_task_context | Definitions, callers, dependencies, tests and project memory in one call |
+| prepare_change_plan | Ranked change candidates and ordered review, edit and test steps |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
 | memory_record_batch | Record 1–16 independent notes in one scope with ordered result statuses |

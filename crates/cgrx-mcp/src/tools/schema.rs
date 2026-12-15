@@ -43,13 +43,15 @@ pub(super) fn model_visible_schema() -> Value {
             }}}
         }
     }});
+    let task_schema = json!({"type":"object","additionalProperties":false,"required":["task"],"properties":{
+        "task":{"type":"string","minLength":1,"maxLength":1024},
+        "paths":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},
+        "budget":{"type":"integer","minimum":512,"maximum":8000,"default":2000},
+        "include_memory":{"type":"boolean","default":true}
+    }});
     let mut tools = json!([
-        {"name":"prepare_task_context","inputSchema":{"type":"object","additionalProperties":false,"required":["task"],"properties":{
-            "task":{"type":"string","minLength":1,"maxLength":1024},
-            "paths":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},
-            "budget":{"type":"integer","minimum":512,"maximum":8000,"default":2000},
-            "include_memory":{"type":"boolean","default":true}
-        }}},
+        {"name":"prepare_task_context","inputSchema":task_schema},
+        {"name":"prepare_change_plan","inputSchema":task_schema},
         {"name":"scan_risks","inputSchema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["changes"],"default":"changes"},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"runs":test_runs.clone()}}},
         {"name":"check_change_gates","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_warning_findings":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_blocked_missions":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":10000,"default":0},"max_unverified_impacts":{"type":"integer","minimum":0,"maximum":10000,"default":0},"runs":test_runs}}},
         {"name":"check_repository_gates","description":"Snapshot-bound architecture gate over package cycles, graph coupling, unresolved local dependencies and coverage; no LLM executed.","inputSchema":{"type":"object","properties":{"scope":path_or_scope.clone(),"package_depth":{"type":"integer","minimum":1,"maximum":4,"default":2},"fail_on":{"enum":["error","warning","none"],"default":"error"},"max_package_cycles":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_package_fan_out":{"type":"integer","minimum":0,"maximum":1000000,"default":20},"max_symbol_fan_in":{"type":"integer","minimum":0,"maximum":1000000,"default":50},"max_unresolved_local_dependencies":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"max_coverage_gaps":{"type":"integer","minimum":0,"maximum":1000000,"default":0}}}},
@@ -167,6 +169,10 @@ pub(super) fn model_visible_schema() -> Value {
 
 fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
+        "prepare_change_plan" => (
+            "Prepare change plan",
+            "Plan a code change without applying it. Ranked candidate definitions, ordered review and edit steps, callers, shared usages, tests and optional worktree memory. Paths constrain code only. Confirm candidates before editing.",
+        ),
         "prepare_task_context" => (
             "Prepare task context",
             "Find definitions, callers, dependencies, tests and worktree memory. Descriptions can use local E5. Include identifiers for precise matches. Optional paths limit code only. Set include_memory=false to skip recall.",

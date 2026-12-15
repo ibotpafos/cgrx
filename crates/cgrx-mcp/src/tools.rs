@@ -116,6 +116,16 @@ pub trait ToolBackend: Send + Sync {
             "repository graph required",
         ))
     }
+    fn prepare_change_plan(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "repository graph required",
+        ))
+    }
     fn expand(&mut self, handle: &str, budget: u32) -> Result<Value, BackendError>;
     fn status(&mut self, paths_or_scope: Value) -> Result<Value, BackendError>;
     fn search_graph(
@@ -887,7 +897,8 @@ impl Server {
                 )
             }
             "orient" => self.orient(from_value(call.arguments)?)?,
-            "prepare_task_context" => self.prepare_task_context(from_value(call.arguments)?)?,
+            "prepare_task_context" => self.task_packet(from_value(call.arguments)?, false)?,
+            "prepare_change_plan" => self.task_packet(from_value(call.arguments)?, true)?,
             "ingest_runtime_evidence" => {
                 self.ingest_runtime_evidence(from_value(call.arguments)?)?
             }

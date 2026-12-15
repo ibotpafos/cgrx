@@ -686,7 +686,7 @@ impl Router {
             }
         };
         self.model_releases += u64::from(released);
-        if name == "prepare_task_context"
+        if matches!(name, "prepare_task_context" | "prepare_change_plan")
             && let Some(result) = response.get_mut("result")
             && let Some(packet) = result.get_mut("structuredContent")
         {

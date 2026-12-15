@@ -6,6 +6,7 @@ use cgrx_core::Scope;
 use cgrx_retrieval::identifier_tokens;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+mod plan;
 
 pub(super) const MAX_ROOTS: usize = 3;
 const MAX_ROWS: usize = 6;
@@ -24,7 +25,15 @@ impl Runtime {
         task: &str,
         scope: &Scope,
     ) -> Result<Value, RuntimeError> {
-        let mut result = self.prepare_task_context(task, scope)?;
+        self.mcp_packet(task, scope, false)
+    }
+
+    pub fn prepare_change_plan(&self, task: &str, scope: &Scope) -> Result<Value, RuntimeError> {
+        self.mcp_packet(task, scope, true)
+    }
+
+    fn mcp_packet(&self, task: &str, scope: &Scope, planning: bool) -> Result<Value, RuntimeError> {
+        let mut result = self.collect_task(task, scope, planning)?;
         if result["semantic"] == "e5" {
             self.stored
                 .functions
@@ -35,6 +44,15 @@ impl Runtime {
     }
 
     pub fn prepare_task_context(&self, task: &str, scope: &Scope) -> Result<Value, RuntimeError> {
+        self.collect_task(task, scope, false)
+    }
+
+    fn collect_task(
+        &self,
+        task: &str,
+        scope: &Scope,
+        planning: bool,
+    ) -> Result<Value, RuntimeError> {
         let stored = &*self.stored;
         let mut query = ScopedQuery::for_task(stored, scope, path_in_scope);
         let documents = query.syntax_documents(stored);
@@ -95,7 +113,10 @@ impl Runtime {
                     } else {
                         doc.search_text.as_str()
                     };
-                    let source: String = code.chars().take(4096).collect();
+                    let source: String = code
+                        .chars()
+                        .take(if planning { 320 } else { 4096 })
+                        .collect();
                     json!({
                         "symbol":doc.qualified_name, "path":doc.path,
                         "symbol_ref":self.symbol_reference(doc), "source":source,
@@ -108,10 +129,12 @@ impl Runtime {
             let mut callers = Vec::new();
             let mut dependencies = Vec::new();
             let mut tests = Vec::new();
+            let mut related = Vec::new();
             let mut seen = BTreeSet::new();
             let mut more = false;
             for (index, root) in roots.iter().enumerate() {
                 let mut counts = [0; 3];
+                let mut second_hop = BTreeSet::new();
                 for (incoming, mut arcs) in [
                     (true, query.incoming_arcs(stored, root.node_id)),
                     (false, query.outgoing_arcs(stored, root.node_id)),
@@ -149,7 +172,42 @@ impl Runtime {
                         }
                         let mut row = json!({"definition":index,"symbol":doc.qualified_name,"path":doc.path,
                             "relation":arc.kind,"start":doc.span_start});
-                        if incoming
+                        if planning
+                            && *count < 2
+                            && arc.kind == cgrx_core::RelationKind::Calls
+                            && !test_document(doc)
+                        {
+                            // One additional caller per branch. Peers calling a
+                            // shared dependency are examples, not affected code.
+                            for edge in query.incoming_arcs(stored, id) {
+                                if edge.kind != cgrx_core::RelationKind::Calls
+                                    || edge.source == id
+                                    || edge.source == root.node_id
+                                {
+                                    continue;
+                                }
+                                if let Some(other) = syntax_document(stored, edge.source)
+                                    && query.contains_path(&other.path)
+                                    && second_hop.insert((incoming, other.node_id))
+                                {
+                                    if !incoming && test_document(other) {
+                                        continue;
+                                    }
+                                    let action = if !incoming {
+                                        "compare_usage"
+                                    } else if test_document(other) {
+                                        "run_test"
+                                    } else {
+                                        "review_indirect_caller"
+                                    };
+                                    related.push(json!({"definition":index,"action":action,"symbol":other.qualified_name,"path":other.path,
+                                        "via":{"symbol":doc.qualified_name,"path":doc.path}}));
+                                    break;
+                                }
+                            }
+                        }
+                        if !planning
+                            && incoming
                             && let Some(e) = arc.evidence.as_ref()
                             && e.path.as_str() == doc.path.as_str()
                             && let Some(pos) = e.span.start.checked_sub(doc.body_start)
@@ -178,9 +236,15 @@ impl Runtime {
                     .map(|(_, row)| row)
                     .collect::<Vec<_>>()
             };
-            (fair(callers), fair(dependencies), fair(tests), more)
+            (
+                fair(callers),
+                fair(dependencies),
+                fair(tests),
+                related,
+                more,
+            )
         };
-        let (definitions, (callers, dependencies, tests, more)) =
+        let (definitions, (callers, dependencies, tests, related, more)) =
             pool.install(|| rayon::join(definitions, neighbors));
         truncated |= more || definitions.iter().any(|d| d["partial"] == true);
         let mut hints = Vec::new();
@@ -249,6 +313,19 @@ impl Runtime {
                 }
                 hints.push(json!({"definition":index,"symbol":doc.qualified_name,"path":doc.path,"start":doc.span_start}));
             }
+        }
+        if planning {
+            let mut packet = json!({"snapshot":self.snapshot(),"candidates":definitions,"semantic":semantic,
+                "status":if roots.is_empty() {"no_match"}else{"review_candidates"},"truncated":truncated});
+            let evidence = plan::Evidence {
+                callers,
+                dependencies,
+                tests,
+                hints,
+                related,
+            };
+            evidence.populate(&mut packet, stored, &mut query);
+            return Ok(packet);
         }
         Ok(
             json!({"snapshot":self.snapshot(),"definitions":definitions,"callers":callers,"dependencies":dependencies,

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Call `prepare_change_plan` in the standard or full MCP toolset to review
+  candidate edits, dependencies, callers, usage examples and tests from one
+  graph snapshot. It accepts the same arguments as `prepare_task_context`
+  and does not apply changes or run tests.
+
 - Multilingual task searches can now use frequent words from the project's
   function names. The next background pass adds term vectors to the existing
   E5 cache. No manual reindex is needed.

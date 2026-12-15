@@ -835,7 +835,10 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
             .collect()
     }
 
-    fn import_documents<'s: 'a>(&mut self, stored: &'s StoredIndex) -> Vec<&'s StoredDocument> {
+    pub(super) fn import_documents<'s: 'a>(
+        &mut self,
+        stored: &'s StoredIndex,
+    ) -> Vec<&'s StoredDocument> {
         if stored.query_index.ready {
             let mut result = Vec::new();
             for (path, indices) in &stored.query_index.import_document_indices_by_path {

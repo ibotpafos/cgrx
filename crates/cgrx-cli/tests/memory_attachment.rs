@@ -102,6 +102,14 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
                 json!({"task":"graph_survives"})
             },
         ),
+        (
+            "prepare_change_plan",
+            if multi {
+                json!({"repo":root,"task":"graph_survives"})
+            } else {
+                json!({"task":"graph_survives"})
+            },
+        ),
     ];
     let mut input = child.stdin.take().unwrap();
     for (id, (name, arguments)) in requests.into_iter().enumerate() {
@@ -115,7 +123,11 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(responses.len(), 4, "{stdout}");
+    assert_eq!(responses.len(), 5, "{stdout}");
+    let plan = &responses[4]["result"]["structuredContent"];
+    assert_eq!(plan["memory_status"], "unavailable", "{plan}");
+    assert_eq!(plan["candidates"][0]["symbol"], "graph_survives");
+    assert_eq!(plan["memory"], json!([]));
     let packet = &responses[3]["result"]["structuredContent"];
     assert_eq!(packet["memory_status"], "unavailable", "{packet}");
     assert_eq!(packet["definitions"][0]["symbol"], "graph_survives");

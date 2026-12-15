@@ -54,7 +54,11 @@ fn recall(store: &MemoryStore, task: &str) -> std::io::Result<(Vec<Value>, bool)
 }
 
 impl Server {
-    pub(super) fn prepare_task_context(&mut self, args: Arguments) -> Result<Value, JsonRpcError> {
+    pub(super) fn task_packet(
+        &mut self,
+        args: Arguments,
+        plan: bool,
+    ) -> Result<Value, JsonRpcError> {
         let budget = args.budget.unwrap_or(DEFAULT_BUDGET);
         let task = args.task.trim();
         if task.is_empty()
@@ -94,7 +98,11 @@ impl Server {
                     .spawn_scoped(s, move || recall(m, task))
                     .ok()
             });
-            let graph = backend.prepare_task_context(task, &scope);
+            let graph = if plan {
+                backend.prepare_change_plan(task, &scope)
+            } else {
+                backend.prepare_task_context(task, &scope)
+            };
             let memory = job.and_then(|j| j.join().ok()).and_then(Result::ok);
             (graph, memory)
         });
@@ -125,6 +133,9 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
         return Ok(());
     }
     value["truncated"] = json!(true);
+    if value.get("candidates").is_some() {
+        return bound_plan(value, fits);
+    }
     // Reduce oversized sources together before discarding related evidence.
     for limit in [1024, 384, 128] {
         let mut changed = false;
@@ -164,4 +175,63 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
         }
     }
     Err(invalid("budget too small for snapshot"))
+}
+
+// Each candidate owns all its steps. Removing a candidate never leaves
+// dangling references to a definition or a branch of the call graph.
+fn bound_plan(value: &mut Value, fits: impl Fn(&Value) -> bool) -> Result<(), JsonRpcError> {
+    for candidate in value["candidates"].as_array_mut().unwrap() {
+        if let Some(text) = candidate["source"].as_str()
+            && let Some((end, _)) = text.char_indices().nth(128)
+        {
+            candidate["source"] = json!(&text[..end]);
+            candidate["partial"] = json!(true);
+        }
+    }
+    if fits(value) {
+        return Ok(());
+    }
+    for keep in [1, 0] {
+        while value["memory"]
+            .as_array()
+            .is_some_and(|notes| notes.len() > keep)
+        {
+            value["memory"].as_array_mut().unwrap().pop();
+            if fits(value) {
+                return Ok(());
+            }
+        }
+        for action in [
+            "compare_usage",
+            "review_indirect_caller",
+            "inspect_import_hint",
+            "review_dependency",
+            "review_caller",
+            "inspect_test_hint",
+            "run_test",
+        ] {
+            let mut removed = false;
+            for candidate in value["candidates"].as_array_mut().unwrap() {
+                let mut count = 0;
+                candidate["steps"].as_array_mut().unwrap().retain(|step| {
+                    if step["action"] != action {
+                        return true;
+                    }
+                    count += 1;
+                    removed |= count > keep;
+                    count <= keep
+                });
+            }
+            if removed && fits(value) {
+                return Ok(());
+            }
+        }
+        while value["candidates"].as_array().unwrap().len() > 1 {
+            value["candidates"].as_array_mut().unwrap().pop();
+            if fits(value) {
+                return Ok(());
+            }
+        }
+    }
+    Err(invalid("budget too small for change plan"))
 }

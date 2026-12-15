@@ -1011,6 +1011,28 @@ fn task_context_returns_dependencies_tests_and_live_code_in_one_call() {
             .count(&next.to_string())
             <= 512
     );
+    for budget in [512, 2000] {
+        let response = mcp.request("tools/call",json!({"name":"prepare_change_plan",
+            "arguments":{"repo":root,"task":"inspect original_target","include_memory":false,"budget":budget}}));
+        let plan = &response["result"]["structuredContent"];
+        assert_eq!(plan["snapshot"], next["snapshot"], "{response}");
+        assert_eq!(plan["candidates"][0]["symbol"], "original_target");
+        assert!(
+            cgrx_capsule::Tokenizer::o200k_base()
+                .unwrap()
+                .count(&plan.to_string())
+                <= budget
+        );
+        if budget == 2000 {
+            let steps = plan["candidates"][0]["steps"].as_array().unwrap();
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s["action"] == "run_test" && s["symbol"] == "test_original_target")
+            );
+            assert!(!steps.iter().any(|s| s["action"] == "review_dependency"));
+        }
+    }
 }
 
 #[test]

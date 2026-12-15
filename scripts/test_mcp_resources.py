@@ -373,6 +373,53 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_change_plan_import_hints_are_scoped(self):
+        (self.a / "lib.ts").write_text("export function lookupItem() { return 1; }")
+        for path in ["page.ts", "cart.test.ts"]:
+            (self.a / path).write_text("import { lookupItem } from './barrel';\n")
+        client = self.client()
+        def steps(paths):
+            result = client.tool("prepare_change_plan", self.a, task="lookupItem",
+                                 paths=paths, include_memory=False)
+            return result["candidates"][0]["steps"]
+        rows = steps([])
+        self.assertTrue(any(s["action"] == "inspect_import_hint" and s["path"] == "page.ts" for s in rows), rows)
+        self.assertTrue(any(s["action"] == "inspect_test_hint" and s["path"] == "cart.test.ts" for s in rows), rows)
+        self.assertFalse(any(s["action"] in ("review_caller", "run_test") for s in rows))
+        self.assertNotIn("import_hint", str(steps(["lib.ts"])))
+        (self.a / "cart.test.ts").unlink()
+        (self.a / "cart-view.ts").write_text("import { lookupItem } from './barrel';\n")
+        (self.a / "cart-view.test.ts").write_text("export function smoke() {}")
+        rows = steps([])
+        self.assertTrue(any(s.get("basis") == "importer_filename" and
+                            s["path"] == "cart-view.test.ts" for s in rows), rows)
+        self.assertNotIn("cart-view.test.ts", str(steps(["lib.ts", "cart-view.ts"])))
+
+    def test_change_plan_refresh_and_evidence(self):
+        source = self.a / "main.rs"
+        source.write_text("fn helper() {}\nfn target() { helper(); }\nfn peer() { helper(); }\n"
+                          "fn caller() { target(); }\nfn indirect() { caller(); }\n")
+        (self.a / "main.test.rs").write_text("fn example() {}\n")
+        client = self.client()
+        def plan(**kwargs):
+            return client.tool("prepare_change_plan", self.a, task="target", include_memory=False, **kwargs)
+        first = plan()
+        candidate = first["candidates"][0]
+        self.assertEqual(candidate["symbol"], "target")
+        steps = candidate["steps"]
+        for action, symbol in [("review_dependency", "helper"), ("compare_usage", "peer"),
+                               ("review_caller", "caller"), ("review_indirect_caller", "indirect")]:
+            self.assertTrue(any(x["action"] == action and x["symbol"] == symbol for x in steps), steps)
+        self.assertTrue(any(x["action"] == "inspect_test_hint" and x["path"] == "main.test.rs" for x in steps))
+        scoped = plan(paths=["main.rs"])
+        self.assertNotIn("main.test.rs", str(scoped))
+        self.assertIn("add_regression_test", str(scoped))
+        source.write_text("fn target() {}\n")
+        updated = plan()
+        self.assertNotEqual(first["snapshot"], updated["snapshot"])
+        self.assertNotIn("review_caller", str(updated))
+        self.assertNotIn("compare_usage", str(updated))
+
     @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
     def test_semantic_code_search_without_lexical_overlap(self):
         (self.a / "main.rs").write_text(
