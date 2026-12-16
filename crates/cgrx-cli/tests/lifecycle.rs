@@ -271,7 +271,19 @@ impl Mcp {
     }
 
     fn start_with_options(cwd: &Path, profile: &str, usage_log: Option<&Path>) -> Self {
+        Self::start_with_poll(cwd, profile, usage_log, None)
+    }
+
+    fn start_with_poll(
+        cwd: &Path,
+        profile: &str,
+        usage_log: Option<&Path>,
+        poll: Option<u64>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
+        if let Some(ms) = poll {
+            command.env("CGRX_QUALITY_POLL_MS", ms.to_string());
+        }
         command
             .args(["serve", "--multi-repo", "--toolset", "full"])
             .env("CGRX_RESPONSE_PROFILE", profile)
@@ -785,6 +797,293 @@ fn mock_responses_follow_complete_requests_under_parallel_load() {
             });
         }
     });
+}
+
+#[test]
+fn graph_request_wakes_quality_before_next_idle_poll() {
+    let repo = Fixture::new();
+    let mut mcp = Mcp::start_with_poll(repo.path(), "full", None, Some(60000));
+    let initial = mcp.request(
+        "tools/call",
+        json!({"name":"get_quality_index_status","arguments":{"repo":repo.path()}}),
+    );
+    let report_path = repo
+        .path()
+        .join(".git/cgrx/managed/quality-worker-status.json");
+    let ready = |expected: &Value| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(bytes) = fs::read(&report_path)
+                && let Ok(report) = serde_json::from_slice::<Value>(&bytes)
+                && report["phase"] == "ready"
+                && report["snapshot"] == *expected
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no background report for {expected}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    ready(&initial["result"]["structuredContent"]["requested_snapshot"]);
+    let search = |mcp: &mut Mcp| {
+        mcp.request(
+            "tools/call",
+            json!({"name":"search_graph","arguments":{"repo":repo.path(),"query":"target"}}),
+        )
+    };
+    let before = search(&mut mcp);
+    let repeated = search(&mut mcp);
+    assert_eq!(before["result"], repeated["result"]);
+    fs::write(repo.path().join("main.rs"), "pub fn edited_target() {}\n").unwrap();
+    let changed = search(&mut mcp);
+    let page = &changed["result"]["structuredContent"];
+    assert_eq!(page["matches"][0]["symbol"], "edited_target", "{changed}");
+    ready(&page["snapshot"]);
+}
+
+#[test]
+fn task_context_indexes_russian_terms_across_scopes_and_refreshes() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    fs::write(
+        root.join("inbox.ts"),
+        "export function unreadNotificationCount() { return 1; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("history.ts"),
+        "export function notificationHistory() { return 2; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("misc.ts"),
+        "export function probe() { return 'oranges bicycles'; }",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let mut ask = |task: &str, paths: Value| {
+        let response = mcp.request(
+            "tools/call",
+            json!({"name":"prepare_task_context",
+            "arguments":{"repo":root,"task":task,"paths":paths,"include_memory":false}}),
+        );
+        response["result"]["structuredContent"]["definitions"].clone()
+    };
+    let task = "Счётчик непрочитанных уведомлений";
+    assert_eq!(
+        ask(task, json!(["history.ts"]))[0]["symbol"],
+        "notificationHistory"
+    );
+    assert_eq!(ask(task, json!([]))[0]["symbol"], "unreadNotificationCount");
+    assert_eq!(ask("oranges bicycles", json!([]))[0]["symbol"], "probe");
+    fs::write(
+        root.join("misc.ts"),
+        "export function probe() { return 'planets comets'; }",
+    )
+    .unwrap();
+    fs::remove_file(root.join("inbox.ts")).unwrap();
+    assert_eq!(ask("oranges bicycles", json!([])), json!([]));
+    assert_eq!(ask("planets comets", json!([]))[0]["symbol"], "probe");
+    assert_eq!(ask(task, json!([]))[0]["symbol"], "notificationHistory");
+}
+
+#[test]
+fn task_context_reserves_dependency_space_for_later_definitions() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    fs::write(
+        root.join("main.rs"),
+        "fn a() {} fn b() {} fn c() {} fn d() {} fn e() {} fn f() {} fn last() {}
+        fn first_operation() { a(); b(); c(); d(); e(); f(); }
+        fn second_job() { last(); }",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let reply=mcp.request("tools/call",json!({"name":"prepare_task_context",
+        "arguments":{"repo":root,"task":"first_operation second_job","include_memory":false,"budget":8000}}));
+    let packet = &reply["result"]["structuredContent"];
+    let deps = packet["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 6);
+    assert!(
+        deps.iter()
+            .any(|r| r["definition"] == 1 && r["symbol"] == "last"),
+        "{packet}"
+    );
+    assert_eq!(packet["truncated"], true);
+}
+
+#[test]
+fn task_context_ranks_combined_terms_and_keeps_file_hints_scoped() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    fs::write(
+        root.join("noise.ts"),
+        "function payment() {}\nfunction show() {}\nfunction hosting() {}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("billing.ts"),
+        "export function hostingPaymentStatus() { return 'deadline'; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("billing.test.ts"),
+        "it('shows deadline', () => {});",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let mut ask = |task: &str, paths: Value| {
+        let response = mcp.request(
+            "tools/call",
+            json!({"name":"prepare_task_context",
+            "arguments":{"repo":root,"task":task,"paths":paths,"include_memory":false}}),
+        );
+        response["result"]["structuredContent"].clone()
+    };
+    let first = ask("Show hosting payment deadlines", json!([]));
+    assert_eq!(
+        first["definitions"][0]["symbol"], "hostingPaymentStatus",
+        "{first}"
+    );
+    assert_eq!(first["test_hints"][0]["path"], "billing.test.ts");
+    assert_eq!(first["tests"], json!([]));
+    let scoped = ask("Show hosting payment deadlines", json!(["billing.ts"]));
+    assert_eq!(scoped["test_hints"], json!([]));
+    assert_eq!(
+        ask("payment", json!([]))["definitions"][0]["symbol"],
+        "payment"
+    );
+}
+
+#[test]
+fn task_context_returns_dependencies_tests_and_live_code_in_one_call() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    let source =
+        "fn helper() {}\nfn original_target() { helper(); }\nfn caller() { original_target(); }\n";
+    fs::write(root.join("main.rs"), source).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/check.rs"),
+        "fn test_original_target() { original_target(); }",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(root);
+    let mut ask = |budget| {
+        let response = mcp.request("tools/call",json!({"name":"prepare_task_context",
+            "arguments":{"repo":root,"task":"inspect original_target","include_memory":false,"budget":budget}}));
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"]["structuredContent"].clone()
+    };
+    let first = ask(2000);
+    assert_eq!(first["definitions"][0]["symbol"], "original_target");
+    assert_eq!(first["dependencies"][0]["symbol"], "helper");
+    assert_eq!(first["callers"][0]["symbol"], "caller");
+    assert!(
+        first["callers"][0]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("original_target()")
+    );
+    assert_eq!(first["tests"][0]["symbol"], "test_original_target");
+    assert_eq!(first["memory_status"], "disabled");
+    fs::write(
+        root.join("main.rs"),
+        source.replace("helper();", &"let x = 1; ".repeat(500)),
+    )
+    .unwrap();
+    let next = ask(512);
+    assert_ne!(first["snapshot"], next["snapshot"]);
+    assert_eq!(next["truncated"], true);
+    assert!(
+        next["definitions"][0]["source"]
+            .as_str()
+            .unwrap()
+            .contains("let x")
+    );
+    assert!(next["dependencies"].as_array().unwrap().is_empty());
+    assert!(
+        cgrx_capsule::Tokenizer::o200k_base()
+            .unwrap()
+            .count(&next.to_string())
+            <= 512
+    );
+    for budget in [512, 2000] {
+        let response = mcp.request("tools/call",json!({"name":"prepare_change_plan",
+            "arguments":{"repo":root,"task":"inspect original_target","include_memory":false,"budget":budget}}));
+        let plan = &response["result"]["structuredContent"];
+        assert_eq!(plan["snapshot"], next["snapshot"], "{response}");
+        assert_eq!(plan["candidates"][0]["symbol"], "original_target");
+        assert!(
+            cgrx_capsule::Tokenizer::o200k_base()
+                .unwrap()
+                .count(&plan.to_string())
+                <= budget
+        );
+        if budget == 2000 {
+            let steps = plan["candidates"][0]["steps"].as_array().unwrap();
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s["action"] == "run_test" && s["symbol"] == "test_original_target")
+            );
+            assert!(!steps.iter().any(|s| s["action"] == "review_dependency"));
+        }
+    }
+}
+
+#[test]
+fn status_preserves_full_counts_and_scoped_samples_across_refreshes() {
+    let repo = Fixture::new();
+    let root = repo.path();
+    for i in 0..12 {
+        fs::write(root.join(format!("extra{i:02}.txt")), "excluded").unwrap();
+    }
+    let mut mcp = Mcp::start(root);
+    let initial = mcp.status(root);
+    let result = &initial["result"]["structuredContent"];
+    assert_eq!(result["coverage_gaps"].as_array().unwrap().len(), 8);
+    assert_eq!(result["coverage_gaps_truncated"], true);
+    let count = result["coverage_gap_count"].as_u64().unwrap();
+    assert!(count >= 12);
+    let default = mcp.request(
+        "tools/call",
+        json!({"name":"status","arguments":{"repo":root}}),
+    );
+    let all = &default["result"]["structuredContent"];
+    for field in [
+        "coverage",
+        "coverage_summary",
+        "coverage_gap_count",
+        "coverage_gaps",
+    ] {
+        assert_eq!(all[field], result[field]);
+    }
+    let excluded = mcp.request(
+        "tools/call",
+        json!({"name":"status","arguments":{"repo":root,
+            "paths_or_scope":{"include":["**/*"],"exclude":["extra11.txt"]}}}),
+    );
+    assert_eq!(
+        excluded["result"]["structuredContent"]["coverage_gap_count"],
+        count - 1
+    );
+    let scoped = mcp.request(
+        "tools/call",
+        json!({"name":"status","arguments":{"repo":root,"paths_or_scope":["extra11.txt"]}}),
+    );
+    let single = &scoped["result"]["structuredContent"];
+    assert_eq!(single["coverage_gap_count"], 1);
+    assert_eq!(single["coverage_gaps"][0]["path"], "extra11.txt");
+    fs::remove_file(root.join("extra11.txt")).unwrap();
+    let next = mcp.status(root);
+    assert_eq!(
+        next["result"]["structuredContent"]["coverage_gap_count"],
+        count - 1
+    );
 }
 
 #[test]

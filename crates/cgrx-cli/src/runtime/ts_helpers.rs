@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use cgrx_core::Hash32;
 use cgrx_languages::ts_imports::TsFileFacts;
+use rayon::prelude::*;
 use serde_json::Value;
 
 use super::crosses_nested_git_boundary;
@@ -25,6 +26,7 @@ use super::{RuntimeError, SourceFingerprint, StoredIndex, StoredTsFileFacts};
 thread_local! {
     pub(super) static DIRECTORY_READS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SOURCE_READS: Cell<usize> = const { Cell::new(0) };
+    static BLOCKER_READS: Cell<usize> = const { Cell::new(0) };
     pub(super) static INVENTORY_BUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static MODULE_EXPANSIONS: Cell<usize> = const { Cell::new(0) };
 }
@@ -120,6 +122,67 @@ pub(super) fn ts_config_supported_for(
     ts_config::nearest(path, configs).is_none_or(|config| config.supported)
 }
 
+impl super::Runtime {
+    /// Traverse the current TS graph from all selected tests. Recheck source
+    /// hashes because an omitted edge would incorrectly permit a cache hit.
+    pub fn test_dependency_hash(&self, root: &Path, tests: Vec<String>) -> Option<blake3::Hash> {
+        let mut pending = tests;
+        let mut seen = BTreeSet::new();
+        let mut digest = blake3::Hasher::new();
+        let mut budget = 4 * 1024 * 1024u64;
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let file = self.stored.ts_files.get(&path)?;
+            if seen.len() > 256
+                || file.inventory_only
+                || !file.facts.valid
+                || !path.ends_with(".ts")
+                || path.ends_with(".d.ts")
+            {
+                return None;
+            }
+            let full = root.join(&path);
+            if full.canonicalize().ok()? != full {
+                return None;
+            }
+            budget = budget.checked_sub(std::fs::metadata(&full).ok()?.len())?;
+            let source = std::fs::read(full).ok()?;
+            if Hash32(*blake3::hash(&source).as_bytes()) != file.source_hash {
+                return None;
+            }
+            digest
+                .update(path.as_bytes())
+                .update(&[0])
+                .update(&file.source_hash.0);
+            for module in cgrx_languages::ts_imports::static_modules(&path, &source)? {
+                if matches!(
+                    module.as_str(),
+                    "node:test" | "node:assert/strict" | "node:assert" | "vitest"
+                ) {
+                    continue;
+                }
+                let relative = if module.starts_with('.') {
+                    module
+                } else {
+                    ts_config::mapped(&path, &module, &self.stored.ts_resolution_configs)?
+                };
+                let mut candidates =
+                    cgrx_languages::ts_imports::module_candidates(&path, &relative)
+                        .into_iter()
+                        .filter(|p| root.join(p).try_exists().unwrap_or(true));
+                let target = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                pending.push(target);
+            }
+        }
+        (!seen.is_empty()).then(|| digest.finalize())
+    }
+}
+
 // Only immutable specifiers are deduplicated, within one source/pass. File,
 // config and directory witnesses are still re-observed on every refresh.
 pub(super) fn ts_module_specifiers(facts: &TsFileFacts) -> BTreeSet<&str> {
@@ -191,6 +254,13 @@ pub(super) fn ts_inventory_candidates<F: Borrow<StoredTsFileFacts>>(
     }) {
         let stored = stored.borrow();
         paths.insert(caller.clone());
+        // A failed probe such as icon.svg/index.ts is not a caller. Keep
+        // checking the path without discovering configs below a regular file.
+        if stored.inventory_only
+            && stored.source_hash == Hash32(*blake3::hash(b"CGRX_TS_UNREADABLE_SOURCE").as_bytes())
+        {
+            continue;
+        }
         let mut directory: Vec<_> = caller.split('/').collect();
         directory.pop();
         let mut ancestor = directory.clone();
@@ -230,7 +300,8 @@ pub(super) fn ts_inventory_candidates<F: Borrow<StoredTsFileFacts>>(
     paths
 }
 
-pub(super) fn ts_paths_portable_for(
+#[cfg(test)]
+fn ts_paths_portable_for(
     dependencies: &[String],
     ts_files: &BTreeMap<String, StoredTsFileFacts>,
     configs: &BTreeMap<String, TsResolutionConfig>,
@@ -269,15 +340,36 @@ fn ts_portability_candidates(
     Some(folded)
 }
 
-// All inventory entries count, even presence-only or invalid facts. Rebuild
-// from the current snapshot so additions and removals can change a proof.
+const MAX_PROBE_TEXT: usize = 16 * 1024 * 1024;
+
+// Only path-derived data may outlive one reconstruction. TsProbes is
+// discarded on inventory, config, or module specifier changes.
+#[derive(Default)]
+pub(super) struct ModulePaths {
+    pub reverse: Option<BTreeMap<String, Vec<String>>>,
+    pub aliases: std::sync::OnceLock<BTreeMap<(String, String), String>>,
+    pub cases: CaseCache,
+}
+
+#[derive(Default)]
+pub(super) struct CaseCache {
+    candidates: BTreeMap<String, Option<BTreeMap<String, String>>>,
+    cached_bytes: usize,
+}
+
+// All inventory entries count, even presence-only or invalid facts.
 pub(super) struct TsCaseInventory<'a> {
     files: &'a BTreeMap<String, StoredTsFileFacts>,
+    configs: &'a BTreeMap<String, TsResolutionConfig>,
     folded: BTreeMap<String, Option<&'a str>>,
+    pub cache: CaseCache,
 }
 
 impl<'a> TsCaseInventory<'a> {
-    pub(super) fn new(files: &'a BTreeMap<String, StoredTsFileFacts>) -> Self {
+    pub(super) fn new(
+        files: &'a BTreeMap<String, StoredTsFileFacts>,
+        configs: &'a BTreeMap<String, TsResolutionConfig>,
+    ) -> Self {
         let mut actual = BTreeMap::new();
         for path in files.keys() {
             actual
@@ -287,23 +379,100 @@ impl<'a> TsCaseInventory<'a> {
         }
         Self {
             files,
+            configs,
             folded: actual,
+            cache: Default::default(),
         }
     }
 
-    pub(super) fn portable_for(
-        &self,
-        dependencies: &[String],
-        configs: &BTreeMap<String, TsResolutionConfig>,
-    ) -> bool {
-        ts_portability_candidates(dependencies, self.files, configs).is_some_and(|expected| {
-            expected.iter().all(|(key, path)| {
-                self.folded
-                    .get(key)
-                    .is_none_or(|actual| *actual == Some(path.as_str()))
-            })
-        })
+    pub(super) fn portable_for(&mut self, dependencies: &[String]) -> bool {
+        // Evict only between proofs, never halfway through a conflict check.
+        if self.cache.cached_bytes >= MAX_PROBE_TEXT {
+            self.cache.candidates.clear();
+            self.cache.cached_bytes = 0;
+        }
+        for path in dependencies {
+            let candidates = self
+                .cache
+                .candidates
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let mut expected = ts_portability_candidates(
+                        std::slice::from_ref(path),
+                        self.files,
+                        self.configs,
+                    )?;
+                    // Every file has to agree with known spellings. Only absent
+                    // probes can still disagree across two otherwise valid files.
+                    let mut valid = true;
+                    expected.retain(|key, spelling| {
+                        if let Some(actual) = self.folded.get(key) {
+                            valid &= *actual == Some(spelling.as_str());
+                            return false;
+                        }
+                        self.cache.cached_bytes += key.len() + spelling.len();
+                        true
+                    });
+                    valid.then_some(expected)
+                });
+            if candidates.is_none() {
+                return false;
+            }
+        }
+        if dependencies.len() < 2 {
+            return true;
+        }
+        let mut seen = std::collections::HashMap::new();
+        for path in dependencies {
+            for (key, spelling) in self.cache.candidates[path].as_ref().expect("checked above") {
+                if seen
+                    .insert(key, spelling)
+                    .is_some_and(|old| old != spelling)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_ts_proofs_expand_each_source_once_and_detect_cross_file_conflicts() {
+    let files = [
+        ("one.ts", "./Worker"),
+        ("two.ts", "./worker"),
+        ("three.ts", "./other"),
+    ]
+    .into_iter()
+    .map(|(path, module)| {
+        let source = format!("import {{ f }} from '{module}'; export function call() {{ f(); }}");
+        (
+            path.to_owned(),
+            StoredTsFileFacts {
+                source_hash: Hash32(*blake3::hash(source.as_bytes()).as_bytes()),
+                facts: TsFileFacts::parse(path, source.as_bytes()),
+                inventory_only: false,
+            },
+        )
+    })
+    .collect();
+    let configs = BTreeMap::new();
+    let mut cases = TsCaseInventory::new(&files, &configs);
+    MODULE_EXPANSIONS.set(0);
+    for (a, b, expected) in [
+        ("one.ts", "three.ts", true),
+        ("two.ts", "three.ts", true),
+        ("one.ts", "two.ts", false),
+        ("one.ts", "one.ts", true),
+    ] {
+        assert_eq!(cases.portable_for(&[a.to_owned(), b.to_owned()]), expected);
+    }
+    assert_eq!(MODULE_EXPANSIONS.get(), 3);
+    cases.cache.cached_bytes = MAX_PROBE_TEXT;
+    assert!(!cases.portable_for(&["one.ts".into(), "two.ts".into()]));
+    assert_eq!(MODULE_EXPANSIONS.get(), 5);
 }
 
 #[cfg(test)]
@@ -333,12 +502,12 @@ fn indexed_ts_case_inventory_matches_full_scan_for_presence_blockers() {
             expected
         );
         assert_eq!(
-            TsCaseInventory::new(&files).portable_for(&dependencies, &configs),
+            TsCaseInventory::new(&files, &configs).portable_for(&dependencies),
             expected
         );
     }
     files.retain(|key, _| key == path);
-    assert!(TsCaseInventory::new(&files).portable_for(&dependencies, &configs));
+    assert!(TsCaseInventory::new(&files, &configs).portable_for(&dependencies));
 }
 
 #[cfg(test)]
@@ -427,8 +596,84 @@ pub(super) fn plan_ts_inventory_cached(
     configs: &BTreeMap<String, TsResolutionConfig>,
     verified_fingerprints: &mut BTreeMap<String, SourceFingerprint>,
 ) -> TsInventoryPlan {
+    plan_with_probes(
+        root,
+        path_hashes,
+        ts_files,
+        configs,
+        verified_fingerprints,
+        &mut None,
+    )
+}
+
+// Validate an expansion against the live filesystem, including ignored files.
+// Configs and errors still go through discovery on every pass.
+#[derive(Default)]
+pub(super) struct TsProbes {
+    pub paths: ModulePaths,
+    root: PathBuf,
+    config_candidates: BTreeSet<String>,
+    config_paths: BTreeSet<String>,
+    missing: Vec<String>,
+    sources: Vec<(String, SourceFingerprint)>,
+    directories: Vec<(PathBuf, SourceFingerprint)>,
+    remaining: BTreeSet<String>,
+    blockers: BTreeMap<String, (SourceFingerprint, Hash32)>,
+}
+
+impl TsProbes {
+    // Only rebase files just read and hashed by the overlay. valid() still
+    // checks live stamps, directories, missing candidates and file kinds.
+    pub(super) fn rebase_sources(&mut self, proofs: &[(String, SourceFingerprint)]) {
+        let updates: BTreeMap<_, _> = proofs.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        for (path, stamp) in &mut self.sources {
+            if let Some(new) = updates.get(path.as_str()) {
+                *stamp = *new;
+            }
+        }
+    }
+
+    fn still_missing(&self, root: &Path) -> bool {
+        let absent = |p: &String| {
+            fs::symlink_metadata(root.join(p))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        const CHUNK: usize = 4096;
+        if self.missing.len() >= 2 * CHUNK
+            && let Ok(pool) = super::extraction::worker_pool()
+        {
+            return pool.install(|| self.missing.par_iter().with_min_len(CHUNK).all(absent));
+        }
+        self.missing.iter().all(absent)
+    }
+
+    fn valid(&self, root: &Path) -> bool {
+        self.root == root
+            && self.still_missing(root)
+            && self.sources.iter().all(|(p, stamp)| {
+                fs::symlink_metadata(root.join(p))
+                    .is_ok_and(|m| m.is_file() && source_fingerprint(&m) == *stamp)
+            })
+            && self.directories.iter().all(|(p, stamp)| {
+                fs::symlink_metadata(p)
+                    .is_ok_and(|m| m.is_dir() && source_fingerprint(&m) == *stamp)
+            })
+    }
+}
+
+pub(super) fn plan_with_probes(
+    root: &Path,
+    path_hashes: &BTreeMap<String, Hash32>,
+    ts_files: &BTreeMap<String, StoredTsFileFacts>,
+    configs: &BTreeMap<String, TsResolutionConfig>,
+    verified_fingerprints: &mut BTreeMap<String, SourceFingerprint>,
+    probes: &mut Option<TsProbes>,
+) -> TsInventoryPlan {
     let mut directory_cache = TsDirectoryCache::default();
-    let mut candidates = ts_inventory_candidates(ts_files);
+    let mut candidates = probes.as_ref().map_or_else(
+        || ts_inventory_candidates(ts_files),
+        |cached| cached.config_candidates.clone(),
+    );
     let original_configs = configs;
     let mut hash_delta = BTreeMap::new();
     let mut files_delta = BTreeMap::new();
@@ -437,12 +682,55 @@ pub(super) fn plan_ts_inventory_cached(
     #[cfg(test)]
     ts_config::tests::after_collect(root);
     let mut configs = collected_configs;
-    candidates.extend(config_paths.iter().cloned());
-    for ((from, _), mapped) in ts_config_modules(ts_files, &configs) {
-        candidates.extend(cgrx_languages::ts_imports::module_candidates(
-            &from, &mapped,
-        ));
+    let reuse = probes.is_some();
+    if let Some(cached) = probes {
+        if configs != *original_configs
+            || config_paths != cached.config_paths
+            || !cached.valid(root)
+        {
+            *probes = None;
+            return plan_with_probes(
+                root,
+                path_hashes,
+                ts_files,
+                original_configs,
+                verified_fingerprints,
+                probes,
+            );
+        }
+        candidates = cached.remaining.clone();
+    } else {
+        let config_candidates = candidates
+            .iter()
+            .filter(|p| is_ts_resolution_config(Path::new(p)))
+            .cloned()
+            .collect();
+        candidates.extend(config_paths.iter().cloned());
+        for ((from, _), mapped) in ts_config_modules(ts_files, &configs) {
+            candidates.extend(cgrx_languages::ts_imports::module_candidates(
+                &from, &mapped,
+            ));
+        }
+        // Recheck existing blockers even when their last importer was just removed.
+        candidates.extend(
+            ts_files
+                .iter()
+                .filter(|(_, file)| file.inventory_only)
+                .map(|(path, _)| path.clone()),
+        );
+        if !candidates.is_empty()
+            && candidates.len() <= 131_072
+            && candidates.iter().map(String::len).sum::<usize>() <= MAX_PROBE_TEXT
+        {
+            *probes = Some(TsProbes {
+                root: root.to_owned(),
+                config_candidates,
+                config_paths,
+                ..Default::default()
+            });
+        }
     }
+    let mut cache = probes.as_mut();
     let mut invalid_sources = Vec::new();
     let mut nested_boundary_cache = BTreeMap::new();
     for relative in candidates {
@@ -450,6 +738,18 @@ pub(super) fn plan_ts_inventory_cached(
         let metadata = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A plain parent already witnessed before this failed lookup
+                // is checked by valid() on every refresh. Its entry cannot be
+                // replaced during this pass without discarding the probes.
+                // Never use a stamp first observed *after* a missing lookup.
+                if !reuse
+                    && let Some(cache) = &mut cache
+                    && !absolute
+                        .parent()
+                        .is_some_and(|p| directory_cache.entries.contains_key(p))
+                {
+                    cache.missing.push(relative.clone());
+                }
                 verified_fingerprints.remove(&relative);
                 if ts_files
                     .get(&relative)
@@ -472,6 +772,9 @@ pub(super) fn plan_ts_inventory_cached(
                 continue;
             }
             Err(_) => {
+                if !reuse && let Some(cache) = &mut cache {
+                    cache.remaining.insert(relative.clone());
+                }
                 verified_fingerprints.remove(&relative);
                 let marker = Hash32(*blake3::hash(b"CGRX_TS_UNREADABLE_SOURCE").as_bytes());
                 if ts_files
@@ -512,6 +815,9 @@ pub(super) fn plan_ts_inventory_cached(
                 continue;
             }
             let fingerprint = source_fingerprint(&metadata);
+            if !reuse && let Some(cache) = &mut cache {
+                cache.sources.push((relative.clone(), fingerprint));
+            }
             // Reuse a content proof only after path-kind validation and only while
             // the device, inode, size, mtime and ctime identity is unchanged.
             if verified_fingerprints.get(&relative) == Some(&fingerprint) {
@@ -520,7 +826,12 @@ pub(super) fn plan_ts_inventory_cached(
             // Source verification reads only; config discovery has its own witnesses.
             #[cfg(test)]
             SOURCE_READS.with(|count| count.set(count.get() + 1));
-            let Ok(source) = fs::read(&absolute) else {
+            let source_result = if metadata.len() > super::MAX_INDEXED_SOURCE_BYTES {
+                Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+            } else {
+                fs::read(&absolute)
+            };
+            let Ok(source) = source_result else {
                 verified_fingerprints.remove(&relative);
                 invalid_sources.push((
                     relative,
@@ -537,21 +848,55 @@ pub(super) fn plan_ts_inventory_cached(
             }
             continue;
         }
+        if !reuse && let Some(cache) = &mut cache {
+            cache.remaining.insert(relative.clone());
+        }
         verified_fingerprints.remove(&relative);
         let nested =
             crosses_nested_git_boundary(root, Path::new(&relative), &mut nested_boundary_cache);
-        let source = if !plain || metadata.file_type().is_symlink() || !metadata.is_file() || nested
+        let source = if !plain
+            || metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > super::MAX_INDEXED_SOURCE_BYTES
+            || nested
         {
             b"CGRX_TS_UNSUPPORTED_PATH_KIND".to_vec()
         } else {
-            fs::read(&absolute).unwrap_or_else(|_| b"CGRX_TS_UNREADABLE_SOURCE".to_vec())
+            // Recheck plain path, size and nested repo boundaries above even
+            // on a hit. Never certify a failed read or an unsupported path.
+            let stamp = source_fingerprint(&metadata);
+            if let Some((previous, hash)) = cache.as_ref().and_then(|c| c.blockers.get(&relative))
+                && *previous == stamp
+                && ts_files
+                    .get(&relative)
+                    .is_some_and(|f| f.inventory_only && f.source_hash == *hash)
+                && path_hashes.get(&relative) == Some(hash)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            BLOCKER_READS.with(|count| count.set(count.get() + 1));
+            match fs::read(&absolute) {
+                Ok(bytes) => {
+                    if !reuse
+                        && let Some(cache) = &mut cache
+                        && let Some(f) = ts_files.get(&relative)
+                    {
+                        cache
+                            .blockers
+                            .insert(relative.clone(), (stamp, f.source_hash));
+                    }
+                    bytes
+                }
+                Err(_) => b"CGRX_TS_UNREADABLE_SOURCE".to_vec(),
+            }
         };
         // Files discovered only through the filesystem (including ignored and
         // post-status races) are presence blockers, never traversable proof.
-        let facts = inventory_facts(&relative, &source);
         let hash = Hash32(*blake3::hash(&source).as_bytes());
         let current = ts_files.get(&relative);
         if current.map(|stored| stored.source_hash) != Some(hash) {
+            let facts = inventory_facts(&relative, &source);
             let inventory_only = current.is_none_or(|stored| stored.inventory_only);
             files_delta.insert(
                 relative.clone(),
@@ -574,11 +919,32 @@ pub(super) fn plan_ts_inventory_cached(
             None => path_hashes.get(path).copied(),
         },
         &config_witness,
-        |p| fs::read(p),
+        |p| {
+            // Dependency files were capped at 1 MiB during collection; a
+            // replacement that grew past that is a hash mismatch, not a read.
+            let metadata = fs::metadata(p)?;
+            if metadata.len() > 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TS config dependency exceeds 1 MiB",
+                ));
+            }
+            fs::read(p)
+        },
     );
     let configs = (configs != *original_configs).then_some(configs);
+    let changed = configs.is_some() || !hash_delta.is_empty() || !files_delta.is_empty();
+    if changed || !invalid_sources.is_empty() || directory_cache.replaced {
+        *probes = None;
+    } else if !reuse && let Some(cache) = cache {
+        cache.directories = directory_cache
+            .entries
+            .into_iter()
+            .map(|(path, (stamp, _))| (path, stamp))
+            .collect();
+    }
     TsInventoryPlan {
-        changed: configs.is_some() || !hash_delta.is_empty() || !files_delta.is_empty(),
+        changed,
         invalid_sources,
         path_hashes: hash_delta,
         ts_files: files_delta,
@@ -590,16 +956,19 @@ pub(super) fn plan_ts_inventory_cached(
 #[derive(Default)]
 pub(super) struct TsDirectoryCache {
     entries: BTreeMap<PathBuf, (SourceFingerprint, BTreeSet<std::ffi::OsString>)>,
+    // A later lookup witnessed a different directory during this pass.
+    // Its final identity cannot certify earlier source paths for reuse.
+    replaced: bool,
 }
 
 impl TsDirectoryCache {
     fn contains_exact(&mut self, directory: &Path, name: &std::ffi::OsStr) -> bool {
         let Ok(metadata) = fs::symlink_metadata(directory) else {
-            self.entries.remove(directory);
+            self.replaced |= self.entries.remove(directory).is_some();
             return false;
         };
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            self.entries.remove(directory);
+            self.replaced |= self.entries.remove(directory).is_some();
             return false;
         }
         let fingerprint = source_fingerprint(&metadata);
@@ -608,7 +977,7 @@ impl TsDirectoryCache {
         {
             return names.contains(name);
         }
-        self.entries.remove(directory);
+        self.replaced |= self.entries.remove(directory).is_some();
         #[cfg(test)]
         DIRECTORY_READS.with(|count| count.set(count.get() + 1));
         let Ok(entries) = fs::read_dir(directory) else {
@@ -752,6 +1121,48 @@ mod inventory_plan_tests {
             "unchanged configuration was replaced"
         );
     }
+    #[test]
+    fn missing_siblings_share_a_directory_check_and_detect_new_candidates() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let (hashes, files, configs) = inventory(root);
+        let mut probes = None;
+        let mut proofs = BTreeMap::new();
+        assert!(
+            !plan_with_probes(root, &hashes, &files, &configs, &mut proofs, &mut probes).changed
+        );
+        let cache = probes.as_ref().unwrap();
+        assert!(cache.valid(root));
+        assert!(!cache.missing.iter().any(|p| p == "worker.tsx"));
+        fs::write(root.join("worker.tsx"), "export const target=1;").unwrap();
+        assert!(!cache.valid(root));
+        let plan = plan_with_probes(root, &hashes, &files, &configs, &mut proofs, &mut probes);
+        assert!(plan.ts_files.contains_key("worker.tsx"));
+    }
+
+    #[test]
+    fn warm_inventory_rechecks_blockers_without_reading_unchanged_bytes() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let (hashes, files, configs) = inventory(root);
+        assert!(files["worker.ts"].inventory_only);
+        let mut probes = None;
+        let mut proofs = BTreeMap::new();
+        let mut refresh =
+            || plan_with_probes(root, &hashes, &files, &configs, &mut proofs, &mut probes);
+        BLOCKER_READS.set(0);
+        assert!(!refresh().changed);
+        assert_eq!(BLOCKER_READS.get(), 1);
+        assert!(!refresh().changed);
+        assert_eq!(BLOCKER_READS.get(), 1);
+        let path = root.join("worker.ts");
+        fs::write(&path, "export function rename() {}\n").unwrap();
+        assert!(refresh().changed);
+        assert_eq!(BLOCKER_READS.get(), 2);
+        fs::remove_file(path).unwrap();
+        assert!(refresh().changed);
+    }
+
     #[test]
     fn unchanged_inventory_returns_no_map_replacements() {
         let fixture = Fixture::new();

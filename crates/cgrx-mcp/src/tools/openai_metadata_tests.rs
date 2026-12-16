@@ -57,9 +57,12 @@ fn openai_tool_contract() {
         assert_eq!(tool["annotations"]["readOnlyHint"], false);
         assert_eq!(
             tool["annotations"]["destructiveHint"],
-            tool["name"] == "memory_forget"
+            tool["name"] == "memory_forget" || tool["name"] == "validate_change"
         );
-        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        assert_eq!(
+            tool["annotations"]["openWorldHint"],
+            tool["name"] == "validate_change"
+        );
         assert_eq!(tool["outputSchema"]["type"], "object");
     }
     let scope = bounded_scope_schema();
@@ -87,12 +90,8 @@ fn openai_tool_contract() {
             "rust",
             "c",
             "cpp",
-            "csharp",
-            "ruby",
             "php",
             "swift",
-            "scala",
-            "elixir",
             "kotlin"
         ])
     );
@@ -453,7 +452,15 @@ fn symbol_selection_schema_keeps_legacy_arguments_and_optional_references() {
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap();
-        assert_eq!(tool["inputSchema"]["required"], json!(["symbol"]));
+        if name == "get_code_snippet" {
+            assert_eq!(
+                tool["inputSchema"]["oneOf"],
+                json!([{"required":["symbol"]},{"required":["symbols"]}])
+            );
+            assert_eq!(tool["inputSchema"]["properties"]["symbols"]["maxItems"], 16);
+        } else {
+            assert_eq!(tool["inputSchema"]["required"], json!(["symbol"]));
+        }
         assert_eq!(
             tool["inputSchema"]["properties"]["symbol_ref"]["type"],
             "string"

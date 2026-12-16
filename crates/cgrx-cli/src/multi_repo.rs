@@ -162,7 +162,7 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     loop {
         router.reap_idle();
-        let timeout = router
+        let mut timeout = router
             .entries
             .values()
             .map(|entry| {
@@ -174,8 +174,24 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
                 }
             })
             .min();
+        if let Some((_, _, last_used)) = &router.recall_reader {
+            let recall_timeout = router.limits.idle.saturating_sub(last_used.elapsed());
+            timeout = Some(timeout.map_or(recall_timeout, |current| current.min(recall_timeout)));
+        }
         let line = match recv_stdio_frame(&receive, timeout) {
-            Ok(line) => line?,
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                // One junk frame must not kill the session: answer a parse
+                // error and resync at the next frame boundary.
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32700, "message": error},
+                });
+                writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 router.reap_idle();
                 for entry in router.entries.values_mut() {
@@ -212,14 +228,26 @@ pub(super) fn read_stdio_frames() -> mpsc::Receiver<Result<String, String>> {
             let result = (&mut input)
                 .take(16 * 1024 * 1024 + 1)
                 .read_until(b'\n', &mut line);
+            let mut terminal = false;
             let frame = match result {
                 Ok(0) => return,
-                Ok(_) if line.len() > 16 * 1024 * 1024 => Err("MCP frame exceeds16MiB".to_owned()),
+                Ok(_) if line.len() > 16 * 1024 * 1024 && !line.ends_with(b"\n") => {
+                    // The take() limit stopped mid-line: drain the remainder
+                    // so the next read resyncs at a frame boundary, then
+                    // report the oversize frame without ending the session.
+                    if input.skip_until(b'\n').is_err() {
+                        return;
+                    }
+                    Err("MCP frame exceeds 16MiB".to_owned())
+                }
+                Ok(_) if line.len() > 16 * 1024 * 1024 => Err("MCP frame exceeds 16MiB".to_owned()),
                 Ok(_) => String::from_utf8(line).map_err(|_| "MCP frame must be UTF-8".to_owned()),
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    terminal = true;
+                    Err(error.to_string())
+                }
             };
-            let failed = frame.is_err();
-            if send.send(frame).is_err() || failed {
+            if send.send(frame).is_err() || terminal {
                 return;
             }
         }
@@ -328,12 +356,22 @@ impl Router {
         self.model_releases += u64::from(cgrx_store::release_memory_model());
         resources::relieve();
         // Reclaim speculative work before dropping a verified graph.
-        for entry in self.entries.values_mut() {
+        let mut dead_workers = Vec::new();
+        for (repo_id, entry) in &mut self.entries {
             match &mut entry.backend {
                 EntryBackend::Worker(worker) => {
-                    let _ = worker.relieve();
+                    if worker.relieve().is_err() {
+                        dead_workers.push(repo_id.clone());
+                    }
                 }
                 EntryBackend::Local(server) => server.relieve_backend_memory(),
+            }
+        }
+        // A worker that no longer answers is removed now, not retained until
+        // its (near-zero) footprint happens to trigger eviction later.
+        for repo_id in dead_workers {
+            if self.entries.remove(&repo_id).is_some() {
+                self.reclaimed += 1;
             }
         }
         resources::relieve();
@@ -548,15 +586,21 @@ impl Router {
                     "managed index path unavailable",
                 )
             })?;
-            if name == "memory_recall" && exact_task_recall(&args) {
+            if snapshot_memory(name, &args)
+                && let Some(snapshot) = self.memory_snapshot(&root, &state)
+            {
+                // Only the router runs inference and commits writes. A failed
+                // snapshot can therefore fall back without replaying a mutation.
+                let mut server = Server::new(snapshot)
+                    .with_toolset(self.toolset)
+                    .with_response_profile(self.response_profile);
+                server.attach_memory_store(&root);
                 let frame = json!({"jsonrpc":"2.0","id":request.id,
                     "method":"tools/call","params":{"name":name,"arguments":args}});
-                if let Some(mut reply) =
-                    self.recall_without_graph(&root, &state, &frame.to_string())
-                {
-                    decorate_response(&mut reply, &root, &identity, None);
-                    return Ok(reply);
-                }
+                let mut reply = serde_json::from_str(&server.dispatch_line(&frame.to_string()))
+                    .map_err(|_| error("cgrx.internal", "invalid memory response"))?;
+                decorate_response(&mut reply, &root, &identity, None);
+                return Ok(reply);
             }
             self.recall_reader = None;
             *cache = "miss";
@@ -642,11 +686,37 @@ impl Router {
             }
         };
         self.model_releases += u64::from(released);
-        decorate_response(&mut response, &root, &entry.repo_id, Some(entry));
+        if matches!(
+            name,
+            "prepare_task_context"
+                | "prepare_change_plan"
+                | "prepare_edit_bundle"
+                | "diagnose_failure"
+                | "prepare_fix"
+                | "find_implementation_examples"
+        ) && let Some(result) = response.get_mut("result")
+            && let Some(packet) = result.get_mut("structuredContent")
+        {
+            decorate(packet, &root, &entry.repo_id, Some(entry));
+            let budget = request.params["arguments"]["budget"]
+                .as_u64()
+                .and_then(|b| u32::try_from(b).ok());
+            cgrx_mcp::bound_task_context(packet, budget)?;
+            let text = packet.to_string();
+            if let Some(item) = result["content"]
+                .as_array_mut()
+                .and_then(|items| items.first_mut())
+                && item["type"] == "text"
+            {
+                item["text"] = json!(text);
+            }
+        } else {
+            decorate_response(&mut response, &root, &entry.repo_id, Some(entry));
+        }
         Ok(response)
     }
 
-    fn recall_without_graph(&mut self, root: &Path, state: &Path, frame: &str) -> Option<Value> {
+    fn memory_snapshot(&mut self, root: &Path, state: &Path) -> Option<RepoSnapshot> {
         if self
             .recall_reader
             .as_ref()
@@ -662,9 +732,9 @@ impl Router {
             self.recall_reader = Some((root.to_path_buf(), worker, Instant::now()));
         }
         let (_, worker, last_used) = self.recall_reader.as_mut()?;
-        let (reply, _) = worker.dispatch(frame).ok()?;
+        let (snapshot, _) = worker.dispatch(worker::SNAPSHOT).ok()?;
         *last_used = Instant::now();
-        Some(reply)
+        serde_json::from_value(snapshot).ok()
     }
 }
 
@@ -720,17 +790,12 @@ impl Entry {
     }
 }
 
-fn exact_task_recall(args: &serde_json::Map<String, Value>) -> bool {
-    args.get("task_id").is_some_and(Value::is_string)
-        && args
-            .get("include_code")
-            .is_none_or(|v| v == &Value::Bool(false))
-        && ["query", "id"]
-            .iter()
-            .all(|key| args.get(*key).is_none_or(Value::is_null))
-        && args
-            .get("include_history")
-            .is_none_or(|v| v == &Value::Bool(false))
+fn snapshot_memory(name: &str, args: &serde_json::Map<String, Value>) -> bool {
+    match name {
+        "memory_recall" => args.get("include_code").is_none_or(|v| v == false),
+        "memory_record" => !args.contains_key("symbol") && !args.contains_key("symbol_ref"),
+        _ => false,
+    }
 }
 
 fn decorate_response(response: &mut Value, root: &Path, identity: &str, entry: Option<&Entry>) {

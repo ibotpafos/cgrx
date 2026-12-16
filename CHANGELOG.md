@@ -1,5 +1,107 @@
 # Changelog
 
+## Unreleased
+
+## v0.1.0-alpha.29
+
+- Improve memory recovery, MCP request handling and bounds on large inputs.
+
+- Watched TypeScript and TSX edits refresh faster by reusing validated
+  module paths and following re-exports through the affected files.
+  No configuration change is needed.
+
+- Repeated MCP reviews, test plans and validation requests share HEAD impact
+  analysis after a fresh worktree check. Inspect `analysis_cache_hit` to see
+  reuse. No configuration change is required.
+
+- Impact analysis, review, test planning and validation now follow callers
+  from changed definitions. New calls in the same diff can replace import
+  hints with verified evidence. No configuration change is needed.
+
+- After restarting standard or full MCP, use `prepare_fix` with a sanitized
+  diagnostic to explore fixes and `generate_test_plan` with a local diff
+  to plan regression tests. Both leave files untouched and checks unexecuted.
+
+- After restarting standard or full MCP, use `review_change` to triage
+  local diffs and `find_implementation_examples` to find reusable code.
+  Oversized change scans prioritize definitions while reporting partial coverage.
+
+- Speed up repeated TypeScript graph checks for `diagnose_failure` and
+  other MCP requests. No configuration change is needed.
+
+- Use `prepare_edit_bundle` to inspect verified source ranges before edits
+  and `diagnose_failure` to locate compiler errors or stack frames in source.
+  Both are available in standard and full MCP after a server restart.
+
+- Refresh existing TypeScript and TSX files incrementally after the initial
+  worktree rebuild. Unaffected TypeScript relations stay available across
+  edits. Changes to resolution inputs still trigger full reconstruction.
+
+- Speed up graph refresh after TypeScript edits by sharing path checks
+  within each resolution pass. No configuration change is needed.
+
+- Set `graph_tests` in a trusted worktree's validation configuration to
+  reuse successful isolated TypeScript tests after unrelated source edits.
+  Incomplete import graphs fall back to normal incremental validation.
+
+- Use `validate_change` with `run: true` and `incremental: true` to reuse
+  successful checks in the current worktree session. Omit `incremental`
+  for fresh results after external changes.
+- Status and change reports now filter TypeScript resolution probes against
+  Git, avoiding validation plans caused solely by ignored generated files.
+
+- Preview tests and checks with `validate_change` in standard or full MCP.
+  To execute them, configure `CGRX_VALIDATION` on a trusted local server and
+  request `run: true`. Review failures, skipped checks and coverage gaps.
+
+- After editing, call `analyze_change_impact` in standard or full MCP to
+  review affected definitions, callers, possible contract changes and tests.
+  Supply a Git revision in `base` to include committed changes.
+
+- Call `prepare_change_plan` in the standard or full MCP toolset to review
+  candidate edits, dependencies, callers, usage examples and tests from one
+  graph snapshot. It accepts the same arguments as `prepare_task_context`
+  and does not apply changes or run tests.
+
+- Multilingual task searches can now use frequent words from the project's
+  function names. The next background pass adds term vectors to the existing
+  E5 cache. No manual reindex is needed.
+
+- With cached E5, `prepare_task_context` builds a function index in the
+  background and saves vectors in the repository state directory. Restarts
+  and graph refreshes reuse unchanged summaries. Search can find definitions
+  beyond the initial shortlist. Check `vector_index` for progress, reuse and
+  persistence. No setup changes are required.
+
+- `prepare_task_context` now ranks code using the locally cached multilingual
+  E5 model, the term index and graph links. The response reports the active
+  search mode in `semantic`. No model cache is required for lexical search.
+
+- Call `prepare_task_context` in the standard or full MCP toolset to collect
+  source, callers, dependencies, tests and project memory in one bounded response.
+  Task descriptions rank combined matches in identifiers, paths and source.
+  Related test filenames appear as hints even for anonymous test callbacks.
+  Description searches reuse an in-memory term index and recognize common
+  Russian development terms in queries for English identifiers. Memory
+  recall still uses the original description.
+
+- Open large TypeScript worktrees faster by indexing filename case once per dependency check pass and avoiding duplicate import and reference resolution on refresh. No reindex or configuration change is needed.
+
+- Speed up repeated TypeScript worktree checks and large MCP `status` reports.
+  Removed untracked files now disappear from excluded-path counts on refresh.
+  No configuration changes are required.
+
+- Speed up repeated worktree checks on larger repositories by keeping Git's directory cache in a disposable copy of the index. No setup is required.
+
+- Avoid rebuilding the TypeScript graph for unchanged asset imports. Newly discovered ignored files stay out of the source graph until Git reports them.
+
+- Repeat lexical searches on the same graph without rescanning all symbols. After the first quality request, detected edits wake background analysis immediately.
+
+- Read up to 16 definitions with one `get_code_snippet` request. Supply a file hash and replacement per symbol to preview one verified patch across files.
+
+- Multi-repo memory searches and ordinary records can use a verified snapshot without loading the graph. No settings change is required.
+- Keep the next MCP request intact after rejecting an oversized frame.
+
 ## v0.1.0-alpha.28
 
 - Preserve TypeScript call edges when an installed config link points to the declared workspace package.

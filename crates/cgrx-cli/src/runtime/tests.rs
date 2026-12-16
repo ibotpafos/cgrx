@@ -463,6 +463,301 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn large_missing_import_set_detects_one_new_ignored_file() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("many-imports");
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "lib/\n").unwrap();
+        let imports = (0..1000)
+            .map(|i| format!("import {{ f{i} }} from './lib/worker{i}';\n"))
+            .collect::<String>();
+        fs::write(root.join("main.ts"), imports).unwrap();
+        runtime.refresh(root).unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(!runtime.refresh(root).unwrap());
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::write(root.join("lib/worker899.ts"), "export function f899() {}").unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(runtime.stored.ts_files["lib/worker899.ts"].inventory_only);
+    }
+
+    #[test]
+    fn ts_delta_matches_complete_refresh_across_reexports_and_reverts() {
+        use super::scan_helpers::FULL_REBUILDS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta");
+        let root = repo.path();
+        let leaf = root.join("leaf.ts");
+        let initial = "export function work(){return 1}";
+        fs::write(&leaf, initial).unwrap();
+        fs::write(root.join("bridge.ts"), "export {work} from './leaf'").unwrap();
+        fs::write(
+            root.join("alias.ts"),
+            "import {work as local} from './bridge'; export {local as alias}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("consumer.ts"),
+            "import {alias} from './alias'; export function call(){alias()}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("client.ts"),
+            "import {work} from './bridge'; export function use(){work()}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("other.ts"),
+            "function other(){} function stay(){other()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        let check = |runtime: &mut Runtime, full| {
+            FULL_REBUILDS.set(0);
+            assert!(runtime.refresh(root).unwrap());
+            assert_eq!(FULL_REBUILDS.get(), usize::from(full));
+            let mut reference = Runtime::open(state.path()).unwrap();
+            reference.refresh(root).unwrap();
+            assert_eq!(*runtime.stored, *reference.stored);
+        };
+        let pinned = runtime.pin_graph();
+        for source in [
+            "export function work(){return 2}",
+            "export function gone(){return 2}",
+            "export function work(){return helper()} function helper(){}",
+            initial,
+        ] {
+            fs::write(&leaf, source).unwrap();
+            check(&mut runtime, false);
+        }
+        assert_eq!(pinned.snapshot(), runtime.snapshot());
+        fs::remove_file(leaf).unwrap();
+        check(&mut runtime, true);
+    }
+
+    #[test]
+    fn ts_delta_reuses_module_paths_but_rechecks_changed_exports() {
+        use super::ts_helpers::MODULE_EXPANSIONS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta-paths");
+        let root = repo.path();
+        let leaf = root.join("leaf.ts");
+        let initial = "export function work(){} export function stay(){}";
+        fs::write(&leaf, initial).unwrap();
+        fs::write(
+            root.join("client.ts"),
+            "import {work,stay} from './leaf'; export function use(){work();stay()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        fs::write(&leaf, initial.replace("work", "gone")).unwrap();
+        runtime.refresh(root).unwrap();
+        MODULE_EXPANSIONS.set(0);
+        fs::write(&leaf, initial).unwrap();
+        assert!(runtime.refresh(root).unwrap());
+        assert_eq!(MODULE_EXPANSIONS.get(), 0);
+        let mut reference = Runtime::open(state.path()).unwrap();
+        reference.refresh(root).unwrap();
+        assert_eq!(*runtime.stored, *reference.stored);
+    }
+
+    #[test]
+    fn ts_delta_rechecks_missing_probes_without_reexpanding_unchanged_imports() {
+        use super::ts_helpers::INVENTORY_BUILDS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta-probes");
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "ignored.ts\n").unwrap();
+        let path = root.join("main.ts");
+        let code = "import {run} from './ignored'; export function use(){run(1)}";
+        fs::write(&path, code).unwrap();
+        runtime.refresh(root).unwrap();
+        runtime.refresh(root).unwrap();
+        INVENTORY_BUILDS.set(0);
+        fs::write(&path, code.replace("run(1)", "run(2)")).unwrap();
+        assert!(runtime.refresh(root).unwrap());
+        assert_eq!(INVENTORY_BUILDS.get(), 0);
+        fs::write(root.join("ignored.ts"), "export function run(){}").unwrap();
+        fs::write(&path, code).unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(runtime.stored.ts_files["ignored.ts"].inventory_only);
+        let mut reference = Runtime::open(state.path()).unwrap();
+        reference.refresh(root).unwrap();
+        assert_eq!(*runtime.stored, *reference.stored);
+    }
+
+    #[test]
+    fn ts_delta_batches_alias_changes_and_falls_back_on_config_changes() {
+        use super::scan_helpers::FULL_REBUILDS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta-alias");
+        let root = repo.path();
+        let config = root.join("tsconfig.json");
+        fs::write(&config, r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#).unwrap();
+        let a = root.join("a.ts");
+        let b = root.join("b.ts");
+        let caller = root.join("caller.ts");
+        fs::write(&a, "export function one(){return 1}").unwrap();
+        fs::write(&b, "export function two(){return 2}").unwrap();
+        fs::write(
+            &caller,
+            "import {one} from '@/a'; export function use(){one()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        let compare = |runtime: &mut Runtime, full| {
+            FULL_REBUILDS.set(0);
+            assert!(runtime.refresh(root).unwrap());
+            assert_eq!(FULL_REBUILDS.get(), usize::from(full));
+            let mut reference = Runtime::open(state.path()).unwrap();
+            reference.refresh(root).unwrap();
+            assert_eq!(*runtime.stored, *reference.stored);
+        };
+        fs::write(&a, "export function renamed(){return 3}").unwrap();
+        fs::write(&b, "export function two(){return 4}").unwrap();
+        compare(&mut runtime, false);
+        fs::write(
+            &caller,
+            "import {two} from '@/b'; export function use(){two()}",
+        )
+        .unwrap();
+        compare(&mut runtime, false);
+        fs::write(&config, "{}").unwrap();
+        compare(&mut runtime, true);
+    }
+
+    #[test]
+    fn warm_ts_refresh_reuses_candidates_but_observes_ignored_paths_and_edits() {
+        use super::ts_helpers::INVENTORY_BUILDS;
+        let (repo, _state, mut runtime, _) = refresh_fixture("warm-ts");
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "lib/\n").unwrap();
+        fs::write(
+            root.join("main.ts"),
+            "import { run } from './lib/worker'; export function call(){run()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        runtime.refresh(root).unwrap();
+        INVENTORY_BUILDS.with(|n| n.set(0));
+        assert!(!runtime.refresh(root).unwrap());
+        assert_eq!(INVENTORY_BUILDS.with(|n| n.get()), 0);
+        fs::create_dir(root.join("lib")).unwrap();
+        let worker = root.join("lib/worker.ts");
+        fs::write(&worker, "export function run() {}").unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(runtime.stored.ts_files["lib/worker.ts"].inventory_only);
+        runtime.refresh(root).unwrap();
+        let prior = runtime.stored.path_hashes["lib/worker.ts"];
+        fs::write(&worker, "export function new() {}").unwrap();
+        runtime.refresh(root).unwrap();
+        assert_ne!(runtime.stored.path_hashes["lib/worker.ts"], prior);
+        runtime.refresh(root).unwrap();
+        fs::remove_file(worker).unwrap();
+        runtime.refresh(root).unwrap();
+        assert!(!runtime.stored.ts_files.contains_key("lib/worker.ts"));
+    }
+
+    #[test]
+    fn private_status_index_tracks_changes_without_writing_the_real_index() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("private-status");
+        let root = repo.path().canonicalize().unwrap();
+        let index = root.join(".git/index");
+        let compare = |runtime: &Runtime| {
+            let before = fs::read(&index).unwrap();
+            let expected = git_bytes(
+                &root,
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "-z",
+                    "--untracked-files=normal",
+                    "--no-renames",
+                    "--",
+                ],
+            )
+            .unwrap();
+            let actual = runtime.worktree_status(&root).unwrap();
+            assert_eq!(
+                refresh_status(&actual).unwrap(),
+                refresh_status(&expected).unwrap()
+            );
+            assert_eq!(before, fs::read(&index).unwrap());
+        };
+        compare(&runtime);
+        assert!(runtime.status_index.lock().unwrap().is_none());
+        for i in 0..900 {
+            fs::write(root.join(format!("tracked-{i:04}.txt")), "data").unwrap();
+        }
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "many paths"]);
+        compare(&runtime);
+        let private = || {
+            runtime
+                .status_index
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .path()
+        };
+        let first = private();
+        assert!(first.is_file());
+        fs::write(root.join("new.rs"), "fn added() {}\n").unwrap();
+        fs::write(root.join("calls.rs"), "fn edited() {}\n").unwrap();
+        compare(&runtime);
+        fs::write(root.join(".gitignore"), "new.rs\n").unwrap();
+        compare(&runtime);
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        compare(&runtime);
+        assert_eq!(private(), first);
+        git(&root, &["add", "new.rs", "calls.rs"]);
+        compare(&runtime);
+        assert_ne!(private(), first);
+        assert!(!first.exists());
+        fs::remove_file(root.join("new.rs")).unwrap();
+        compare(&runtime);
+        fs::remove_file(private()).unwrap();
+        compare(&runtime);
+        git(&root, &["commit", "-qm", "advance"]);
+        compare(&runtime);
+        assert_eq!(
+            runtime.refresh(&root).unwrap_err().code(),
+            "revision_changed"
+        );
+    }
+
+    #[test]
+    fn lexical_pages_are_bounded_and_tied_to_one_publication() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("lexical-cache");
+        let search = |runtime: &Runtime, offset| {
+            runtime
+                .search_graph_page("target", &proof_scope(), 1, offset, None, false)
+                .unwrap()
+        };
+        let first = search(&runtime, 0);
+        assert_eq!(first["matches"][0]["symbol"], "target");
+        assert_eq!(search(&runtime, 0), first);
+        assert_eq!(runtime.search_pages.read().unwrap().len(), 1);
+        runtime
+            .search_graph_page("/api/example", &proof_scope(), 1, 0, None, true)
+            .unwrap();
+        let changed_options = runtime
+            .search_graph_page("target", &proof_scope(), 1, 0, Some("python"), false)
+            .unwrap();
+        assert_eq!(changed_options["matches"], json!([]));
+        for offset in 1..12 {
+            assert_eq!(search(&runtime, offset)["matches"], json!([]));
+        }
+        assert_eq!(runtime.search_pages.read().unwrap().len(), 8);
+        assert_eq!(search(&runtime, 0), first);
+        fs::write(repo.path().join("calls.rs"), "fn updated_target() {}\n").unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        assert_eq!(
+            search(&runtime, 0)["matches"][0]["symbol"],
+            "updated_target"
+        );
+        assert_eq!(runtime.search_pages.read().unwrap().len(), 1);
+    }
+
+    #[test]
     fn published_graph_survives_failed_and_successful_refreshes() {
         let (repo, state, mut runtime, _) = refresh_fixture("shared-graph");
         runtime.refresh(repo.path()).unwrap();
@@ -2090,6 +2385,39 @@ mod proof_edge_tests {
             relation_kinds: vec![RelationKind::Calls],
             max_depth: 2,
         }
+    }
+
+    #[test]
+    fn task_context_maps_common_russian_code_terms() {
+        for (term, expected) in [
+            ("статистики", "stats"),
+            ("хранилище", "storage"),
+            ("подключений", "connection"),
+            ("секрета", "secret"),
+            ("авторизации", "auth"),
+            ("аварии", "incident"),
+            ("дашборда", "dashboard"),
+            ("обновиться", "refresh"),
+        ] {
+            assert_eq!(super::task_terms::russian_alias(term), Some(expected));
+        }
+    }
+
+    #[test]
+    fn task_context_reuses_terms_only_for_an_unchanged_graph() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("task-index");
+        let scope = proof_scope();
+        runtime.prepare_task_context("caller", &scope).unwrap();
+        assert!(runtime.stored.task_terms.get().is_none());
+        runtime
+            .prepare_task_context("check implementation", &scope)
+            .unwrap();
+        assert!(runtime.stored.task_terms.get().is_some());
+        runtime.refresh(repo.path()).unwrap();
+        assert!(runtime.stored.task_terms.get().is_some());
+        fs::write(repo.path().join("calls.rs"), "fn replacement() {}").unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        assert!(runtime.stored.task_terms.get().is_none());
     }
 
     #[test]

@@ -373,6 +373,547 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(records(semantic.tool("memory_recall", self.a, id=saved["id"]))[0]["version"], 1)
         self.assertFalse(cache.exists())
 
+    def test_prepare_fix_and_test_plan_refresh_without_running_checks(self):
+        source = self.a / "handler.ts"
+        source.write_text("export function check(status: number) { return status === '403' }")
+        (self.a / "handler.test.ts").write_text("import { check } from './handler'")
+        marker = self.a / "executed"
+        config = {"cwd": ".", "tests": [sys.executable, "-c",
+                  "from pathlib import Path; Path('executed').touch()"]}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a): config})})
+        log = "handler.ts(1,47): error TS2367: sensitive-log-value"
+        fix = client.tool("prepare_fix", self.a, log=log, include_memory=False)
+        self.assertEqual(fix["fix"]["kind"], "comparison")
+        self.assertEqual(fix["memory_status"], "disabled")
+        self.assertNotIn("sensitive-log-value", str(fix))
+        plan = client.tool("generate_test_plan", self.a)
+        self.assertEqual(plan["checks"]["tests"]["status"], "planned")
+        self.assertTrue(any(c["symbol"] == "check" for c in plan["cases"]))
+        self.assertFalse(marker.exists())
+        source.write_text("export function changed(status: number) { return status === 403 }")
+        updated = client.tool("prepare_fix", self.a, log=log, budget=512)
+        self.assertNotEqual(updated["snapshot"], fix["snapshot"])
+        self.assertEqual(updated["definitions"][0]["symbol"], "changed")
+        self.assertTrue(any(c["symbol"] == "changed" and c["kind"] == "http_status"
+                            and "403" in c["check"] for c in
+                            client.tool("generate_test_plan", self.a)["cases"]))
+        self.assertFalse(marker.exists())
+
+    def test_review_change_reciprocal_calls_require_both_edges(self):
+        (self.a / "a.ts").write_text(
+            "import { second } from './b'; export function first() { second() }")
+        other = self.a / "b.ts"
+        other.write_text("import { first } from './a'; export function second() { first() }")
+        client = self.client()
+
+        def cycles():
+            return [f for f in client.tool("review_change", self.a)["findings"]
+                    if f["rule"] == "RECIPROCAL_CALL"]
+
+        self.assertEqual(len(cycles()), 1)
+        other.write_text("export function second() { return 1 }")
+        self.assertEqual(cycles(), [])
+
+    def test_examples_follow_edits_scope_and_exclude_tests(self):
+        body = "export function makePreview(value: string) { return value.trim().toLowerCase(); }"
+        (self.a / "a.ts").write_text(body)
+        other = self.a / "b.ts"
+        other.write_text(body.replace("makePreview", "makeThumbnail"))
+        (self.a / "a.test.ts").write_text(body.replace("makePreview", "makeFixture"))
+        client = self.client()
+
+        def examples(**kwargs):
+            return client.tool("find_implementation_examples", self.a, task="makePreview",
+                               include_memory=False, **kwargs)["definitions"]
+
+        self.assertEqual([d["symbol"] for d in examples()], ["makeThumbnail"])
+        self.assertEqual(examples(paths=["a.ts"]), [])
+        other.write_text("export function unrelated() { return 7 }")
+        self.assertEqual(examples(), [])
+
+    def test_review_change_tracks_static_tests_and_duplicate_candidates(self):
+        source = self.a / "src/api/send/route.ts"
+        source.parent.mkdir(parents=True)
+        body = "export function submit(value: string) { return value.trim().toLowerCase(); }"
+        source.write_text(body)
+        (self.a / "wiring.test.mjs").write_text("const source = 'api/send/route.ts';")
+        for args in [["add", "."], ["-c", "user.name=Test", "-c",
+                                  "user.email=t@example.org", "commit", "-qm", "base"]]:
+            subprocess.run(["git", "-C", str(self.a), *args], check=True)
+        client = self.client()
+        source.write_text(body + "\n" + body.replace("submit", "duplicate"))
+        review = client.tool("review_change", self.a)
+        self.assertTrue(any(f["rule"] == "SIMILAR_BODY" for f in review["findings"]), review)
+        self.assertTrue(any(t["path"] == "wiring.test.mjs" and t["basis"] == "path_literal"
+                            for t in review["tests"]), review)
+        self.assertFalse(any(f["rule"] == "NO_TEST_HINT" for f in review["findings"]))
+        (self.a / "wiring.test.mjs").write_text("")
+        updated = client.tool("review_change", self.a)
+        self.assertTrue(any(f["rule"] == "NO_TEST_HINT" for f in updated["findings"]))
+
+    def test_diagnose_failure_refreshes_ignored_imports_and_source(self):
+        (self.a / ".gitignore").write_text("ignored.ts\n")
+        entry = self.a / "entry.ts"
+        entry.write_text("import { run } from './ignored';\nexport function use() { run(1) }")
+        client = self.client()
+
+        def diagnose():
+            return client.tool("diagnose_failure", self.a, log="entry.ts(2,29): error TS2345",
+                               include_memory=False)
+
+        before = diagnose()
+        self.assertEqual(before["definitions"][0]["symbol"], "use")
+        self.assertEqual(diagnose()["snapshot"], before["snapshot"])
+        ignored = self.a / "ignored.ts"
+        ignored.write_text("export function run() { return 1 }")
+        added = diagnose()
+        self.assertNotEqual(added["snapshot"], before["snapshot"])
+        # First establish a stable inventory, then exercise its warm path.
+        for _ in range(2):
+            self.assertEqual(diagnose()["snapshot"], added["snapshot"])
+        ignored.write_text("export function run() { return 2 }")
+        self.assertNotEqual(diagnose()["snapshot"], added["snapshot"])
+        ignored.unlink()
+        self.assertEqual(diagnose()["snapshot"], before["snapshot"])
+        entry.write_text(entry.read_text().replace("run(1)", "run(2)"))
+        changed = diagnose()
+        self.assertIn("run(2)", changed["failure"]["excerpt"])
+        self.assertNotEqual(changed["definitions"][0]["file_blake3"],
+                            before["definitions"][0]["file_blake3"])
+
+    def test_validate_change_ignored_resolution_candidates(self):
+        (self.a / ".gitignore").write_text("ignored.ts\n")
+        (self.a / "entry.ts").write_text("import { fn } from './ignored'; export function use() { fn() }")
+        for args in [["add", "."], ["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "base"]]:
+            subprocess.run(["git", "-C", str(self.a), *args], check=True)
+        client = self.client("--toolset", "full")
+        before = client.tool("analyze_change_impact", self.a)
+        (self.a / "ignored.ts").write_text("export function fn() {}")
+        impact = client.tool("analyze_change_impact", self.a)
+        self.assertNotEqual(before["snapshot"], impact["snapshot"])
+        self.assertEqual(impact["changed_paths"], [])
+        self.assertEqual(client.tool("status", self.a)["changed_paths"], [])
+        self.assertEqual(client.tool("scan_risks", self.a)["changed_paths"], [])
+        (self.a / "new").mkdir()
+        (self.a / "new/file.ts").write_text("export function fresh() {}")
+        self.assertEqual(client.tool("analyze_change_impact", self.a)["changed_paths"], ["new/file.ts"])
+
+    def test_validate_change_graph_tests(self):
+        test = self.a / "main.test.ts"
+        test.write_text("import './bridge'; export function example() {}")
+        (self.a / "bridge.ts").write_text("export * from './leaf';")
+        leaf = self.a / "leaf.ts"
+        leaf.write_text("export const answer = 1")
+        other = self.a / "other.ts"
+        other.write_text("export const n = 1")
+        cmd = [sys.executable, "-c", "pass"]
+        config = {"cwd": ".", "tests": cmd, "typecheck": cmd, "graph_tests": True}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def run():
+            return client.tool("validate_change", self.a, run=True, incremental=True)["checks"]
+        self.assertFalse(run()["tests"]["cached"])
+        other.write_text("export const n = 2")
+        checks = run()
+        self.assertTrue(checks["tests"]["cached"])
+        self.assertFalse(checks["typecheck"]["cached"])
+        (self.a / "vitest.setup.ts").write_text("export const setup = true")
+        self.assertFalse(run()["tests"]["cached"])
+        leaf.write_text("export const answer = 2")
+        self.assertFalse(run()["tests"]["cached"])
+        (self.a / "settings.json").write_text("{}")
+        self.assertFalse(run()["tests"]["cached"])
+        # A second resolution candidate invalidates the narrow graph key.
+        conflict = self.a / "leaf.js"
+        conflict.write_text("export const answer = 3")
+        self.assertFalse(run()["tests"]["cached"])
+        other.write_text("export const n = 3")
+        self.assertFalse(run()["tests"]["cached"])
+        conflict.unlink()
+        for source in ["import('./leaf')", "import './missing'", "require('./leaf')"]:
+            test.write_text(source)
+            self.assertFalse(run()["tests"]["cached"])
+            other.write_text(other.read_text() + "\n")
+            self.assertFalse(run()["tests"]["cached"])
+
+    def test_validate_change_incremental(self):
+        test = self.a / "main.test.ts"
+        test.write_text("export function example() {}")
+        log = self.fixture / "runs"
+        cmd = [sys.executable, "-c", f"open({str(log)!r},'a').write('x')"]
+        config = {"cwd": ".", "tests": cmd, "typecheck": cmd,
+                  "independent_files": {"typecheck": ["main.test.ts"]}}
+        settings = self.a / "settings.json"
+        settings.write_text("{}")
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def run(incremental=True):
+            return client.tool("validate_change", self.a, run=True, incremental=incremental)
+        self.assertTrue(run()["executed"])
+        self.assertFalse(run()["executed"])
+        self.assertEqual(log.read_text(), "xx")
+        test.write_text("export function example() {return 2}")
+        report = run()
+        self.assertTrue(report["checks"]["typecheck"]["cached"])
+        self.assertFalse(report["checks"]["tests"]["cached"])
+        self.assertEqual(log.read_text(), "xxx")
+        settings.write_text('{"a":1}')
+        self.assertTrue(run()["executed"])
+        self.assertEqual(log.read_text(), "xxxxx")
+        self.assertTrue(run(False)["executed"])
+        self.assertEqual(log.read_text(), "xxxxxxx")
+        # An unrelated-looking new source must invalidate by default.
+        run()
+        (self.a / "lib.ts").write_text("export function dep() {}")
+        self.assertFalse(run()["checks"]["typecheck"]["cached"])
+
+    def test_validate_change_never_reuses_failure_or_stale_result(self):
+        (self.a / "main.test.ts").write_text("export function check() {}")
+        # A Git-visible file outside the graph changes while the command runs.
+        config = {"cwd": ".", "tests": [sys.executable, "-c",
+                  "from pathlib import Path; p=Path('env.txt'); "
+                  "p.write_text('a') if not p.exists() else exit(1)"]}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def run():
+            return client.tool("validate_change", self.a, run=True, incremental=True)
+        self.assertEqual(run()["status"], "stale")
+        for _ in range(2):
+            report = run()
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(report["executed"])
+
+    def test_validate_change_execution_and_scope(self):
+        test = self.a / "main.test.ts"
+        test.write_text("export function check() {}")
+        marker = self.fixture / "ran"
+        config = {"cwd": ".", "tests": [sys.executable, "-c",
+                  f"import pathlib,sys; pathlib.Path({str(marker)!r}).write_text(sys.argv[1])"],
+                  "lint": [sys.executable, "-c", "import sys; sys.exit(0)"],
+                  "typecheck": [sys.executable, "-c", "print('main.ts:3 invalid type'); exit(2)"]}
+        client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+        def validate(repo, **kw):
+            return client.tool("validate_change", repo, **kw)
+        self.assertEqual(validate(self.a)["status"], "planned")
+        self.assertEqual(validate(self.b, run=True)["status"], "unconfigured")
+        self.assertFalse(marker.exists())
+        report = validate(self.a, run=True)
+        self.assertEqual(report["status"], "failed", report)
+        self.assertEqual(marker.read_text(), "./main.test.ts")
+        self.assertEqual(report["checks"]["tests"]["status"], "passed")
+        self.assertEqual(report["checks"]["lint"]["status"], "passed")
+        self.assertIn("main.ts:3", report["checks"]["typecheck"]["diagnostic"])
+        test.unlink()
+        self.assertEqual(validate(self.a, run=True)["status"], "no_changes")
+
+    def test_validate_change_rejects_untrusted_paths(self):
+        (self.a / "main.test.ts").write_text("export function check() {}")
+        for cwd, cmd in [("..", sys.executable), (".", "python3")]:
+            config = {"cwd": cwd, "tests": [cmd, "-c", "exit(0)"]}
+            client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+            error = client.raw_tool("validate_change", self.a, run=True)
+            self.assertEqual(error["error"]["data"]["code"], "cgrx.invalid_validation_config")
+
+    def test_validate_change_freshness_timeout_and_missing_tests(self):
+        def execute(code):
+            config = {"cwd": ".", "timeout_seconds": 1,
+                      "tests": [sys.executable, "-c", code]}
+            client = self.client(extra_env={"CGRX_VALIDATION": json.dumps({str(self.a.resolve()): config})})
+            return client.tool("validate_change", self.a, run=True)
+        (self.a / "other.ts").write_text("export function work() {}")
+        self.assertEqual(execute("exit(1)")["status"], "inconclusive")
+        (self.a / "other.test.ts").write_text("export function check() {}")
+        self.assertEqual(execute("exit(0)")["status"], "passed")
+        self.assertEqual(execute("import time; time.sleep(10)")["checks"]["tests"]["status"], "timeout")
+        self.assertEqual(execute("open('other.ts','w').write('export function changed() {}')")["status"], "stale")
+
+    def test_change_impact_does_not_link_unrelated_handlers(self):
+        for path in ["one.ts", "two.ts"]:
+            (self.a / path).write_text("export function POST() { return 1; }")
+        (self.a / "client.ts").write_text("import { POST } from './two';\n")
+        (self.a / "other.ts").write_text("import { uniqueItem } from './one';\n")
+        (self.a / "one.ts").write_text("export function POST() {}\nexport function uniqueItem() {}")
+        result = self.client().tool("analyze_change_impact", self.a)
+        self.assertTrue(any(x["basis"] == "import_name" and x["path"] == "other.ts"
+                            for x in result["consumers"]), result)
+        self.assertFalse(any(x["basis"] == "import_name" and x.get("symbol") == "POST"
+                             for x in result["consumers"]), result)
+
+    def test_analysis_cache_refresh_and_limits(self):
+        source = self.a / "cache.ts"
+        source.write_text("export function first() {}\nexport function second() {}")
+        client = self.client()
+        def request(tool="review_change", **args):
+            return client.tool(tool, self.a, **args)
+        first = request()
+        self.assertFalse(first["analysis_cache_hit"])
+        self.assertTrue(request("generate_test_plan")["analysis_cache_hit"])
+        self.assertTrue(request("validate_change")["analysis_cache_hit"])
+        small = request(limit=1)
+        self.assertEqual(len(small["changes"]), 1)
+        self.assertTrue(small["truncated"])
+        self.assertEqual(request()["changes"], first["changes"])
+        source.write_text("export function third() {}\nexport function fourth() {}")
+        updated = request("generate_test_plan")
+        self.assertFalse(updated["analysis_cache_hit"])
+        self.assertEqual({c["symbol"] for c in updated["cases"]}, {"third", "fourth"})
+        self.assertTrue(request()["analysis_cache_hit"])
+        other = self.a / "other.xyz"
+        other.write_text("not indexed")
+        self.assertIn("other.xyz", request("validate_change")["unindexed_changed_paths"])
+        other.unlink()
+        source.unlink()
+        self.assertFalse(request("validate_change")["analysis_cache_hit"])
+        clean = request()
+        self.assertTrue(clean["analysis_cache_hit"])
+        self.assertEqual(clean["changes"], [])
+
+    def test_change_impact_tracks_new_calls_without_import_guessing(self):
+        source = self.a / "local.ts"
+        source.write_text("function fresh(){return 1}\nfunction start(){return fresh()}")
+        client = self.client()
+        def callers():
+            return [(c["caller"], c["target"]["symbol"]) for c in
+                    client.tool("review_change", self.a)["consumers"] if c["basis"] == "call"]
+        self.assertIn(("start", "fresh"), callers())
+        source.write_text("function fresh(){return 1}\nfunction start(){return 2}")
+        self.assertNotIn(("start", "fresh"), callers())
+
+    def test_change_impact_refresh_and_evidence(self):
+        source = self.a / "main.rs"
+        caller = "fn caller() { target(); }\n"
+        source.write_text("fn target() {}\n" + caller)
+        (self.a / "main.test.rs").write_text("fn example() {}\n")
+        (self.a / "main.boundary.test.ts").write_text("export function check() {}\n")
+        for args in [["add", "."], ["-c", "user.name=Test", "-c",
+                                  "user.email=test@example.invalid", "commit", "-qm", "calls"]]:
+            subprocess.run(["git", "-C", str(self.a), *args], check=True)
+        client = self.client("--toolset", "standard")
+        def impact(**kw):
+            return client.tool("analyze_change_impact", self.a, **kw)
+        self.assertEqual(impact()["changes"], [])
+        source.write_text("fn target(x: u32) {}\n" + caller)
+        result = impact()
+        self.assertEqual([(i["symbol"], i["change"]) for i in result["changes"]], [("target", "modified")])
+        self.assertTrue(result["changes"][0]["review_contract"])
+        self.assertTrue(any(i["caller"] == "caller" for i in result["consumers"]), result)
+        self.assertTrue(any(i["path"] == "main.test.rs" for i in result["tests"]), result)
+        self.assertIn("main.boundary.test.ts", [i["path"] for i in result["tests"]])
+        source.write_text(caller)
+        removed = impact()
+        self.assertEqual(removed["changes"][0]["change"], "removed")
+        self.assertEqual(removed["warnings"][0]["rule"], "REMOVED_TARGET_RETAINED_CALL")
+        historical = impact(base="HEAD~1", limit=1)
+        self.assertTrue(historical["partial"])
+        self.assertFalse(historical["analysis_cache_hit"])
+        self.assertEqual(impact()["changes"], removed["changes"])
+        (self.a / "extra.xyz").write_text("unknown")
+        self.assertIn("extra.xyz", impact()["unindexed_changed_paths"])
+
+    def test_change_plan_import_hints_are_scoped(self):
+        (self.a / "lib.ts").write_text("export function lookupItem() { return 1; }")
+        for path in ["page.ts", "cart.test.ts"]:
+            (self.a / path).write_text("import { lookupItem } from './barrel';\n")
+        client = self.client()
+        def steps(paths):
+            result = client.tool("prepare_change_plan", self.a, task="lookupItem",
+                                 paths=paths, include_memory=False)
+            return result["candidates"][0]["steps"]
+        rows = steps([])
+        self.assertTrue(any(s["action"] == "inspect_import_hint" and s["path"] == "page.ts" for s in rows), rows)
+        self.assertTrue(any(s["action"] == "inspect_test_hint" and s["path"] == "cart.test.ts" for s in rows), rows)
+        self.assertFalse(any(s["action"] in ("review_caller", "run_test") for s in rows))
+        self.assertNotIn("import_hint", str(steps(["lib.ts"])))
+        (self.a / "cart.test.ts").unlink()
+        (self.a / "cart-view.ts").write_text("import { lookupItem } from './barrel';\n")
+        (self.a / "cart-view.test.ts").write_text("export function smoke() {}")
+        rows = steps([])
+        self.assertTrue(any(s.get("basis") == "importer_filename" and
+                            s["path"] == "cart-view.test.ts" for s in rows), rows)
+        self.assertNotIn("cart-view.test.ts", str(steps(["lib.ts", "cart-view.ts"])))
+
+    def test_change_plan_refresh_and_evidence(self):
+        source = self.a / "main.rs"
+        source.write_text("fn helper() {}\nfn target() { helper(); }\nfn peer() { helper(); }\n"
+                          "fn caller() { target(); }\nfn indirect() { caller(); }\n")
+        (self.a / "main.test.rs").write_text("fn example() {}\n")
+        client = self.client()
+        def plan(**kwargs):
+            return client.tool("prepare_change_plan", self.a, task="target", include_memory=False, **kwargs)
+        first = plan()
+        candidate = first["candidates"][0]
+        self.assertEqual(candidate["symbol"], "target")
+        steps = candidate["steps"]
+        for action, symbol in [("review_dependency", "helper"), ("compare_usage", "peer"),
+                               ("review_caller", "caller"), ("review_indirect_caller", "indirect")]:
+            self.assertTrue(any(x["action"] == action and x["symbol"] == symbol for x in steps), steps)
+        self.assertTrue(any(x["action"] == "inspect_test_hint" and x["path"] == "main.test.rs" for x in steps))
+        scoped = plan(paths=["main.rs"])
+        self.assertNotIn("main.test.rs", str(scoped))
+        self.assertIn("add_regression_test", str(scoped))
+        source.write_text("fn target() {}\n")
+        updated = plan()
+        self.assertNotEqual(first["snapshot"], updated["snapshot"])
+        self.assertNotIn("review_caller", str(updated))
+        self.assertNotIn("compare_usage", str(updated))
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_search_without_lexical_overlap(self):
+        (self.a / "main.rs").write_text(
+            "fn calculate_tax() {}\nfn archive_logs() {}\nfn select_font() {}\n"
+            "fn reset_password() {}\nfn send_reset_email() { reset_password(); }\n")
+        query = "Забыл секретную комбинацию для входа, как восстановить её?"
+        offline = self.client()
+        args = dict(task=query, include_memory=False)
+        self.assertEqual(offline.tool("prepare_task_context", self.a, **args)["definitions"], [])
+        client = self.client(semantic=True)
+        result = client.tool("prepare_task_context", self.a, **args)
+        self.assertEqual(result["semantic"], "e5")
+        self.assertIn("reset_password", [d["symbol"] for d in result["definitions"]])
+        self.assertEqual(result["memory_status"], "disabled")
+        self.assertEqual(client.tool("prepare_task_context", self.a, paths=["missing/**"], **args)["definitions"], [])
+        (self.a / "main.rs").write_text("fn calculate_tax() {}\n")
+        updated = client.tool("prepare_task_context", self.a, **args)
+        self.assertNotEqual(result["snapshot"], updated["snapshot"])
+        self.assertNotIn("reset_password", str(updated))
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_aliases_do_not_double_count(self):
+        source = self.a / "main.rs"
+        common = "".join(f"fn archive_report_{i}() {{}}\n" for i in range(40))
+        source.write_text(common + "fn DocumentViewer() {}\nfn CabinetDashboardViewModel() {}\n"
+                          "fn buildCabinetDashboardViewModel() {}\nfn AdminDashboardView() {}\n")
+        client = self.client(semantic=True)
+        end = time.monotonic() + 30
+        while True:
+            data = client.tool("prepare_task_context", self.a,
+                               task="Где в кабинете рисуют подпись при просмотре документа",
+                               include_memory=False)
+            if data["vector_index"]["phase"] == "ready":
+                break
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+        self.assertEqual(data["definitions"][0]["symbol"], "DocumentViewer")
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_project_terms(self):
+        source = self.a / "main.rs"
+        common = "".join(f"fn archive_report_{i}() {{}}\n" for i in range(40))
+        source.write_text(common + "fn calculate_distance() {}\nfn calculate_speed() {}\n"
+                          "fn satellite_speed() {}\nfn satellite_distance() {}\n")
+        query = "Где рассчитывают расстояние до спутника"
+        for _ in range(2):
+            client = self.client(semantic=True)
+            end = time.monotonic() + 30
+            while True:
+                data = client.tool("prepare_task_context", self.a, task=query, include_memory=False)
+                state = data["vector_index"]
+                if state["phase"] == "ready":
+                    break
+                self.assertEqual(state["phase"], "building")
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.1)
+            self.assertGreater(state["terms"], 0)
+            self.assertEqual(data["definitions"][0]["symbol"], "satellite_distance")
+            self.clients.remove(client)
+            client.close()
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_background_delta(self):
+        source = self.a / "main.rs"
+        common = "".join(f"fn draw_square_{i}() {{}}\n" for i in range(40))
+        target = self.a / "travel.rs"
+        source.write_text(common)
+        target.write_text('fn third() { println!("airport flight departure timetable"); }\n')
+        client = self.client(semantic=True)
+
+        def ready():
+            end = time.monotonic() + 30
+            while True:
+                data = client.tool("prepare_task_context", self.a,
+                                   task="Во сколько вылетает самолёт из аэропорта?", include_memory=False)
+                state = data["vector_index"]
+                if state["phase"] == "ready":
+                    self.assertEqual(state["ready"], state["total"])
+                    return state, [d["symbol"] for d in data["definitions"]]
+                self.assertEqual(state["phase"], "building")
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.1)
+
+        first, names = ready()
+        self.assertIn("third", names)
+        self.assertEqual(first["computed"], 41)
+        self.assertTrue(first["persisted"])
+
+        def restart():
+            nonlocal client
+            self.clients.remove(client)
+            client.close()
+            client = self.client(semantic=True)
+
+        restart()
+        restored, hits = ready()
+        self.assertEqual((restored["computed"], restored["reused"]), (0, 41))
+        self.assertEqual(hits, names)
+        cache = self.a / ".git/cgrx/managed/function-vectors-v1.bin"
+        original = cache.read_bytes()
+        self.assertNotIn(b"airport", original)
+        if os.name == "posix":
+            self.assertEqual(cache.stat().st_mode & 0o077, 0)
+        restart()
+        cache.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        recovered, hits = ready()
+        self.assertEqual(recovered["computed"], 41)
+        self.assertEqual(hits, names)
+        restart()
+        scoped = client.tool("prepare_task_context", self.a, paths=["main.rs"],
+                             task="Во сколько вылетает самолёт из аэропорта?", include_memory=False)
+        self.assertNotIn("third", [d["symbol"] for d in scoped["definitions"]])
+        restart()
+        target.write_text('fn third() { println!("bread butter cheese"); }\n')
+        changed, _ = ready()
+        self.assertEqual((changed["computed"], changed["reused"]), (1, 40))
+        target.unlink()
+        deleted, names = ready()
+        self.assertEqual((deleted["computed"], deleted["reused"]), (0, 40))
+        self.assertNotIn("third", names)
+        restart()
+        restored, _ = ready()
+        self.assertEqual((restored["computed"], restored["reused"]), (0, 40))
+        self.assertEqual(cache.stat().st_size, len(original) - 32 - 384 * 4)
+        source.write_text("fn added() {}\n" + common)
+        added, _ = ready()
+        self.assertEqual((added["computed"], added["reused"]), (1, 40))
+        restart()
+        cache.unlink()
+        cache.mkdir()
+        volatile, _ = ready()
+        self.assertFalse(volatile["persisted"])
+        self.assertEqual(volatile["computed"], 41)
+
+    @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
+    def test_semantic_code_uses_body_and_isolates_scopes(self):
+        (self.a / "main.rs").write_text(
+            'fn first() { println!("rain and sunshine weather forecast"); }\n'
+            'fn second() { println!("bread butter cheese sandwich recipe"); }\n'
+            'fn third() { println!("airport flight departure timetable"); }\n'
+            'fn fourth() { println!("football match goals championship"); }\n')
+        (self.a / "other.rs").write_text("fn departure() {}")
+        query = "Во сколько вылетает самолёт из аэропорта?"
+        client = self.client(semantic=True)
+        for _ in range(2):
+            result = client.tool("prepare_task_context", self.a, task=query, include_memory=False, paths=["main.rs"])
+            self.assertEqual(result["definitions"][0]["symbol"], "third")
+            self.assertTrue(all(d["path"] == "main.rs" for d in result["definitions"]))
+        source = (self.a / "main.rs").read_text()
+        (self.a / "main.rs").write_text(source.replace("third", "temp").replace("first", "third").replace("temp", "first"))
+        changed = client.tool("prepare_task_context", self.a, task=query, include_memory=False, paths=["main.rs"])
+        self.assertEqual(changed["definitions"][0]["symbol"], "first")
+        self.assertEqual(client.tool("prepare_task_context", self.a, task="second", include_memory=False)["semantic"], "exact")
+        cold = self.client(semantic=True, extra_env={"CGRX_MEMORY_MODEL_CACHE": str(self.fixture / "empty")})
+        plain = cold.tool("prepare_task_context", self.a, task="bread butter sandwich", include_memory=False)
+        self.assertEqual(plain["semantic"], "lexical")
+        self.assertEqual(plain["vector_index"]["phase"], "idle")
+        self.assertEqual(plain["definitions"][0]["symbol"], "second")
+        self.assertFalse((self.fixture / "empty").exists())
+
     @unittest.skipUnless(os.environ.get("CGRX_RUN_SEMANTIC_RESOURCE_TEST") == "1", "requires cached real model")
     def test_semantic_model_reloads_and_persistent_versions_survive(self):
         offline = self.client()

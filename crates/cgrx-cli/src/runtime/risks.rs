@@ -1,8 +1,11 @@
 //! Conservative change-risk candidates, not a whole-program bug detector.
 use super::RuntimeConfig;
 use super::*;
+mod change_review;
+mod impact;
 mod missions;
 mod review;
+mod test_plan;
 mod test_runs;
 
 pub use test_runs::{TestCaseResult, TestOutcome, TestRunRecord};
@@ -57,19 +60,63 @@ pub struct RiskBaseline {
     path_hashes: BTreeMap<String, Hash32>,
     symbols: BTreeMap<u64, RiskSymbol>,
     edges: Vec<StoredArc>,
-    coverage: CoverageMetadata,
+    by_path: BTreeMap<String, Vec<u64>>,
+    incoming: BTreeMap<u64, Vec<usize>>,
+    coverage: CoverageGapIndex,
+    traversal_truncated: bool,
     partial: bool,
     partial_reason: Option<String>,
 }
 
 struct RiskSymbol {
+    id: u64,
     path: String,
     symbol: String,
     span: ByteRange,
     body_hash: Hash32,
+    header: Option<Hash32>,
+}
+
+// On oversized graphs absence-based diagnostics are already suppressed.
+// Spend the bounded scan on definitions before call-site records.
+fn risk_documents(
+    documents: &[StoredDocument],
+    limit: usize,
+) -> impl Iterator<Item = &StoredDocument> {
+    documents
+        .iter()
+        .filter(move |d| documents.len() <= limit || d.provenance == "SYNTAX")
+        .take(limit)
+}
+
+#[cfg(test)]
+#[test]
+fn capped_review_keeps_definitions_after_call_sites() {
+    let mut docs =
+        super::extraction::extract_path("demo.ts", b"function one(){two()} function two(){}")
+            .unwrap()
+            .documents;
+    docs.sort_by_key(|d| d.provenance == "SYNTAX");
+    assert!(docs.len() > 2);
+    assert_eq!(
+        risk_documents(&docs, 2)
+            .filter(|d| d.provenance == "SYNTAX")
+            .count(),
+        2
+    );
 }
 
 impl RiskBaseline {
+    fn definitions<'a>(
+        &'a self,
+        paths: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a RiskSymbol> {
+        paths
+            .iter()
+            .flat_map(|p| self.by_path.get(p).into_iter().flatten())
+            .filter_map(|id| self.symbols.get(id))
+    }
+
     #[must_use]
     pub fn revision(&self) -> &str {
         &self.snapshot.repo_revision
@@ -79,8 +126,20 @@ impl RiskBaseline {
         let config = RuntimeConfig::default();
         let scope = all_scope();
         let edges = definitive_stored_arcs(stored, &scope);
-        let partial =
-            stored.documents.len() > config.max_documents || edges.len() > config.max_edges;
+        // Call-site records are not retained in the baseline. Charge only
+        // definitions and proven edges against its storage limits.
+        let mut by_path = BTreeMap::<String, Vec<u64>>::new();
+        let mut incoming = BTreeMap::<u64, Vec<usize>>::new();
+        for (i, edge) in edges.iter().take(config.max_edges).enumerate() {
+            incoming.entry(edge.target).or_default().push(i);
+        }
+        let partial = edges.len() > config.max_edges
+            || stored
+                .documents
+                .iter()
+                .filter(|d| d.provenance == "SYNTAX")
+                .nth(config.max_documents)
+                .is_some();
         let partial_reason = if partial {
             Some("SCAN_BUDGET_EXCEEDED".to_owned())
         } else {
@@ -89,25 +148,31 @@ impl RiskBaseline {
         RiskBaseline {
             snapshot: stored.snapshot.clone(),
             path_hashes: stored.path_hashes.clone(),
-            symbols: stored
-                .documents
-                .iter()
-                .take(config.max_documents)
+            symbols: risk_documents(&stored.documents, config.max_documents)
                 .filter(|d| d.provenance == "SYNTAX")
                 .map(|d| {
+                    by_path
+                        .entry(d.path.to_string())
+                        .or_default()
+                        .push(d.node_id);
                     (
                         d.node_id,
                         RiskSymbol {
+                            id: d.node_id,
                             path: d.path.to_string(),
                             symbol: d.qualified_name.to_string(),
                             span: ByteRange::new(d.span_start, d.span_end),
                             body_hash: body_hash(d),
+                            header: impact::header(d),
                         },
                     )
                 })
                 .collect(),
             edges: edges.into_iter().take(config.max_edges).cloned().collect(),
-            coverage: stored.coverage.clone(),
+            by_path,
+            incoming,
+            coverage: CoverageGapIndex::new(&stored.coverage),
+            traversal_truncated: stored.coverage.traversal_truncated,
             partial,
             partial_reason,
         }
@@ -157,35 +222,97 @@ impl Runtime {
         limit: usize,
         runs: &[TestRunRecord],
     ) -> Result<Value, RuntimeError> {
+        self.scan_changes(baseline, root, limit, Some(runs), None)
+    }
+
+    pub fn analyze_change_impact(
+        &self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+    ) -> Result<Value, RuntimeError> {
+        self.scan_changes(baseline, root, limit, None, None)
+    }
+
+    /// MCP calls this immediately after refresh. Reuse that Git observation
+    /// for HEAD only. Historical diffs still need a separate Git comparison.
+    pub fn refreshed_analysis(
+        &mut self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+        review: bool,
+    ) -> Result<Value, RuntimeError> {
+        let scan = self
+            .untracked_scan_cache
+            .as_ref()
+            .filter(|s| baseline.revision() == self.base_snapshot.repo_revision && !s.truncated);
+        // All impact sections are capped independently. Reuse a complete
+        // report across limits only when every section still fits.
+        let hit = scan.and_then(|s| s.analysis.as_ref()).filter(|entry| {
+            (1..=50).contains(&limit)
+                && entry.as_object().is_some_and(|sections| {
+                    sections
+                        .values()
+                        .filter_map(Value::as_array)
+                        .all(|rows| rows.len() <= limit)
+                })
+        });
+        let reused = hit.is_some();
+        let mut report = if let Some(entry) = hit {
+            entry.clone()
+        } else {
+            let report =
+                self.scan_changes(baseline, root, limit, None, scan.map(|s| &s.discovered))?;
+            // Never pin transient verification failures or unindexed inputs.
+            if scan.is_some()
+                && report["unindexed_changed_path_count"] == 0
+                && report["coverage_gaps"]
+                    .as_array()
+                    .is_some_and(|gaps| gaps.iter().all(|g| g["code"] == "DYNAMIC_DISPATCH"))
+                && report["truncated"] == false
+                && let Some(s) = &mut self.untracked_scan_cache
+            {
+                s.analysis = Some(report.clone());
+            }
+            report
+        };
+        if review {
+            report = self.enrich_review(root, limit, report)?;
+        }
+        report["analysis_cache_hit"] = json!(reused);
+        Ok(report)
+    }
+
+    fn scan_changes(
+        &self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+        runs: Option<&[TestRunRecord]>,
+        refreshed: Option<&BTreeSet<String>>,
+    ) -> Result<Value, RuntimeError> {
         if !(1..=50).contains(&limit) {
             return Err(RuntimeError::new(
                 "cgrx.invalid_arguments",
                 "limit must be 1..50",
             ));
         }
-        let changed = changed_paths(&baseline.path_hashes, &self.stored.path_hashes);
+        let mut changed = changed_paths(&baseline.path_hashes, &self.stored.path_hashes);
         let config = RuntimeConfig::default();
         let mut partial_reason: Option<String> = baseline.partial_reason.clone();
         let mut gaps = BTreeSet::<(String, String)>::new();
         // The graph only hashes registered language packs. Git may report edits
         // to other first-party sources (for example C++ or Swift) that would
         // otherwise disappear from a change-risk report without a warning.
-        let status = git_bytes(
-            root,
-            &[
-                "-c",
-                "core.untrackedCache=true",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "-z",
-                "--untracked-files=normal",
-                "--no-renames",
-                "--",
-            ],
-        )?;
-        let (revision, mut worktree_paths) = refresh_status(&status)?;
+        let status;
+        let (revision, mut worktree_paths) = if let Some(paths) = refreshed {
+            status = Vec::new();
+            (self.base_snapshot.repo_revision.clone(), paths.clone())
+        } else {
+            status = self.worktree_status(root)?;
+            refresh_status(&status)?
+        };
         if revision != self.base_snapshot.repo_revision {
             return Err(RuntimeError::new(
                 "revision_changed",
@@ -221,6 +348,18 @@ impl Runtime {
                     .map(|path| String::from_utf8_lossy(path).into_owned()),
             );
         }
+        // Hash deltas also contain ignored resolution inputs and synthetic
+        // blockers. Only Git can establish membership in the selected diff.
+        changed.retain(|path| {
+            worktree_paths.contains(path)
+                // Preserve stale-source diagnostics if an edit was reverted
+                // on disk between refresh and proof verification.
+                || (baseline.revision() == self.base_snapshot.repo_revision
+                    && self.untracked_scan_cache.as_ref().is_some_and(|s| s.expanded.contains(path)))
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| worktree_paths.contains(&path[..=i]))
+        });
         let unindexed_changed_paths: Vec<_> = worktree_paths
             .difference(&changed)
             .filter(|path| {
@@ -235,8 +374,54 @@ impl Runtime {
         if !unindexed_changed_paths.is_empty() && partial_reason.is_none() {
             partial_reason = Some("UNINDEXED_CHANGED_PATH".to_owned());
         }
-        let budget_exceeded = self.stored.documents.len() > config.max_documents
-            || self.stored.arcs.len() > config.max_edges;
+        // Impact consumers come from live incoming edges. Only removed
+        // definitions need historical callers and their retained call sites.
+        let focused = runs.is_none();
+        let mut paths = changed.clone();
+        let mut selected = Vec::new();
+        if focused {
+            for old in baseline.definitions(&changed) {
+                if !scan_helpers::matching_symbols(&self.stored, &old.symbol, Some(&old.path))
+                    .is_empty()
+                {
+                    continue;
+                }
+                for &i in baseline.incoming.get(&old.id).into_iter().flatten() {
+                    let edge = &baseline.edges[i];
+                    if let Some(caller) = baseline.symbols.get(&edge.source) {
+                        paths.insert(caller.path.clone());
+                        selected.push(edge);
+                    }
+                }
+            }
+        }
+        let docs: Vec<_> = if focused {
+            paths
+                .iter()
+                .flat_map(|p| scan_helpers::path_documents(&self.stored, p))
+                .take(config.max_documents + 1)
+                .collect()
+        } else {
+            risk_documents(&self.stored.documents, config.max_documents).collect()
+        };
+        let scope = impact::call_scope();
+        let mut query = scan_helpers::ScopedQuery::for_task(&self.stored, &scope, path_in_scope);
+        let live_arcs = if focused {
+            docs.iter()
+                .filter(|d| !selected.is_empty() && d.provenance == "SYNTAX")
+                .flat_map(|d| query.outgoing_arcs(&self.stored, d.node_id))
+                .filter(|e| e.kind == RelationKind::Calls)
+                .take(config.max_edges + 1)
+                .collect()
+        } else {
+            definitive_stored_arcs(&self.stored, &all_scope())
+        };
+        let budget_exceeded = if focused {
+            docs.len() > config.max_documents || live_arcs.len() > config.max_edges
+        } else {
+            self.stored.documents.len() > config.max_documents
+                || self.stored.arcs.len() > config.max_edges
+        };
         let mut partial = baseline.partial || budget_exceeded;
         if budget_exceeded {
             partial_reason = Some("SCAN_BUDGET_EXCEEDED".to_owned());
@@ -251,20 +436,20 @@ impl Runtime {
             }
             gaps.insert((".".to_owned(), "NO_COMMITTED_BASELINE".to_owned()));
         }
-        if baseline.coverage.traversal_truncated || self.stored.coverage.traversal_truncated {
+        if baseline.traversal_truncated || self.stored.coverage.traversal_truncated {
             partial = true;
             if partial_reason.is_none() {
                 partial_reason = Some("INDEX_TRAVERSAL_TRUNCATED".to_owned());
             }
             gaps.insert((".".to_owned(), "INDEX_TRAVERSAL_TRUNCATED".to_owned()));
         }
-        let baseline_gap_index = CoverageGapIndex::new(&baseline.coverage);
+        let baseline_gap_index = &baseline.coverage;
         let current_gap_index = CoverageGapIndex::new(&self.stored.coverage);
         let mut current = BTreeMap::<(&str, &str), Vec<&StoredDocument>>::new();
         let mut current_by_id = BTreeMap::<u64, Vec<&StoredDocument>>::new();
         let mut names = BTreeSet::new();
         let mut calls = BTreeMap::<(&str, &str), Vec<&StoredDocument>>::new();
-        for d in self.stored.documents.iter().take(config.max_documents) {
+        for d in docs.into_iter().take(config.max_documents) {
             if d.provenance == "SYNTAX" {
                 current
                     .entry((&d.path, &d.qualified_name))
@@ -280,7 +465,6 @@ impl Runtime {
                     .push(d);
             }
         }
-        let live_arcs = definitive_stored_arcs(&self.stored, &all_scope());
         // Keep one actual proof per live pair; do not reuse a baseline callsite
         // whose byte span or source hash may no longer describe the working tree.
         let live_pairs: BTreeMap<_, _> = live_arcs
@@ -322,7 +506,12 @@ impl Runtime {
         };
         let global_incomplete = partial || !gaps.is_empty();
         let mut inspected = 0;
-        for edge in &baseline.edges {
+        let edges = if focused {
+            selected
+        } else {
+            baseline.edges.iter().collect()
+        };
+        for edge in edges {
             let (Some(caller), Some(target)) = (
                 baseline.symbols.get(&edge.source),
                 baseline.symbols.get(&edge.target),
@@ -344,7 +533,7 @@ impl Runtime {
             let mut material_gap = false;
             let mut relation_gap = false;
             for path in [&caller.path, &target.path] {
-                for gap_index in [&baseline_gap_index, &current_gap_index] {
+                for gap_index in [baseline_gap_index, &current_gap_index] {
                     for reason in gap_index.reasons(path) {
                         gaps.insert((path.clone(), reason.to_owned()));
                         relation_gap = true;
@@ -418,6 +607,9 @@ impl Runtime {
                 || relation_gap
                 || body_hash(now_caller) != caller.body_hash
                 || names.contains(target.symbol.as_str())
+                || (focused
+                    && !scan_helpers::matching_symbols(&self.stored, &target.symbol, None)
+                        .is_empty())
             {
                 continue;
             }
@@ -469,6 +661,38 @@ impl Runtime {
             }
             gaps.insert((".".to_owned(), "RESULT_LIMIT".to_owned()));
         }
+        let Some(runs) = runs else {
+            let mut result = impact::summarize(
+                &self.stored,
+                baseline,
+                &changed,
+                &current,
+                &findings,
+                &mut impact::LiveReview {
+                    evidence: &mut evidence,
+                    gaps: &mut gaps,
+                    coverage: &current_gap_index,
+                    budget_exceeded,
+                },
+                limit,
+            );
+            let truncated = result["truncated"] == true
+                || changed.len() > limit
+                || unindexed_changed_paths.len() > limit
+                || gaps.len() > limit;
+            let incomplete =
+                partial || !gaps.is_empty() || truncated || result["ambiguous_symbols"] == true;
+            result.as_object_mut().unwrap().extend(json!({
+                "snapshot":self.snapshot(),"base_revision":baseline.revision(),
+                "changed_paths":changed.iter().take(limit).collect::<Vec<_>>(),"changed_path_count":changed.len(),
+                "unindexed_changed_paths":unindexed_changed_paths.iter().take(limit).collect::<Vec<_>>(),
+                "unindexed_changed_path_count":unindexed_changed_paths.len(),
+                "coverage_gaps":gaps.iter().take(limit).map(|(path,code)|json!({"path":path,"code":code})).collect::<Vec<_>>(),
+                "partial":incomplete,"partial_reason":partial_reason,
+                "truncated":truncated || gaps.contains(&(".".to_owned(),"RESULT_LIMIT".to_owned()))
+            }).as_object().unwrap().clone());
+            return Ok(result);
+        };
         let mut verification_plan = review::build(
             &self.stored,
             &impacts,

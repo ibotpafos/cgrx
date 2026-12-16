@@ -1,6 +1,7 @@
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, Symbol,
-    UnresolvedKind, evidence_span, normalize_extraction, symbol, text, unresolved, walk_with,
+    UnresolvedKind, evidence_span, normalize_extraction, symbol, text, unresolved, visit,
+    walk_with,
 };
 use std::collections::BTreeSet;
 use tree_sitter::{Language, Node, Parser};
@@ -69,7 +70,7 @@ impl CContext {
         visit(root, &mut |node| {
             if node.kind() == "function_definition"
                 && let Some(declarator) = node.child_by_field_name("declarator")
-                && let Some(name) = declarator.child_by_field_name("declarator")
+                && let Some(name) = function_name(declarator)
             {
                 context.declared_functions.insert(text(name, source));
             }
@@ -78,11 +79,22 @@ impl CContext {
     }
 }
 
+/// Peel declarator wrappers (pointer, parenthesized via declarator field)
+/// until the identifier naming the function, e.g. `char *make(void)`.
+fn function_name(mut declarator: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        if declarator.kind() == "identifier" {
+            return Some(declarator);
+        }
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+}
+
 fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context: &CContext) {
     match node.kind() {
         "function_definition" => {
             if let Some(declarator) = node.child_by_field_name("declarator")
-                && let Some(name) = declarator.child_by_field_name("declarator")
+                && let Some(name) = function_name(declarator)
             {
                 extraction.symbols.push(Symbol {
                     name: text(name, source),
@@ -131,14 +143,6 @@ fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context:
             }
         }
         _ => {}
-    }
-}
-
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
     }
 }
 

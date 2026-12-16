@@ -214,8 +214,12 @@ impl DeltaOverlay {
         new_hash: Hash32,
         extraction: Extraction,
     ) -> Result<(), PathError> {
-        self.delete(old_path, old_hash)?;
-        self.apply(new_path, old_hash, new_hash, extraction)
+        // Validate both paths before mutating: a rejected rename must not
+        // leave the old path deleted in the overlay.
+        let old_path = normalize(old_path)?;
+        let new_path = normalize(new_path)?;
+        self.delete(Path::new(&old_path), old_hash)?;
+        self.apply(Path::new(&new_path), old_hash, new_hash, extraction)
     }
 
     pub fn assert_fresh(&self, paths: &[(&Path, Hash32)]) -> Result<(), FreshnessError> {

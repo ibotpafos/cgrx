@@ -25,7 +25,6 @@ explicitly on each request. No embedding service, hosted index or API key.
 - Deterministic change missions that group impacts, order conflicting work and
   expose safe parallel batches to coding agents without a model.
 - Snapshot-bound similar functions with call evidence and coverage.
-- Local evidence graph explorer with current, changed and refactor-future views.
 - Snapshot-bound architecture projection with packages, proven boundaries,
   hotspots, package cycles and deterministic weighted communities.
 - Incremental working-tree refresh, isolated repo identities and writer locks.
@@ -74,7 +73,7 @@ roadmap. The four phases toward competitive parity are:
 ## Install with one command
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.28/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ibotpafos/cgrx/v0.1.0-alpha.29/install.sh | sh
 ~~~
 
 Installs to `$HOME/.local/bin/cgrx`, without sudo. Apple Silicon macOS downloads
@@ -107,7 +106,7 @@ Native Windows is not supported.
 ~~~sh
 git clone https://github.com/ibotpafos/cgrx.git
 cd cgrx
-git checkout v0.1.0-alpha.28
+git checkout v0.1.0-alpha.29
 cargo install --locked --path crates/cgrx-cli
 ~~~
 
@@ -133,6 +132,34 @@ include the absolute Git worktree root in **repo**. Example status arguments:
 ~~~
 
 CGRX writes its managed index under Git metadata, not into source files.
+For Git indexes between 64 KiB and 64 MiB, repeated checks can reuse Git's
+untracked-directory cache in a temporary private index. Each refresh runs
+`git status` and checks the original index for changes. The copy is local to
+one runtime and is removed when it closes normally. The normal read-only
+check remains available for alternate Git environments, split indexes,
+worktrees with `.gitmodules` and unavailable temporary storage. No Git
+configuration changes are needed.
+On repeated checks CGRX reuses the expanded TypeScript import paths for
+up to 131,072 candidates with at most 16 MiB of path text. It checks files,
+parent directories and configuration again on disk. An unchanged directory
+can confirm several missing names at once. For files used only to resolve
+imports, matching file identity, size, timestamps and indexed hash avoid
+repeated reads. A newly created
+ignored module can affect resolution without becoming a searchable source
+until Git reports it as tracked or untracked.
+
+The first graph edit after opening an index rebuilds native relations.
+On later edits to existing TypeScript and TSX files, CGRX replaces text
+and source hashes in place when extracted bindings, spans and graph metadata
+match. Structural edits recompute relations for changed sources, direct
+importers, re-export chains, possible name matches and non-TypeScript
+sources with global lookup. CGRX reuses reverse imports, alias mappings
+and path spelling checks while the module paths, configuration and file
+inventory remain valid. It checks export identities again and rebuilds
+the query indexes.
+New or deleted sources, changes to resolution inputs, parser errors and
+ambient module changes use the full rebuild. No MCP setting is required.
+
 Managed MCP serving also supports Git repositories before their first commit:
 an explicit `unborn` revision represents an empty committed baseline while the
 graph reads current worktree files. Risk scans report `NO_COMMITTED_BASELINE`
@@ -144,6 +171,155 @@ deferring additional directories until a slot is free. Exhausting the budget
 remains an explicit coverage gap; the bounded prefix follows filesystem order.
 See [installation](docs/installation.md) for OpenCode, binary installation,
 updates, uninstalling and troubleshooting.
+
+For examples from the current project, call `find_implementation_examples`
+with `{"task":"buildPreviewUrl"}` or a short description of the behavior.
+An exact function name selects an anchor. Use `paths` to disambiguate it
+and restrict results. The tool compares up to 48 candidates with the same
+extension using normalized token sequences, names and shared callees.
+It returns up to three other implementations under `definitions`, with
+source, ranking evidence in `basis`, callers, dependencies and test hints.
+Descriptions use task search. The usual task budget and memory options apply.
+Test files are excluded from implementation results.
+
+To review local changes call `review_change` with `{}` or
+`{"base":"HEAD~1","limit":10}`. The default base is HEAD and the default
+section limit is 20 (1–50). In multi-repository mode include `repo` in
+both calls. The review lists affected consumers and tests, retained calls
+to removed targets, declaration changes, matching normalized bodies and
+reciprocal calls between functions in different files. These are review
+candidates. A reciprocal call can predate the change. A missing test hint
+does not prove missing coverage. For up to three files without graph or
+filename hints, review also looks for literal paths in tracked test files.
+Check `partial`, `coverage_gaps` and `truncated` before drawing conclusions.
+Neither tool edits code or runs tests.
+
+Call `generate_test_plan` with the same arguments as `review_change`.
+It suggests regression cases for changed definitions and callers,
+including boundary inputs inferred from source patterns. Check `tests`
+for related files and `needs_test_search` for paths lacking test hints.
+The `status` field describes the check preview. Without `CGRX_VALIDATION`
+it reads `unconfigured` and cases are still available. Inspect `partial`
+and `truncated` before relying on the list. No commands from the validation
+configuration run, and the tool rejects `run`.
+
+For read-only editing context in standard or full MCP, call
+`prepare_edit_bundle` with `{"task":"refreshSession"}`. Optional `paths`
+restrict graph results. Each verified definition includes a one-based line,
+the file's BLAKE3 digest and a half-open UTF-8 byte range matching the
+returned source. Recheck the digest before patching. A partial definition
+only covers the displayed prefix. Skip unverified ranges. Declarations and
+nearby examples are file-local hints, not resolved dependencies.
+
+For a compiler error or stack trace, call `diagnose_failure` with
+`{"log":"src/session.ts(14,3): error TS2322"}`. Supply sanitized logs up to
+65,536 characters. The first indexed location in `path:line` or
+`path(line,column)` format anchors the search. Use repository-relative or
+absolute paths without spaces. A hint is a hypothesis. A changed file
+does not establish causality. An unresolved location returns no definitions.
+Only the selected symbol is used for project memory lookup.
+
+Call `prepare_fix` with the same sanitized log to get `fix.options` and
+`fix.verify` for a verified location. Suggestions use diagnostic codes
+and can be generic for unknown errors. Confirm the failure still reproduces
+before editing. When space allows, `fix.history` lists up to three commits
+from the last eight touching the file. A `fix_hint` means the subject
+suggests a fix or revert. Unresolved locations yield no suggested edits.
+
+These three tools take `budget` (512–8000 tokens, default 2000) and
+`include_memory` (default true). Supply `repo` in multi-repository mode.
+
+For an ordered change plan in the standard or full toolset, call
+`prepare_change_plan` with the same arguments as `prepare_task_context`.
+For example, try `{"task":"Handle expired sessions in refreshSession","paths":["src/**","tests/**"]}`.
+In multi-repository mode also supply the absolute worktree root as `repo`.
+Use `include_memory:false` to skip project memory. Paths constrain graph
+evidence only. The default response budget is 2,000 tokens (512–8,000).
+
+Review the ranked `candidates` before editing. Each has a source preview
+and ordered `steps`. Inspect dependencies and compare uses of the same
+callee, then change the candidate only if it matches the task. Review
+callers and selected second-hop callers via the named intermediate symbol.
+`run_test` identifies a graph-linked test. Confirm `inspect_import_hint`
+and `inspect_test_hint` matches before relying on them. A shared import name
+alone does not prove a call. A filename hint can also come from a caller
+or importing module. Add a regression test if coverage is missing.
+No changes or tests are executed. This is a bounded static plan and can
+miss dynamic calls. Narrow the task or supply an identifier for `no_match`.
+If `truncated` is true, use the symbol reference to fetch more source or
+increase the budget for additional steps.
+
+For a first pass on a task, call `prepare_task_context` in the standard or full
+toolset. For example, in multi-repo mode use
+`{"repo":"/absolute/repo","task":"Change parse_header","paths":["src/**","tests/**"]}`.
+Omit `repo` in single-repo mode. Include symbol names for precise matches.
+For prose, use terms from code names and paths. For example, try
+`{"task":"Счётчик непрочитанных уведомлений","include_memory":true}`.
+The code search adds English aliases for a limited set of Russian development
+terms. Project memory receives the original query. Include identifiers for
+unfamiliar vocabulary and add a path for a common name such as `handleGet`.
+
+The first description search builds an in-memory term index for names, paths
+and the first 16 KiB of each definition body. Later queries reuse it until
+the graph changes. Exact symbol lookups skip this step. No reindex command
+or download is needed for term matching.
+
+With the multilingual E5 model already in the [local cache](docs/decision-memory.md),
+descriptions of three or more identifier tokens also use semantic search.
+For example, try `{"task":"Как восстановить доступ, если забыл пароль?"}`.
+Search combines the original term ranking, E5 vocabulary expansion, verified
+graph neighbors and similarity to short summaries of up to 32 initial candidates.
+The first successful E5 task starts a background pass over the project's
+non-test syntax definitions with a parenthesis or arrow in their source.
+While it runs, requests keep using the initial candidates. Once ready, searches
+with more than 32 definitions in scope also rank the ten closest indexed
+matches within `paths`. E5 also matches words in multilingual descriptions
+against up to 2,048 frequent English identifier terms from the project.
+Names matching multiple terms receive a ranking boost. For example, try
+`{"task":"Где рассчитывают расстояние до спутника"}` in a project with
+satellite and distance functions. Narrow the paths or name a symbol to
+disambiguate. Project memory still receives your original description.
+
+`vector_index.phase` reports `idle`, `building`, `ready` or `unavailable`.
+Check `terms` for the project vocabulary size, `ready` and `total` for
+definition counts, `computed` for new unique function
+summaries, `reused` for definitions served from the previous cache and
+`elapsed_ms` for the duration of a completed pass. A graph change drops old
+node bindings and schedules a fresh pass. Equal summaries share one vector
+even when line numbers change. Summaries use the symbol, filename and selected
+words from the first 480 characters of code. Later edits outside that summary
+can leave the vector unchanged.
+
+After a completed pass, CGRX saves up to 150,000 distinct summaries and terms as
+hashes and E5 vectors in `function-vectors-v1.bin` under the repository's
+state directory (normally `.git/cgrx/managed`). Treat this file as private
+project data. It contains no source text or queries. On restart the first
+E5 task rebuilds node bindings from the current graph and reuses matching
+vectors. Check `vector_index.persisted` after the pass to see whether the
+cache was saved or restored. A changed model revision, invalid checksum or
+missing file triggers fresh inference. With a read-only directory or above
+the size limit, search still works in memory. A cold build can take minutes.
+To discard the cache, stop the server and delete that file.
+
+The `semantic` field reports `exact` for direct identifier matches, `e5` for
+hybrid ranking, `lexical` for term-only search and `unavailable` when inference
+fails and term results are retained. In addition to the function index,
+the graph caches up to 1,024 query and candidate vectors in memory.
+Use `CGRX_MEMORY_EMBEDDINGS=off` to disable E5 for both code and memory.
+`include_memory:false` skips project notes while keeping local code search.
+Optional `paths` restrict graph results (up to 32 patterns). Leave them out
+to include callers and tests anywhere in the repository.
+
+One graph refresh provides up to three definitions with source, direct callers,
+dependencies and linked tests. A row's `definition` indexes `definitions` from
+zero. Incoming links include a code excerpt when available. `test_hints` are
+heuristics based on symbols or matching test filenames. File-only hints
+have a path and definition index. No tests are run. In parallel the server recalls up to three
+project memories, independent of path filters. Set `include_memory:false` to skip
+recall. If recall fails, `memory_status` is `unavailable` and code still returns.
+The context payload defaults to 2,000 tokens (`budget` range 512–8,000)
+including routing metadata. Look for `truncated` and individual `partial` flags
+and use `get_code_snippet` for more source.
 
 The MCP server defaults to `token-efficient`, which returns the compact result
 as both text and `structuredContent` for client compatibility. Use
@@ -289,56 +465,6 @@ the graph snapshot, so replacing compiler evidence invalidates old handles.
 Regenerate it after source or build-setting changes. CGRX never runs a compiler
 as a side effect of a graph query; the portable parser remains available.
 
-## Explore the graph locally
-
-Start the read-only explorer for any Git worktree:
-
-~~~sh
-cgrx visualize --repo /absolute/path/to/repository
-~~~
-
-CGRX selects an available loopback port and opens the browser. Use `--port
-4317` for a fixed port or `--no-open` to print the URL without opening it. The
-server binds only to `127.0.0.1`, gives the browser a random process-local
-capability, accepts only GET and HEAD, and never sends graph or source data to
-an external service.
-
-The **Projects** panel lists local Git repositories next to the launch repository.
-Use `cgrx visualize --repo /path/to/repo --projects-dir /path/to/projects` to choose
-another projects directory; repeat `--projects-dir` for multiple locations.
-Discovery checks only immediate children, skips hidden directories and does not
-index other projects until selected. Search the list by name or path. **New**
-means no managed index exists yet; the first selection builds it. The selected
-project is stored in the page URL, so refresh/back navigation preserve it. Every
-API request, including source and runtime evidence, selects the same
-project explicitly. Up to four project runtimes are cached; switching back reloads
-an evicted index. Refresh the project list to discover newly added repositories.
-
-The default `Project map` shows indexed symbols and their proven call / implementation
-relationships in a React 2D code atlas with a full-screen canvas,
-soft community regions and collision-aware labels, adapted from
-[Clew](https://github.com/miuuyy/Clew). The dock switches between the project map, focused graph, architecture and change missions. Search and evidence open in floating panels. Drag to pan, scroll to zoom around the pointer, and drag nodes to arrange
-them for the current view. Click a symbol to inspect its source and double-click to open its focused graph.
-The **Symbols / Files / Packages** selector changes granularity; file views retain
-internal calls as loops and aggregate calls between files. Package mode remains
-available as an architectural summary. Graph scope accepts path globs, for example
-`crates/cgrx-core/**`. The overview loads up to 5,000 symbols and 30,000 relationships,
-shows truncation explicitly, and preserves disconnected indexed symbols. Reset restores
-the layout. Source snapshot changes discard manual positions.
-
-Press `/` to search, `?` for controls and Escape to close evidence
-or help. The 2D graph supports Tab/Enter navigation. Partial coverage stays visible
-in the status strip; an edge's inspector retains its original proof metadata.
-See [adaptation notes](docs/research/clew-explorer.md) and the retained MIT notice.
-
-The focused graph keeps candidate tests below the selected symbol. Proven edges, known coverage gaps, observed calls and not-run tests have separate colors, line patterns and text marks.
-Search and the evidence inspector remain available without pointer-only
-interaction.
-
-Open **Architecture** in the dock to inspect package links and their source
-evidence. Select a package to see its file, symbol and coupling counts. Use
-`get_architecture` for paginated cycles, hotspots, communities and coverage.
-
 ## Add observed runtime calls
 
 CGRX can fuse revision-pinned runtime calls with its static graph. It accepts
@@ -365,6 +491,33 @@ from static arcs and does not change normal static traversal results.
 divergence and caller blast radius. Every row includes the formula inputs,
 signals, `refactor_priority`, and `next_action`; it uses no LLM, prompt,
 embedding model, model weights, or external AI API.
+
+`analyze_change_impact` in standard and full MCP compares your current tree
+with HEAD after edits. Pass `{"base":"HEAD~1","limit":10}` to include the last
+commit. The default limit is 20 per section (1–50). The analysis follows
+direct incoming calls to modified and added definitions in the live graph,
+including callers introduced in the same diff. For deleted definitions it
+checks historical callers against current source. Large unrelated files
+do not consume the local scan budget. Baseline storage, source verification
+and output limits still apply. Start with retained calls to removed definitions,
+then inspect changed definitions and consumers with `file_changed: false`.
+`review_contract` flags removals and changed declaration prefixes before
+the first opening brace. Null means no comparison was available. This
+heuristic cannot prove compatibility. Import names and test filenames are
+hints. A sibling such as `auth.boundary.test.ts` can match `auth.ts`.
+Ambiguous names suppress import hints. Check `partial`, coverage gaps
+and truncation before drawing conclusions.
+The tool leaves files untouched and suggests tests without executing them.
+
+On a running MCP server, `analyze_change_impact`, `review_change`,
+`generate_test_plan` and `validate_change` share one in-memory HEAD impact
+report per worktree. Each request refreshes Git and source state. A changed
+path set or graph rebuild invalidates the report. Historical bases, truncated
+reports, unindexed changes and verification failures bypass reuse. A different
+limit can reuse the report if every section fits. Dynamic dispatch gaps remain
+visible. `analysis_cache_hit` describes only this shared analysis. Review
+findings, test cases and check selection are computed again. Reusing test
+results still requires the separate incremental validation option.
 
 `scan_risks` turns the current working-tree diff into snapshot-bound Change
 Missions. Calls into the same changed target are grouped, independent path sets
@@ -396,32 +549,8 @@ cycle indexes. Use the matching architecture snapshot to inspect the evidence.
 See the
 [repository gate benchmark](docs/benchmarks/repository-quality-gates-2026-09-07.md).
 
-The explorer's **Changes** mode renders that same plan as an execution DAG.
-Columns are sequential groups, cards within a column can run in parallel, and
-each card exposes its paths, evidence indexes, candidate tests, dependencies
-and coverage blockers. **Copy agent handoff** copies the canonical
-`cgrx.agent.change-missions.v1` object returned by `scan_risks`; the UI does
-not reconstruct or reinterpret the task plan.
-
-The evidence switch independently selects **Static**, **Runtime**, or
-**Combined** traversal. Runtime edges are dashed, their logarithmic width is
-bounded by observed call count, and their opacity decays with age but never
-below 0.35. The Runtime intelligence list ranks hot paths, divergence and blast
-radius with the same `runtime_priority_v1` formula exposed to CLI agents. Copy
-runtime agent context exports the pinned snapshot, visible observed edges,
-filters, unresolved/ambiguous counts and deterministic insights; the handoff
-sets `llm_used=false` and requires snapshot revalidation before edits.
-
-- **Project map** shows repository relationships at symbol, file or package level.
-- **Current** focuses on the selected symbol and its relationship evidence.
-- **Architecture** aggregates the same proven relationships into packages and
-  exposes fan-in, fan-out, file and symbol counts in the inspector.
-- **Changes** renders the current Change Missions execution DAG.
-
-Open **Search and explore → Similar functions** to see pairs ranked by similarity. Select a
-pair to open the first function's focused evidence graph. Use
-`suggest_refactors` from the full MCP toolset to inspect both functions'
-shared callees, incoming links, coverage gaps and available runtime observations.
+Use `suggest_refactors` from the full MCP toolset to inspect similar-function
+pairs: shared callees, incoming links, coverage gaps and available runtime observations.
 Use `list_quality_candidates` with `kind: "duplicate"` to find existing
 reviews. Update a finding with `update_quality_candidate_status`.
 
@@ -440,9 +569,19 @@ Use [GitHub search](docs/github-examples.md) to find public implementations.
 | get_architecture | Paginated packages, proven call, implementation, local-import and static-reference boundaries, hotspots, cycles and weighted semantic communities |
 | trace_path | Caller/callee traversal |
 | find_usages | Proven direct or transitive incoming call/implementation sites |
-| get_code_snippet | Exact source definition |
+| get_code_snippet | Read one definition or a batch, or preview a multi-file patch |
 | check_index_coverage | Recorded gaps for paths/scopes |
 | orient | Budgeted task context |
+| prepare_task_context | Definitions, callers, dependencies, tests and project memory in one call |
+| prepare_change_plan | Ranked change candidates and ordered review, edit and test steps |
+| prepare_edit_bundle | Verified source ranges, declarations, callers and tests |
+| diagnose_failure | Map sanitized log locations to source, local changes and related symbols |
+| find_implementation_examples | Rank reusable implementations, show code and related tests |
+| review_change | Review diff candidates, consumers and test hints |
+| generate_test_plan | Suggest regression cases and preview configured checks |
+| prepare_fix | Suggest possible fixes and verification steps for a located failure |
+| analyze_change_impact | Changed definitions, consumer review, retained calls and test suggestions |
+| validate_change | [Preview or run local tests, lint and type checks](#validate-a-change) |
 | expand | Follow-up context using a returned handle |
 | memory_record | Persist a sourced fact, episode, procedure or task checkpoint |
 | memory_record_batch | Record 1–16 independent notes in one scope with ordered result statuses |
@@ -514,6 +653,30 @@ resolver class. `depth` defaults to 1 and is capped at 4; transitive rows includ
 `hop` and the immediate `via` target so every step remains inspectable. It fails
 on ambiguous symbols unless `path` or `symbol_ref` disambiguates them.
 
+Repeated lexical `search_graph` calls still check the worktree first. Each
+runtime keeps up to eight recent pages in memory, skipping responses larger
+than 64 KiB of JSON. Reuse requires the same graph, query, scope, language,
+body option, offset and limit. AST searches read current source separately.
+
+For several definitions, call `get_code_snippet` with `symbols` instead of
+`symbol`. Multi-repo clients also supply the absolute worktree root in `repo`.
+
+~~~json
+{"symbols":[{"symbol":"parse","path":"src/parser.rs"},{"symbol":"render","path":"src/view.rs"}]}
+~~~
+
+The server refreshes once and returns 1–16 ordered `items` with one shared
+snapshot. A missing or ambiguous definition fails the entire request. Add
+`path` or `symbol_ref` to disambiguate. Split batches over 1 MiB of source.
+
+To preview edits, send the same selectors with the returned file `source_hash`
+and a `replacement` for the entire `source` of each item. The server verifies
+the current file bytes, groups edits in source order and returns one `patch`.
+Review it and run `apply_patch` from the same worktree root. CGRX writes no
+source files. Regenerate the preview if the files change before application.
+Preview requires UTF-8 files with LF endings and a final newline. The server
+rejects overlapping lines, ambiguous source text and oversized patches.
+
 `search_graph` and `get_outline` return an opaque `symbol_ref` for each
 definition. Copy that string into `get_code_snippet`, `trace_path`, or
 `find_usages` alongside `symbol` to select a specific overload or same-name
@@ -577,7 +740,7 @@ gaps. A constructor shares its name with the class, so name-only callers
 traces over an explicit constructor are ambiguous the same way overloaded
 methods are. This
 conservative slice participates in graph traversal, usages, runtime overlays,
-similar-function discovery and the visualizer without an LSP or model runtime.
+similar-function discovery without an LSP or model runtime.
 
 See [the Trace MCP reference comparison](docs/reference-trace-mcp.md) for the
 evidence behind this search slice and the capabilities that remain separate.
@@ -593,6 +756,103 @@ from the measured warm refreshes. It includes p50, p95, maximum, sample count,
 snapshot identity, and whether the warmup or any measured sample observed a
 graph change. It is a tool microbenchmark; compare identical repositories,
 revisions, build profiles, and sample counts.
+
+To measure cold startup with an existing index, launch a fresh server for each
+sample and time from process creation through the first MCP `status` response.
+Use the same worktree and index generation. CGRX checks TypeScript imports
+and references again when opening the index and after worktree changes.
+The filename lookup used to check case conflicts is local to each pass.
+
+For end-to-end measurements, time the MCP `status` request separately.
+Start the server with `CGRX_STATUS_TIMINGS=1` and the full response profile
+to see `refresh_timing.refresh_us` and `refresh_timing.lock_wait_us`.
+The gap count includes all matching entries even when the response shows
+only the first eight.
+
+### Validate a change
+
+Call `validate_change` with `{}` to preview selected files or
+`{"base":"HEAD~1","run":true}` to include the last commit and run checks.
+The default base is HEAD. In multi-repo mode also supply `repo`.
+The server uses the same evidence as `analyze_change_impact` with limit 50.
+Git determines which paths belong to the diff. Ignored TypeScript resolution
+inputs can still invalidate graph evidence without becoming suggested edits.
+
+Execution is opt-in. Set the server environment variable `CGRX_VALIDATION`
+to a JSON object keyed by canonical absolute Git worktree root. For example,
+adapt this configuration to the installed programs and workspace:
+
+```json
+{
+  "/work/example": {
+    "cwd": "clients/web",
+    "tests": ["/usr/bin/node", "--test"],
+    "lint": ["/work/example/node_modules/.bin/eslint"],
+    "typecheck": ["/work/example/node_modules/.bin/tsc", "--noEmit"],
+    "timeout_seconds": 60
+  }
+}
+```
+
+Only enable this for trusted clients and code. Programs and repository
+plugins inherit the server's permissions and environment, can write files
+and access the network, and may expose sensitive output in diagnostics.
+There is no sandbox. MCP callers cannot supply commands. Use absolute
+executables and a working directory inside the worktree. Checks run in
+parallel, so configure independent commands. Omit unused checks. The timeout
+per check defaults to 60 seconds (1–300). On Unix the server targets the
+process group on timeout. On other platforms it stops the direct child.
+
+The server appends existing selected test paths to `tests` and changed JS/TS
+paths to `lint`, relative to `cwd`. The type check receives no extra arguments.
+Empty file selections skip the corresponding check. Each result includes
+status and, for completed commands, timing, exit code and a short diagnostic
+on failure. A passing command only establishes a zero exit code.
+
+For repeated local checks use `{"run":true,"incremental":true}` from the
+first request. The worktree backend remembers the last successful invocation
+of each check until eviction or restart. A hit returns `cached: true` and
+`elapsed_ms: 0`. If every result is reused, `executed` is false. Coverage
+warnings still apply. Requests without `incremental` always run fresh.
+
+By default a changed graph snapshot, base, command, selected file list or
+Git-visible input invalidates reuse. The server hashes staged and unstaged
+working contents plus untracked files. Unsupported inputs such as changed
+symlinks, Git errors or more than 64 MiB of changed data disable reuse.
+Force a fresh run after external changes such as dependencies installed in
+ignored directories, environment changes or updates to external services.
+
+For independent checks the server operator can add
+`"independent_files":{"typecheck":["clients/web/tests/example.test.ts"]}`
+inside the worktree configuration. Use exact repository-relative filenames
+only when the check cannot depend on those files, even transitively. Such
+checks use Git-visible content instead of the full graph digest. Files passed
+directly to the command always participate. MCP callers cannot set exclusions.
+
+For isolated TypeScript test commands, set `"graph_tests":true` in the
+worktree's `CGRX_VALIDATION` entry and call `validate_change` with
+`{"run":true,"incremental":true}`. No per-file exclusions are required.
+Use this only when the runner executes the selected tests and their local
+runtime dependencies follow static imports. Keep it off for workspace-wide
+commands, custom loaders, or implicit inputs such as fixtures read from
+arbitrary TypeScript files. Use a fresh run after changing external inputs.
+
+CGRX follows indexed `.ts` sources through relative imports, supported
+tsconfig aliases, side effects and re-exports. Type-only imports do not
+participate. The key includes the selected tests and reachable source
+hashes. Unrelated `.ts` edits under the command directory can reuse the
+test result. Declarations, `*.config.ts`, `*setup.ts`, other file types and
+changes outside that directory still invalidate it. If resolution fails,
+sources disagree with the index, runtime loading is detected, or traversal
+exceeds 256 files or 4 MiB, the usual whole-snapshot key applies. An explicit
+`independent_files.tests` takes precedence. Lint and type checking keep
+their existing scope because they can inspect files outside the test graph.
+
+Without a matching configuration the result is `unconfigured`. A changed
+graph snapshot during execution produces `stale`. Nonzero exits produce
+`failed`. Partial coverage, skipped checks, timeouts or launch errors prevent
+an overall `passed` verdict. Inspect individual checks even when the result
+is `inconclusive`.
 
 ## Maturity and privacy
 
@@ -642,8 +902,8 @@ membership are rechecked on refresh. A package-manager link may point to the
 verified workspace config package. Competing installed copies, links to a
 different package, ambiguity, local shadowing and reassignment remain unresolved.
 This is not a full TypeScript compiler resolver: JSONC, overlapping mappings,
-fallback arrays, unsupported compiler options and committed-HEAD-only inherited
-aliases can remain unresolved. Extraction revision 21 requires rebuilding older indexes;
+fallback arrays, unsupported compiler options and inherited aliases outside the
+committed tree can remain unresolved. Extraction revision 21 requires rebuilding older indexes;
 managed startup recognizes revision-18 config records and requests reindexing.
 
 External dependencies, reexports, custom module paths, macros and dynamic
@@ -669,9 +929,6 @@ cgrx usage-report --log ./cgrx-usage.jsonl --json
 
 ~~~sh
 cargo fmt --all -- --check
-npm ci
-npm run typecheck:web
-npm test
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked --release -p cgrx-cli
@@ -679,19 +936,8 @@ python3 scripts/smoke_mcp.py target/release/cgrx
 python3 scripts/eval_relationships.py target/release/cgrx
 python3 scripts/eval_change_missions.py target/release/cgrx
 python3 scripts/eval_refactors.py target/release/cgrx
-python3 scripts/benchmark_architecture.py --help
 ./target/release/cgrx bench orient --root . --samples 20 --task Runtime --budget 800 --scope 'crates/**' --json
 ~~~
-
-For local web-layout performance triage, install Fast Anything separately and
-run `npm run profile:layout` after `npm ci`. The default input is a synthetic
-repository graph; pass a local graph JSON with
-`npm run profile:layout -- /path/to/graph.json` to investigate a particular
-shape. The command runs only `scan` and prints ranked candidates; its local
-`.fast/` artifacts are ignored. Treat candidates as hypotheses until layout
-checks and a repeatable before/after benchmark confirm a gain. It does not
-launch an agent, generate a port or apply changes. For the native Rust runtime,
-use CGRX's own benchmarks below, not the Node profiling wrapper.
 
 `bench orient` separates cold runtime open, working-tree refresh, full warm
 orientation, one-time preparation, and prepared repacking. This makes the cost

@@ -5,7 +5,7 @@ pub mod ts_imports;
 
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, UnresolvedKind,
-    evidence_span, has_ancestor, normalize_extraction, symbol, text, unresolved, walk_with,
+    evidence_span, has_ancestor, normalize_extraction, symbol, text, unresolved, visit, walk_with,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Language, Node, Parser};
@@ -87,6 +87,7 @@ impl LanguagePack for TypeScript {
                     && let Some(constructor) = node
                         .child_by_field_name("constructor")
                         .filter(|constructor| constructor.kind() == "identifier")
+                    && !constructor_shadowed(node, &text(constructor, source), source)
                     && let Some([target_span]) = classes
                         .get(text(constructor, source).as_str())
                         .map(Vec::as_slice)
@@ -230,6 +231,82 @@ fn class_declaration_spans(root: Node<'_>, source: &[u8]) -> BTreeMap<String, Ve
 /// Span of the nearest enclosing named function-like declaration. The span is
 /// the declaration's name node, matching the SYNTAX document identity used by
 /// runtime arc resolution.
+/// A `new X()` site proves a constructor call only when X is not bound by a
+/// parameter, a prior local declaration, or an import at this point.
+fn constructor_shadowed(node: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let mut cursor = root.walk();
+    for item in root.named_children(&mut cursor) {
+        if item.kind() != "import_statement" {
+            continue;
+        }
+        let mut found = false;
+        visit(item, &mut |n| {
+            if n.kind() == "identifier" && text(n, source) == name {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "source_file" {
+            break;
+        }
+        if let Some(parameters) = parent.child_by_field_name("parameters") {
+            let mut pcursor = parameters.walk();
+            for parameter in parameters.named_children(&mut pcursor) {
+                let binding = parameter
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+                    .or_else(|| (parameter.kind() == "identifier").then_some(parameter));
+                let Some(binding) = binding else { continue };
+                let mut shadowed = false;
+                visit(binding, &mut |n| {
+                    if n.kind() == "identifier" && text(n, source) == name {
+                        shadowed = true;
+                    }
+                });
+                if shadowed {
+                    return true;
+                }
+            }
+        }
+        let mut ccursor = parent.walk();
+        for child in parent.named_children(&mut ccursor) {
+            if !matches!(child.kind(), "lexical_declaration" | "variable_declaration") {
+                continue;
+            }
+            let mut dcursor = child.walk();
+            for declarator in child.named_children(&mut dcursor) {
+                if declarator.kind() != "variable_declarator"
+                    || declarator.start_byte() >= node.start_byte()
+                {
+                    continue;
+                }
+                if let Some(id) = declarator.child_by_field_name("name") {
+                    let mut shadowed = false;
+                    visit(id, &mut |n| {
+                        if n.kind() == "identifier" && text(n, source) == name {
+                            shadowed = true;
+                        }
+                    });
+                    if shadowed {
+                        return true;
+                    }
+                }
+            }
+        }
+        current = parent.parent();
+    }
+    false
+}
+
 fn enclosing_named_function_span(mut node: Node<'_>) -> Option<Span> {
     while let Some(parent) = node.parent() {
         match parent.kind() {
@@ -301,14 +378,6 @@ fn string_literal(node: Node<'_>, source: &[u8]) -> Option<String> {
     (!value.is_empty() && !value.contains(['\\', '?', '#'])).then(|| value.to_owned())
 }
 
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
-    }
-}
-
 // Two file passes: collect lexical environments (including declarations after a
 // call), then classify. Lookup walks scope parents, never the AST/file. Captures
 // Parameter initializers and anonymous captures deliberately receive no lexical
@@ -376,34 +445,39 @@ fn function_boundary(node: Node<'_>) -> bool {
 }
 // Only binding positions: property keys, annotations and default RHS expressions
 // are not bindings. Selector/index assignment bases are not direct writes.
-fn binding_names(node: Node<'_>, source: &[u8], out: &mut Vec<String>) {
-    match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => out.push(text(node, source)),
-        "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                binding_names(left, source, out);
+fn binding_names(root: Node<'_>, source: &[u8], out: &mut Vec<String>) {
+    // Iterative descent (order preserved): patterns can nest arbitrarily deep.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => out.push(text(node, source)),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    stack.push(left);
+                }
             }
-        }
-        "pair_pattern" => {
-            if let Some(value) = node.child_by_field_name("value") {
-                binding_names(value, source, out);
+            "pair_pattern" => {
+                if let Some(value) = node.child_by_field_name("value") {
+                    stack.push(value);
+                }
             }
-        }
-        "required_parameter" | "optional_parameter" => {
-            if let Some(pattern) = node
-                .child_by_field_name("pattern")
-                .or_else(|| node.child_by_field_name("name"))
-            {
-                binding_names(pattern, source, out);
+            "required_parameter" | "optional_parameter" => {
+                if let Some(pattern) = node
+                    .child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name"))
+                {
+                    stack.push(pattern);
+                }
             }
-        }
-        "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                binding_names(child, source, out);
+            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
+                let mut cursor = node.walk();
+                let children: Vec<_> = node.named_children(&mut cursor).collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 impl LexicalContext {
@@ -480,7 +554,21 @@ impl LexicalContext {
             );
         }
     }
-    fn collect(&mut self, node: Node<'_>, source: &[u8], mut scope: usize, unsupported: bool) {
+    fn collect(&mut self, node: Node<'_>, source: &[u8], scope: usize, unsupported: bool) {
+        self.collect_depth(node, source, scope, unsupported, 0);
+    }
+
+    fn collect_depth(
+        &mut self,
+        node: Node<'_>,
+        source: &[u8],
+        mut scope: usize,
+        unsupported: bool,
+        depth: usize,
+    ) {
+        if depth > 512 {
+            return; // unresolved subtree: bindings stay gaps, never overflow
+        }
         if node.kind() == "import_statement" {
             if self.import_proof {
                 return;
@@ -731,11 +819,12 @@ impl LexicalContext {
         };
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            self.collect(
+            self.collect_depth(
                 child,
                 source,
                 scope,
                 unsupported || params == Some(child.id()),
+                depth + 1,
             );
         }
     }

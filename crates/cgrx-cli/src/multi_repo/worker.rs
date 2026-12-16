@@ -3,7 +3,10 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use cgrx_mcp::{ResponseProfile, Server, Toolset};
 use serde_json::Value;
@@ -12,14 +15,21 @@ use crate::{mcp_backend::RuntimeMcpBackend, open_managed_runtime};
 
 pub(crate) const COMMAND: &str = "__repo-runtime";
 const READY: &str = "ready";
+pub(super) const SNAPSHOT: &str = "snapshot";
 const BUSY: &str = "busy";
 const TRIM: &str = "trim";
 const TRIMMED: &str = "trimmed";
 
+/// Generous bound on one worker reply: first indexing of a huge repository
+/// legitimately takes minutes, but an infinite hang must not wedge the
+/// router (and its cross-process permit) forever.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(1800);
+
 pub(super) struct Worker {
     child: Child,
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    receive: mpsc::Receiver<io::Result<String>>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -71,9 +81,30 @@ impl Worker {
             .map_err(|error| error.to_string())?
             .spawn()
             .map_err(|error| error.to_string())?;
+        let stdout = child.stdout.take().expect("piped child output");
+        let (send, receive) = mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut output = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                let result = match output.read_line(&mut line) {
+                    Ok(0) => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "repository worker exited",
+                    )),
+                    Ok(_) => Ok(line),
+                    Err(error) => Err(error),
+                };
+                let exhausted = result.is_err();
+                if send.send(result).is_err() || exhausted {
+                    break;
+                }
+            }
+        });
         let mut worker = Self {
             input: child.stdin.take(),
-            output: BufReader::new(child.stdout.take().expect("piped child output")),
+            receive,
+            reader: Some(reader),
             child,
         };
         let ready = worker.read_line().map_err(|error| error.to_string())?;
@@ -123,21 +154,43 @@ impl Worker {
     }
 
     fn read_line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        if self.output.read_line(&mut line)? == 0 {
-            return Err(io::Error::new(
+        match self.receive.recv_timeout(RESPONSE_DEADLINE) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Kill now: a late reply would desync every later dispatch.
+                let _ = self.child.kill();
+                Err(io::Error::other("repository worker did not respond"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "repository worker exited",
-            ));
+            )),
         }
-        Ok(line)
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         drop(self.input.take());
-        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+        let (_, replacement) = mpsc::sync_channel(1);
+        drop(std::mem::replace(&mut self.receive, replacement));
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -190,15 +243,10 @@ fn read_hint(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn serve(args: &[String]) -> Result<(), String> {
-    if let [root, state, toolset, profile, mode] = args
+    if let [root, state, _, _, mode] = args
         && mode == "memory-snapshot"
     {
-        return serve_snapshot(
-            Path::new(root),
-            Path::new(state),
-            toolset.parse()?,
-            profile.parse()?,
-        );
+        return serve_snapshot(Path::new(root), Path::new(state));
     }
     let [root, state, toolset, profile] = args else {
         return Err("invalid repository worker arguments".to_owned());
@@ -237,7 +285,10 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     let input = super::read_stdio_frames();
     loop {
         let line = match super::recv_stdio_frame(&input, server.maintenance_wait()) {
-            Ok(line) => line?,
+            Ok(Ok(line)) => line,
+            // The router only sends well-formed frames itself; a junk frame
+            // here is skipped so one bad write cannot kill the worker.
+            Ok(Err(_)) => continue,
             Err(RecvTimeoutError::Timeout) => {
                 server.maintain();
                 continue;
@@ -259,12 +310,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn serve_snapshot(
-    root: &Path,
-    state: &Path,
-    toolset: Toolset,
-    profile: ResponseProfile,
-) -> Result<(), String> {
+fn serve_snapshot(root: &Path, state: &Path) -> Result<(), String> {
     let mut snapshots = cgrx_cli::MemorySnapshotReader::open(state).map_err(|e| e.to_string())?;
     let mut stdout = io::stdout().lock();
     let mut send = |line: &str| {
@@ -276,23 +322,12 @@ fn serve_snapshot(
     crate::resources::relieve();
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
-        let frame: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if frame["method"] != "tools/call"
-            || frame["params"]["name"] != "memory_recall"
-            || !frame["params"]["arguments"]
-                .as_object()
-                .is_some_and(super::exact_task_recall)
-        {
-            return Err("snapshot mode only serves exact task recall".to_owned());
+        if line != SNAPSHOT {
+            return Err("expected snapshot request".to_owned());
         }
-        // Errors in this read-only mode fall back to the normal managed path,
-        // including automatic reindex on a moved HEAD, with its normal errors.
         let snapshot = snapshots.refresh(root).map_err(|e| e.to_string())?;
-        let mut server = Server::new(snapshot)
-            .with_toolset(toolset)
-            .with_response_profile(profile);
-        server.attach_memory_store(root);
-        send(&format!("0\t{}", server.dispatch_line(&line)))?;
+        let encoded = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
+        send(&format!("0\t{encoded}"))?;
     }
     Ok(())
 }

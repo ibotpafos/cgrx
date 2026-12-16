@@ -121,6 +121,13 @@ impl OrientArguments {
                 "budget must be greater than zero",
             ));
         }
+        if budget > 16_000 {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "budget must not exceed 16000",
+            ));
+        }
         Ok(budget)
     }
 }
@@ -293,8 +300,22 @@ const fn default_refactor_score() -> u16 {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct GetCodeSnippetArguments {
+    #[serde(rename = "repo")]
+    pub(super) _repo: Option<String>,
+    pub(super) symbol: Option<String>,
+    pub(super) symbol_ref: Option<String>,
+    pub(super) path: Option<String>,
+    pub(super) symbols: Option<Vec<SnippetItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SnippetItem {
     pub(super) symbol: String,
+    pub(super) source_hash: Option<Hash32>,
+    pub(super) replacement: Option<String>,
     #[serde(default)]
     pub(super) symbol_ref: Option<String>,
     #[serde(default)]

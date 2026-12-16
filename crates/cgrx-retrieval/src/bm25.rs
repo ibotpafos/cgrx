@@ -1,6 +1,8 @@
 use crate::fusion::LaneHit;
 use crate::graph::RetrievalDocument;
-use crate::identifier::{identifier_tokens, visit_identifier_tokens};
+use crate::identifier::{
+    identifier_tokens, visit_identifier_tokens, visit_identifier_tokens_capped,
+};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -147,24 +149,27 @@ fn prepare_document<D: RetrievalDocument>(
     };
     let mut oversized = false;
     for value in [document.qualified_name(), document.path(), document.text()] {
-        visit_identifier_tokens(value, token_buffer, |token| {
-            if oversized {
-                return;
-            }
-            prepared.length = prepared.length.saturating_add(1);
-            if let Some(frequency) = prepared.frequencies.get_mut(token) {
-                *frequency = frequency.saturating_add(1);
-            } else {
-                let cost = TERM_OVERHEAD.saturating_add(token.len());
-                if cost > max_bytes.saturating_sub(prepared.estimated_bytes) {
-                    oversized = true;
+        // Cap the shared token buffer at the document budget: an over-budget
+        // token must reject the document without being buffered whole first.
+        let token_too_large =
+            visit_identifier_tokens_capped(value, token_buffer, max_bytes, |token| {
+                if oversized {
                     return;
                 }
-                prepared.estimated_bytes += cost;
-                prepared.frequencies.insert(token.to_owned(), 1);
-            }
-        });
-        if oversized {
+                prepared.length = prepared.length.saturating_add(1);
+                if let Some(frequency) = prepared.frequencies.get_mut(token) {
+                    *frequency = frequency.saturating_add(1);
+                } else {
+                    let cost = TERM_OVERHEAD.saturating_add(token.len());
+                    if cost > max_bytes.saturating_sub(prepared.estimated_bytes) {
+                        oversized = true;
+                        return;
+                    }
+                    prepared.estimated_bytes += cost;
+                    prepared.frequencies.insert(token.to_owned(), 1);
+                }
+            });
+        if oversized || token_too_large {
             return None;
         }
     }

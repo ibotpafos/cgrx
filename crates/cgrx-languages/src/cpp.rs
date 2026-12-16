@@ -1,6 +1,6 @@
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, Symbol,
-    UnresolvedKind, normalize_extraction, text, unresolved, walk_with,
+    UnresolvedKind, normalize_extraction, text, unresolved, visit, walk_with,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -205,6 +205,10 @@ fn definition_name(node: Node<'_>, source: &[u8]) -> Option<Span> {
 }
 
 fn function_name(declarator: Node<'_>, source: &[u8]) -> Option<Span> {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return None;
+    }
     match declarator.kind() {
         "identifier" | "field_identifier" | "type_identifier" | "operator_name"
         | "destructor_name" => Some(Span::from(declarator)),
@@ -242,9 +246,13 @@ fn inner_declarator(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn conversion_parameters(node: Node<'_>) -> Option<Node<'_>> {
-    node.child_by_field_name("parameters")
-        .or_else(|| inner_declarator(node).and_then(conversion_parameters))
+fn conversion_parameters(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            return Some(parameters);
+        }
+        node = inner_declarator(node)?;
+    }
 }
 
 fn plain_free_function(node: Node<'_>) -> bool {
@@ -387,6 +395,10 @@ fn lexical_binding(call: Node<'_>, name: &str, source: &[u8]) -> Option<bool> {
 }
 
 fn binding_in(node: Node<'_>, name: &str, source: &[u8]) -> Option<bool> {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return None;
+    }
     match node.kind() {
         "declaration"
         | "field_declaration"
@@ -437,6 +449,10 @@ fn binding_in(node: Node<'_>, name: &str, source: &[u8]) -> Option<bool> {
 }
 
 fn header_binding(node: Node<'_>, name: &str, source: &[u8]) -> Option<bool> {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return None;
+    }
     if let Some(binding) = binding_in(node, name, source) {
         return Some(binding);
     }
@@ -447,6 +463,10 @@ fn header_binding(node: Node<'_>, name: &str, source: &[u8]) -> Option<bool> {
 }
 
 fn declarator_binds(node: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return false;
+    }
     if node.kind() == "structured_binding_declarator" {
         let mut cursor = node.walk();
         return node
@@ -482,6 +502,10 @@ fn declarator_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
 }
 
 fn primitive_argument(arg: Node<'_>, call: Node<'_>, source: &[u8]) -> bool {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return false;
+    }
     match arg.kind() {
         "number_literal" => text(arg, source)
             .bytes()
@@ -506,12 +530,4 @@ fn primitive_argument(arg: Node<'_>, call: Node<'_>, source: &[u8]) -> bool {
 
 fn span_text(span: Span, source: &[u8]) -> String {
     String::from_utf8_lossy(&source[span.start..span.end]).into_owned()
-}
-
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
-    }
 }

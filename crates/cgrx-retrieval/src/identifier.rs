@@ -53,15 +53,25 @@ pub fn contains_identifier_tokens<T: AsRef<str>>(value: &str, query_tokens: &[T]
 }
 
 /// Visit terms with one reusable allocation for document-sized search text.
-pub(crate) fn visit_identifier_tokens(
-    value: &str,
-    buffer: &mut String,
-    mut visit: impl FnMut(&str),
-) {
+pub fn visit_identifier_tokens(value: &str, buffer: &mut String, mut visit: impl FnMut(&str)) {
     visit_identifier_tokens_until(value, buffer, usize::MAX, |token| {
         visit(token);
         ControlFlow::Continue(())
     });
+}
+
+/// Bounded variant: the buffer never grows past `max_token_bytes`. Returns
+/// true if any token exceeded the cap (such tokens are skipped, not visited).
+pub(crate) fn visit_identifier_tokens_capped(
+    value: &str,
+    buffer: &mut String,
+    max_token_bytes: usize,
+    mut visit: impl FnMut(&str),
+) -> bool {
+    visit_identifier_tokens_until(value, buffer, max_token_bytes, |token| {
+        visit(token);
+        ControlFlow::Continue(())
+    })
 }
 
 fn visit_identifier_tokens_until(
@@ -69,9 +79,10 @@ fn visit_identifier_tokens_until(
     buffer: &mut String,
     max_token_bytes: usize,
     mut visit: impl FnMut(&str) -> ControlFlow<()>,
-) {
+) -> bool {
     buffer.clear();
     let mut oversized = false;
+    let mut any_oversized = false;
     let mut characters = value.chars().peekable();
     let mut previous: Option<char> = None;
     while let Some(character) = characters.next() {
@@ -89,13 +100,14 @@ fn visit_identifier_tokens_until(
                         && character.is_alphabetic())
             });
             if boundary && flush_token(buffer, &mut oversized, &mut visit).is_break() {
-                return;
+                return any_oversized;
             }
             if !oversized {
                 buffer.extend(character.to_lowercase());
                 if buffer.len() > max_token_bytes {
                     buffer.clear();
                     oversized = true;
+                    any_oversized = true;
                 }
             }
             previous = Some(character);
@@ -107,16 +119,18 @@ fn visit_identifier_tokens_until(
                 if buffer.len() > max_token_bytes {
                     buffer.clear();
                     oversized = true;
+                    any_oversized = true;
                 }
             }
         } else {
             if flush_token(buffer, &mut oversized, &mut visit).is_break() {
-                return;
+                return any_oversized;
             }
             previous = None;
         }
     }
     let _ = flush_token(buffer, &mut oversized, &mut visit);
+    any_oversized
 }
 
 fn flush_token(

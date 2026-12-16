@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use cgrx_core::RepoSnapshot;
@@ -305,7 +305,8 @@ impl GenerationWriter {
             let [(_, bytes)] = candidates.as_slice() else {
                 return Err(invalid_data("expected segment missing or duplicated"));
             };
-            let existing = segment::read_decompressed(&path.join(name))?;
+            let existing =
+                segment::read_decompressed_limited(&path.join(name), bytes.len() as u64)?;
             if existing.as_slice() != *bytes {
                 return Err(invalid_data("existing generation content differs"));
             }
@@ -493,7 +494,15 @@ impl GenerationReader {
                 "invalid segment",
             ));
         }
-        segment::read_decompressed(&self.path.join(name))
+        // Re-verify against the manifest on every read: an unverified re-read
+        // trusts whatever bytes are on disk now, not what open validated.
+        let entry = self
+            .manifest
+            .segments
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing segment"))?;
+        segment::read_verified(&self.path.join(name), entry)
     }
 }
 
@@ -502,7 +511,19 @@ fn validate_generation_dir(
     expected_generation: Option<u64>,
     retain: Option<&str>,
 ) -> io::Result<(GenerationManifest, Option<Vec<u8>>)> {
-    let bytes = fs::read(path.join("manifest.json"))?;
+    // The manifest is a few small entries; never read an unbounded one into
+    // memory before parsing (a crafted multi-GB manifest is not evidence).
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    File::open(path.join("manifest.json"))?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "generation manifest exceeds size limit",
+        ));
+    }
     let manifest: GenerationManifest = serde_json::from_slice(&bytes).map_err(invalid_data)?;
     if manifest.schema_version != SCHEMA_VERSION
         || expected_generation.is_some_and(|expected| manifest.generation != expected)

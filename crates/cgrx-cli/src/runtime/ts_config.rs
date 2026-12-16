@@ -179,11 +179,24 @@ struct Reader<'a> {
     needed: BTreeSet<String>,
     nested: BTreeMap<PathBuf, bool>,
     witness: Witness,
+    /// Committed-tree bytes for committed-head indexing. The blobs are the
+    /// proof, so no working-tree read, stability probe or witness runs.
+    committed: Option<&'a BTreeMap<String, Vec<u8>>>,
 }
 impl Reader<'_> {
     fn read(&mut self, path: &str) -> Option<Value> {
-        self.witness.watch(self.root, path);
         self.needed.insert(path.to_owned());
+        if let Some(committed) = self.committed {
+            if !self.sources.contains_key(path) {
+                let data = committed.get(path)?.clone();
+                if data.len() > 1024 * 1024 {
+                    return None;
+                }
+                self.sources.insert(path.to_owned(), data);
+            }
+            return parse(&self.sources[path]);
+        }
+        self.witness.watch(self.root, path);
         if !self.sources.contains_key(path) {
             let relative = Path::new(path);
             if !ts_path_is_plain(self.root, relative, self.dirs)
@@ -230,6 +243,18 @@ impl Reader<'_> {
                 if prefix.contains('*') {
                     return None;
                 }
+                if let Some(committed) = self.committed {
+                    // Workspace children are the committed package dirs.
+                    for key in committed.keys() {
+                        if let Some(rest) = key.strip_prefix(&format!("{prefix}/")) {
+                            let child = rest.split('/').next()?;
+                            if committed.contains_key(&format!("{prefix}/{child}/package.json")) {
+                                dirs.insert(format!("{prefix}/{child}"));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // Missing/unsafe workspace roots are not silently ignored.
                 if !ts_path_is_plain(self.root, Path::new(&prefix), self.dirs) {
                     return None;
@@ -260,14 +285,21 @@ impl Reader<'_> {
             let manifest = format!("{dir}/package.json");
             // A workspace without a manifest is not a package. An existing but
             // unreadable/invalid manifest could conceal a competing identity.
-            self.witness.watch(self.root, &manifest);
-            match fs::symlink_metadata(self.root.join(&manifest)) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(committed) = self.committed {
+                if !committed.contains_key(&manifest) {
                     self.needed.insert(manifest);
                     continue;
                 }
-                Err(_) => return None,
-                Ok(_) => {}
+            } else {
+                self.witness.watch(self.root, &manifest);
+                match fs::symlink_metadata(self.root.join(&manifest)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.needed.insert(manifest);
+                        continue;
+                    }
+                    Err(_) => return None,
+                    Ok(_) => {}
+                }
             }
             let p = self.read(&manifest)?;
             if p.get("name").and_then(Value::as_str) == Some(package.as_str()) {
@@ -298,18 +330,33 @@ impl Reader<'_> {
             } else {
                 format!("{dir}/node_modules/{package}")
             };
-            self.witness.watch(self.root, &candidate);
-            match fs::symlink_metadata(self.root.join(&candidate)) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    let linked = self.root.join(&candidate).canonicalize().ok()?;
-                    let workspace = self.root.join(workspace_dir).canonicalize().ok()?;
-                    if linked != workspace {
-                        return None;
-                    }
-                    self.needed.insert(candidate);
+            if let Some(committed) = self.committed {
+                // Any committed entry under an installed path is an identity
+                // this pass cannot verify against the workspace package.
+                let shadowed =
+                    committed
+                        .range(candidate.clone()..)
+                        .next()
+                        .is_some_and(|(key, _)| {
+                            key == &candidate || key.starts_with(&format!("{candidate}/"))
+                        });
+                if shadowed {
+                    return None;
                 }
-                _ => return None,
+            } else {
+                self.witness.watch(self.root, &candidate);
+                match fs::symlink_metadata(self.root.join(&candidate)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let linked = self.root.join(&candidate).canonicalize().ok()?;
+                        let workspace = self.root.join(workspace_dir).canonicalize().ok()?;
+                        if linked != workspace {
+                            return None;
+                        }
+                        self.needed.insert(candidate);
+                    }
+                    _ => return None,
+                }
             }
             if dir.is_empty() {
                 break;
@@ -427,6 +474,23 @@ pub(super) fn collect(
     BTreeSet<String>,
     Witness,
 ) {
+    collect_with_sources(root, candidates, dirs, None)
+}
+
+/// Same collection, but config bytes come from the committed tree instead of
+/// the working directory. Committed-head indexing must not fall back to the
+/// weaker legacy policy, or every `extends`/`paths` config would silently
+/// drop the repository's cross-file TypeScript call arcs.
+pub(super) fn collect_with_sources(
+    root: &Path,
+    candidates: &BTreeSet<String>,
+    dirs: &mut TsDirectoryCache,
+    committed: Option<&BTreeMap<String, Vec<u8>>>,
+) -> (
+    BTreeMap<String, TsResolutionConfig>,
+    BTreeSet<String>,
+    Witness,
+) {
     let mut reader = Reader {
         root,
         dirs,
@@ -434,16 +498,23 @@ pub(super) fn collect(
         needed: BTreeSet::new(),
         nested: BTreeMap::new(),
         witness: Witness::default(),
+        committed,
     };
     let mut configs = BTreeMap::new();
     for path in candidates
         .iter()
         .filter(|p| is_ts_resolution_config(Path::new(p)))
     {
-        reader.witness.watch(root, path);
-        match fs::symlink_metadata(root.join(path)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => {}
+        if let Some(committed) = committed {
+            if !committed.contains_key(path) {
+                continue;
+            }
+        } else {
+            reader.witness.watch(root, path);
+            match fs::symlink_metadata(root.join(path)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
         }
         let mut seen = BTreeSet::new();
         let mut config = TsResolutionConfig::default();
@@ -472,10 +543,11 @@ pub(super) fn collect(
         .iter()
         .map(|(p, b)| (p.clone(), Hash32(*blake3::hash(b).as_bytes())))
         .collect();
-    let stable = reader.sources.iter().all(|(p, b)| {
-        ts_path_is_plain(root, Path::new(p), reader.dirs)
-            && fs::read(root.join(p)).is_ok_and(|now| now == *b)
-    });
+    let stable = committed.is_some()
+        || reader.sources.iter().all(|(p, b)| {
+            ts_path_is_plain(root, Path::new(p), reader.dirs)
+                && fs::read(root.join(p)).is_ok_and(|now| now == *b)
+        });
     for config in configs.values_mut() {
         config.supported &= stable;
         config.dependencies = hashes.clone();

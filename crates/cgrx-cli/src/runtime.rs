@@ -30,9 +30,14 @@ mod stored_text;
 mod swift_compiler;
 mod swift_resolution;
 mod target_types;
+mod task_context;
+mod task_semantic;
+mod task_terms;
+mod task_vectors;
 #[cfg(test)]
 mod tests;
 mod ts_config;
+mod ts_delta;
 mod ts_dependency_resolution;
 mod ts_helpers;
 
@@ -64,14 +69,13 @@ use target_types::{
 };
 use ts_config::TsResolutionConfig;
 use ts_helpers::{
-    is_ts_inventory_path, is_ts_resolution_config, plan_ts_inventory_cached, remove_path,
-    source_fingerprint, ts_config_modules, ts_config_supported_for, ts_path_is_plain,
-    ts_paths_portable_for, ts_resolution_config_supported,
+    is_ts_inventory_path, is_ts_resolution_config, remove_path, source_fingerprint,
+    ts_config_modules, ts_config_supported_for, ts_path_is_plain, ts_resolution_config_supported,
 };
 #[cfg(test)]
 use ts_helpers::{scan_ts_inventory, scan_ts_inventory_cached, store_ts_presence_blocker};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -125,6 +129,13 @@ const TERMS_MARKER: &[u8] = b"CGRXTERMS1";
 const GRAPH_FANOUT_LIMIT: usize = 8;
 #[allow(dead_code)]
 const UNTRACKED_SCAN_ENTRY_LIMIT: usize = 8192;
+/// Per-file read bound for indexing (parity with AST search). A larger file
+/// is excluded from the index instead of being loaded whole into memory.
+const MAX_INDEXED_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn readable_indexed_file(absolute: &Path) -> bool {
+    fs::metadata(absolute).is_ok_and(|m| m.is_file() && m.len() <= MAX_INDEXED_SOURCE_BYTES)
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexReport {
@@ -503,19 +514,39 @@ struct StoredPythonFileFacts {
     facts: cgrx_languages::PythonFileFacts,
 }
 
-struct RuntimeGraph(Arc<StoredIndex>);
+struct RuntimeGraph {
+    graph: Arc<StoredIndex>,
+    // The first overlay rebuild drops persisted and compiler-only proofs.
+    native_overlay: bool,
+    task_terms: std::sync::OnceLock<task_terms::TaskIndex>,
+    functions: task_vectors::Functions,
+}
+
+impl RuntimeGraph {
+    fn new(graph: Arc<StoredIndex>) -> Self {
+        Self {
+            graph,
+            native_overlay: false,
+            task_terms: Default::default(),
+            functions: Default::default(),
+        }
+    }
+}
 
 impl std::ops::Deref for RuntimeGraph {
     type Target = StoredIndex;
 
     fn deref(&self) -> &StoredIndex {
-        &self.0
+        &self.graph
     }
 }
 
 impl std::ops::DerefMut for RuntimeGraph {
     fn deref_mut(&mut self) -> &mut StoredIndex {
-        Arc::make_mut(&mut self.0)
+        // Postings use document positions and cannot survive even a reorder.
+        self.task_terms.take();
+        self.functions.invalidate();
+        Arc::make_mut(&mut self.graph)
     }
 }
 
@@ -555,11 +586,17 @@ impl GraphPublication {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&graph.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&graph.graph);
     }
 }
 
 type OverlayEdit = Box<dyn FnOnce(&mut StoredIndex)>;
+
+struct SearchPage {
+    graph: Weak<StoredIndex>,
+    key: blake3::Hash,
+    result: Value,
+}
 
 pub struct Runtime {
     quality_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -569,6 +606,7 @@ pub struct Runtime {
     publication: GraphPublication,
     similarity_background: refactors::SimilarityBackground,
     architecture_cache: RwLock<BTreeMap<String, Value>>,
+    search_pages: RwLock<VecDeque<SearchPage>>,
     bm25_cache: Bm25Cache,
     base_snapshot: RepoSnapshot,
     base_path_hashes: BTreeMap<String, Hash32>,
@@ -576,8 +614,11 @@ pub struct Runtime {
     refresh_input_bytes: u64,
     source_fingerprints: BTreeMap<String, SourceFingerprint>,
     ts_verified_fingerprints: BTreeMap<String, SourceFingerprint>,
+    ts_probes: Option<ts_helpers::TsProbes>,
+    excluded_edits: BTreeSet<String>,
     base_traversal_truncated: bool,
     untracked_scan_cache: Option<UntrackedScanCache>,
+    status_index: std::sync::Mutex<Option<git_helpers::StatusIndex>>,
     swift_compiler: swift_compiler::CompilerCache,
 }
 
@@ -593,6 +634,9 @@ pub(super) struct SourceFingerprint {
 }
 
 struct UntrackedScanCache {
+    // One complete HEAD impact per worktree. A new path set replaces this
+    // scan, while a same-path graph edit clears the entry during refresh.
+    analysis: Option<Value>,
     discovered: BTreeSet<String>,
     expanded: BTreeSet<String>,
     watched_metadata: BTreeMap<String, SourceFingerprint>,
@@ -712,28 +756,51 @@ impl Runtime {
                     | "rust"
                     | "c"
                     | "cpp"
-                    | "csharp"
-                    | "ruby"
                     | "php"
                     | "swift"
-                    | "scala"
-                    | "elixir"
                     | "kotlin"
             )
         }) {
             return Err(RuntimeError::new(
                 "cgrx.invalid_arguments",
-                "language must be one of typescript, javascript, go, java, python, rust, c, cpp, csharp, ruby, php, swift, scala, elixir, or kotlin",
+                "language must be one of typescript, javascript, go, java, python, rust, c, cpp, php, swift, or kotlin",
             ));
         }
-        self.search_graph_page_with_matcher(
+        // A weak identity never pins an old graph. Even a mutation with the
+        // same revision (e.g. changed coverage) detaches it via Arc::make_mut.
+        let graph = Arc::downgrade(&self.stored.graph);
+        // Search literals can be paths. This key is local, never a portable ID.
+        let key = blake3::hash(
+            &serde_json::to_vec(&(query.trim(), scope, limit, offset, language, include_body))
+                .expect("search arguments serialize"),
+        );
+        if let Ok(pages) = self.search_pages.read()
+            && let Some(page) = pages
+                .iter()
+                .find(|p| p.key == key && p.graph.ptr_eq(&graph))
+        {
+            return Ok(page.result.clone());
+        }
+        let result = self.search_graph_page_with_matcher(
             query,
             scope,
             (limit, offset),
             language,
             include_body,
             path_in_scope,
-        )
+        )?;
+        if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
+            && let Ok(mut pages) = self.search_pages.write()
+        {
+            pages.retain(|p| p.graph.ptr_eq(&graph) && p.key != key);
+            pages.truncate(7);
+            pages.push_front(SearchPage {
+                graph,
+                key,
+                result: result.clone(),
+            });
+        }
+        Ok(result)
     }
 
     pub fn check_index_coverage(
@@ -812,9 +879,24 @@ impl Runtime {
     }
 
     #[must_use]
+    pub fn git_changed_paths(&self) -> Vec<String> {
+        // Keep filesystem-only TypeScript probes in the snapshot digest, but
+        // expose only Git edits (including expanded untracked directories).
+        self.changed_paths
+            .iter()
+            .filter(|path| {
+                self.untracked_scan_cache
+                    .as_ref()
+                    .is_none_or(|scan| scan.expanded.contains(*path))
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
     pub fn pin_graph(&self) -> GraphSnapshot {
         GraphSnapshot {
-            stored: Arc::clone(&self.stored.0),
+            stored: Arc::clone(&self.stored.graph),
         }
     }
 
@@ -825,6 +907,8 @@ impl Runtime {
 
     /// Replace the managed base after a successful strict refresh, keeping readers attached.
     pub fn install_refreshed(&mut self, mut next: Self) {
+        self.stored.functions.invalidate();
+        next.stored.functions = std::mem::take(&mut self.stored.functions);
         next.publication = self.publication.clone();
         next.publication.publish(&next.stored);
         *self = next;
@@ -838,21 +922,7 @@ impl Runtime {
         let root = root
             .canonicalize()
             .map_err(|error| RuntimeError::new("root", error.to_string()))?;
-        let status = git_bytes(
-            &root,
-            &[
-                "-c",
-                "core.untrackedCache=true",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "-z",
-                "--untracked-files=normal",
-                "--no-renames",
-                "--",
-            ],
-        )?;
+        let status = self.worktree_status(&root)?;
         let (revision, discovered) = refresh_status(&status)?;
         if revision != self.base_snapshot.repo_revision {
             return Err(RuntimeError::new(
@@ -873,6 +943,25 @@ impl Runtime {
         };
         let traversal_truncated = self.base_traversal_truncated || untracked_truncated;
         let mut candidates = self.changed_paths.clone();
+        // The TS inventory below rechecks filesystem-only resolution candidates
+        // (including paths under non-directories). Treating them as Git edits
+        // repeatedly removes blockers or promotes ignored files to sources.
+        candidates.retain(|path| {
+            self.base_path_hashes.contains_key(path)
+                || self
+                    .stored
+                    .ts_files
+                    .get(path)
+                    .is_none_or(|f| !f.inventory_only)
+        });
+        // Excluded paths have no source hash. Revisit them once when Git
+        // stops reporting a deletion or a newly created untracked file.
+        candidates.extend(self.excluded_edits.iter().cloned());
+        let excluded_edits = discovered
+            .iter()
+            .filter(|path| pack_for_path(Path::new(path)).is_none())
+            .cloned()
+            .collect();
         candidates.extend(discovered);
         let previous_snapshot = self.stored.snapshot.clone();
         let mut refresh_input_bytes = 0_u64;
@@ -880,6 +969,7 @@ impl Runtime {
         let mut requires_normalize = false;
         // Do not mutate a publication until the fallible source reads have succeeded.
         let mut edits: Vec<OverlayEdit> = Vec::new();
+        let mut delta = ts_delta::Delta::default();
         let mut source_proofs = Vec::new();
         for relative in candidates {
             let relative_path = PathBuf::from(&relative);
@@ -910,7 +1000,7 @@ impl Runtime {
                     .to_string_lossy()
                     .into_owned();
                 let absolute = root.join(&relative_path);
-                if absolute.is_file() {
+                if readable_indexed_file(&absolute) {
                     let source = fs::read(&absolute)
                         .map_err(|e| RuntimeError::new("source_read", e.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
@@ -942,7 +1032,7 @@ impl Runtime {
                     .to_string_lossy()
                     .into_owned();
                 let absolute = root.join(&relative_path);
-                if absolute.is_file() {
+                if readable_indexed_file(&absolute) {
                     let source = fs::read(&absolute)
                         .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
@@ -966,7 +1056,7 @@ impl Runtime {
             }
             if is_ts_inventory_path(&relative_path) && pack_for_path(&relative_path).is_none() {
                 let absolute = root.join(&relative_path);
-                if absolute.is_file() {
+                if readable_indexed_file(&absolute) {
                     let source = fs::read(&absolute)
                         .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
                     let hash = Hash32(*blake3::hash(&source).as_bytes());
@@ -1027,6 +1117,23 @@ impl Runtime {
             let metadata = fs::metadata(&absolute)
                 .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
             let fingerprint = source_fingerprint(&metadata);
+            if metadata.len() > MAX_INDEXED_SOURCE_BYTES {
+                // Oversized sources leave the index (and are reported as
+                // excluded) instead of being loaded whole on every refresh.
+                self.source_fingerprints.remove(&relative);
+                if self.stored.path_hashes.contains_key(&relative)
+                    || !self.stored.coverage.excluded_paths.contains(&relative)
+                {
+                    edits.push(Box::new(move |stored| {
+                        remove_path(stored, &relative);
+                        if !stored.coverage.excluded_paths.contains(&relative) {
+                            stored.coverage.excluded_paths.push(relative);
+                        }
+                    }));
+                    requires_normalize = true;
+                }
+                continue;
+            }
             let needs_ts_extraction = matches!(
                 relative_path
                     .extension()
@@ -1054,8 +1161,20 @@ impl Runtime {
             {
                 continue;
             }
-            let extracted = extract_path(&relative, &source)?;
+            let mut extracted = extract_path(&relative, &source)?;
             requires_normalize = true;
+            if graph
+                && self.stored.native_overlay
+                && let Some(range) = delta.record(&self.stored, &relative, &mut extracted)
+            {
+                // In-place edits must precede removals that shift document positions.
+                delta.replacements.push(Box::new(move |stored| {
+                    stored.documents[range].clone_from_slice(&extracted.documents);
+                    stored.ts_files.get_mut(&relative).unwrap().source_hash = source_hash;
+                    stored.path_hashes.insert(relative, source_hash);
+                }));
+                continue;
+            }
             edits.push(Box::new(move |stored| {
                 remove_path(stored, &relative);
                 stored.path_hashes.insert(relative.clone(), source_hash);
@@ -1089,26 +1208,42 @@ impl Runtime {
                     .extend(extracted.dynamic_dispatch);
             }));
         }
-        if !edits.is_empty() && git_helpers::managed_base_revision(&root)? != revision {
+        let mut incremental =
+            graph && self.stored.native_overlay && edits.len() == delta.structural.len();
+        if (!edits.is_empty() || !delta.replacements.is_empty())
+            && git_helpers::managed_base_revision(&root)? != revision
+        {
             return Err(RuntimeError::new(
                 "revision_changed",
                 "watched HEAD changed during refresh",
             ));
         }
-        for edit in edits {
+        self.excluded_edits = excluded_edits;
+        if !edits.is_empty() || !delta.replacements.is_empty() {
+            if incremental && !delta.imports_changed {
+                if let Some(probes) = &mut self.ts_probes {
+                    probes.rebase_sources(&source_proofs);
+                }
+            } else {
+                self.ts_probes = None;
+            }
+        }
+        for edit in delta.replacements.drain(..).chain(edits) {
             edit(&mut self.stored);
         }
         self.source_fingerprints.extend(source_proofs);
         if self.stored.coverage.traversal_truncated != traversal_truncated {
             self.stored.coverage.traversal_truncated = traversal_truncated;
         }
-        let inventory = plan_ts_inventory_cached(
+        let inventory = ts_helpers::plan_with_probes(
             &root,
             &self.stored.path_hashes,
             &self.stored.ts_files,
             &self.stored.ts_resolution_configs,
             &mut self.ts_verified_fingerprints,
+            &mut self.ts_probes,
         );
+        incremental &= !inventory.changed && inventory.invalid_sources.is_empty();
         let invalid_ts_sources = if inventory.changed {
             let stored = &mut *self.stored;
             let (_, invalid) = inventory.apply(
@@ -1138,17 +1273,34 @@ impl Runtime {
             requires_normalize = true;
         }
         self.refresh_input_bytes = refresh_input_bytes;
-        requires_normalize |= self.swift_compiler.refresh(&root, &self.stored.path_hashes);
+        let compiler_changed = self.swift_compiler.refresh(&root, &self.stored.path_hashes);
+        requires_normalize |= compiler_changed;
+        incremental &= !compiler_changed && self.swift_compiler.valid_hash.is_none();
         if !requires_normalize {
             if graph {
                 self.publication.publish(&self.stored);
             }
             return Ok(false);
         }
+        // A refresh can rebuild resolution or coverage without moving HEAD
+        // or changing the set of paths reported by Git.
+        if let Some(scan) = &mut self.untracked_scan_cache {
+            scan.analysis = None;
+        }
         if graph {
-            self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
-            self.swift_compiler.apply(&mut self.stored);
-            normalize_stored(&mut self.stored);
+            if incremental {
+                let mut temporary = ts_helpers::ModulePaths::default();
+                let paths = self
+                    .ts_probes
+                    .as_mut()
+                    .map_or(&mut temporary, |p| &mut p.paths);
+                delta.apply(&mut self.stored, paths);
+            } else {
+                self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
+                self.swift_compiler.apply(&mut self.stored);
+                normalize_stored(&mut self.stored);
+                self.stored.native_overlay = self.swift_compiler.valid_hash.is_none();
+            }
             self.bm25_cache.clear();
             self.stored.similarity_index = Default::default();
         }
@@ -1280,7 +1432,7 @@ impl Runtime {
             stored.snapshot.clone(),
             std::mem::take(&mut stored.similarity_index),
         );
-        let stored = RuntimeGraph(Arc::new(stored));
+        let stored = RuntimeGraph::new(Arc::new(stored));
         let publication = GraphPublication::default();
         publication.publish(&stored);
         Self {
@@ -1293,13 +1445,17 @@ impl Runtime {
             publication,
             similarity_background,
             architecture_cache: RwLock::new(BTreeMap::new()),
+            search_pages: Default::default(),
             bm25_cache: Bm25Cache::default(),
             changed_paths: BTreeSet::new(),
             refresh_input_bytes: 0,
             source_fingerprints: BTreeMap::new(),
             ts_verified_fingerprints: BTreeMap::new(),
+            ts_probes: None,
+            excluded_edits: BTreeSet::new(),
             base_traversal_truncated,
             untracked_scan_cache: None,
+            status_index: Default::default(),
             swift_compiler: Default::default(),
         }
     }

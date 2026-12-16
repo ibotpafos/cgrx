@@ -46,29 +46,32 @@ pub(super) struct ExtractedSource {
     pub(super) extracted: ExtractedPath,
 }
 
+pub(super) fn worker_pool() -> Result<&'static rayon::ThreadPool, RuntimeError> {
+    // One bounded pool is shared across repositories; uneven files can be
+    // stolen by idle workers without spawning a new pool for each refresh.
+    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(16),
+            )
+            .thread_name(|index| format!("cgrx-extract-{index}"))
+            .build()
+            .map_err(|error| error.to_string())
+    })
+    .as_ref()
+    .map_err(|error| RuntimeError::new("extract_worker", error.clone()))
+}
+
 pub(super) fn extract_sources_parallel(
     sources: &[(String, Vec<u8>)],
 ) -> Result<Vec<ExtractedSource>, RuntimeError> {
     if sources.is_empty() {
         return Ok(Vec::new());
     }
-    // One bounded pool is shared across repositories; uneven files can be
-    // stolen by idle workers without spawning a new pool for each refresh.
-    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
-    let pool = POOL
-        .get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(
-                    std::thread::available_parallelism()
-                        .map_or(1, usize::from)
-                        .min(16),
-                )
-                .thread_name(|index| format!("cgrx-extract-{index}"))
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map_err(|error| RuntimeError::new("extract_worker", error.clone()))?;
+    let pool = worker_pool()?;
     let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool.install(|| {
             sources

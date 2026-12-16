@@ -19,11 +19,17 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(); parser.add_argument('--repo', required=True); parser.add_argument('--sha', required=True); parser.add_argument('--timeout', type=int, default=1800); args = parser.parse_args()
     version = (Path(__file__).resolve().parents[1] / 'RELEASE_VERSION').read_text().strip()
     gpu_context(version)
-    def api(path): return json.loads(subprocess.check_output(['gh', 'api', f'repos/{args.repo}/{path}'], text=True))
+    def api(path):
+        # Per-call timeout so a blackholed network cannot outlive the deadline.
+        try:
+            return json.loads(subprocess.check_output(['gh', 'api', f'repos/{args.repo}/{path}'], text=True, timeout=60))
+        except subprocess.TimeoutExpired:
+            return {}
     deadline = time.monotonic() + args.timeout
     while True:
-        runs = api(f'actions/runs?head_sha={args.sha}&per_page=100')['workflow_runs']
+        runs = api(f'actions/runs?head_sha={args.sha}&per_page=100').get('workflow_runs', [])
         statuses = api(f'commits/{args.sha}/statuses?per_page=100')
+        if not isinstance(statuses, list): statuses = []
         if ready(runs, statuses, args.sha, version): print(f'all release gates passed for {args.sha}'); break
         if time.monotonic() >= deadline: raise SystemExit(f'release gates incomplete for {args.sha}; no publication')
         time.sleep(15)

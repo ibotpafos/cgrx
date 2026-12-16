@@ -243,7 +243,12 @@ def main():
             ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True,
         ).strip()
         if args.baseline:
-            report["baseline"] = evaluate(args.baseline.resolve(), repo, specifications)
+            try:
+                report["baseline"] = evaluate(args.baseline.resolve(), repo, specifications)
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                # Only candidate failures affect the exit status: a broken
+                # baseline is reported, never fatal to the comparison run.
+                report["baseline"] = {"error": str(error), "all_passed": False}
         report["candidate"] = evaluate(args.binary.resolve(), repo, specifications)
     encoded = json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True)
     if args.output:

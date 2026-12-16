@@ -22,6 +22,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           shared-key: javascript-validation-${{ matrix.os }}
+      - name: Force ort-sys build script rerun
+        # rust-cache restores target/ but not ort's download cache
+        # (~/.cache/ort.pyke.io); a restored build-script output would point
+        # at a missing libonnxruntime. Deleting its build dirs forces a
+        # fresh download on cache-restored runs.
+        run: rm -rf target/debug/build/ort-sys-* target/release/build/ort-sys-*
       - run: cargo fmt --all -- --check
       - run: python3 -m unittest discover -s scripts -p test_eval_curated_index.py
       - run: cargo clippy --locked --workspace --all-targets --features cgrx-cli/experimental-javascript -- -D warnings

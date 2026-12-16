@@ -432,18 +432,18 @@ fn collect_secret_diff(
             }));
             continue;
         }
-        let bytes = fs::read(root.join(path))
-            .map_err(|error| RuntimeError::new("cgrx.source_read", error.to_string()))?;
-        if bytes.len() > UNTRACKED_FILE_SIZE_LIMIT {
+        if metadata.len() > UNTRACKED_FILE_SIZE_LIMIT as u64 {
             batch.coverage_gaps.push(json!({
                 "code": "UNSCANNED_LARGE_FILE",
                 "component": "secret_diff",
                 "path": path,
-                "size": bytes.len(),
+                "size": metadata.len(),
                 "limit": UNTRACKED_FILE_SIZE_LIMIT
             }));
             continue;
         }
+        let bytes = fs::read(root.join(path))
+            .map_err(|error| RuntimeError::new("cgrx.source_read", error.to_string()))?;
         if bytes.contains(&0) {
             batch.coverage_gaps.push(json!({
                 "code": "UNSCANNED_BINARY_FILE",

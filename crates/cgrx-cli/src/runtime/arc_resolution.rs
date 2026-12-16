@@ -4,7 +4,6 @@
 //! function) and related helper functions for Go module resolution,
 //! call target splitting, and qualifier matching.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -224,14 +223,43 @@ pub(super) fn rebuild_arcs_with_cargo(
     ts_files: &BTreeMap<String, StoredTsFileFacts>,
     ts_resolution_configs: &BTreeMap<String, TsResolutionConfig>,
 ) -> Vec<StoredArc> {
+    rebuild_with_paths(
+        documents,
+        path_hashes,
+        go_modules,
+        cargo_manifests,
+        rust_files,
+        ts_files,
+        ts_resolution_configs,
+        &mut Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rebuild_with_paths(
+    documents: &[StoredDocument],
+    path_hashes: &BTreeMap<String, Hash32>,
+    go_modules: &BTreeMap<String, String>,
+    cargo_manifests: &BTreeMap<String, String>,
+    rust_files: &BTreeMap<String, cgrx_languages::RustFileFacts>,
+    ts_files: &BTreeMap<String, StoredTsFileFacts>,
+    ts_resolution_configs: &BTreeMap<String, TsResolutionConfig>,
+    paths: &mut super::ts_helpers::ModulePaths,
+) -> Vec<StoredArc> {
     let cargo = crate::cargo_roots::CargoRoots::new(cargo_manifests, rust_files);
     let ts_inventory = super::ts_helpers::ts_current_inventory(ts_files, path_hashes);
-    let modules = ts_config_modules(ts_files, ts_resolution_configs);
-    let case_inventory = OnceCell::new();
-    let portable = |dependencies: &[String]| {
+    let modules = paths
+        .aliases
+        .get_or_init(|| ts_config_modules(ts_files, ts_resolution_configs));
+    let mut case_inventory = None;
+    let mut portable = |dependencies: &[String]| {
         case_inventory
-            .get_or_init(|| TsCaseInventory::new(ts_files))
-            .portable_for(dependencies, ts_resolution_configs)
+            .get_or_insert_with(|| {
+                let mut cases = TsCaseInventory::new(ts_files, ts_resolution_configs);
+                cases.cache = std::mem::take(&mut paths.cases);
+                cases
+            })
+            .portable_for(dependencies)
     };
     let mut by_name = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     let mut syntax_by_path = BTreeMap::<&str, Vec<&StoredDocument>>::new();
@@ -401,7 +429,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                     &ts_inventory,
                     &call.path,
                     [call.span_start, call.span_end],
-                    &modules,
+                    modules,
                 );
                 match classified.classification {
                     ImportClassification::Exact(resolved) => (|| {
@@ -455,7 +483,7 @@ pub(super) fn rebuild_arcs_with_cargo(
                     &ts_inventory,
                     &call.path,
                     [call.span_start, call.span_end],
-                    &modules,
+                    modules,
                 );
                 match classified.classification {
                     ImportClassification::Exact(resolved) => (|| {
@@ -982,18 +1010,13 @@ pub(super) fn rebuild_arcs_with_cargo(
             });
         }
     }
+    if let Some(cases) = case_inventory {
+        paths.cases = cases.cache;
+    }
     append_reference_arcs(documents, path_hashes, &by_name, &mut arcs);
     append_import_arcs(documents, path_hashes, &syntax_by_path, &by_name, &mut arcs);
-    super::ts_dependency_resolution::append_arcs(
-        documents,
-        path_hashes,
-        ts_files,
-        &ts_inventory,
-        ts_resolution_configs,
-        &modules,
-        &syntax_by_path,
-        &mut arcs,
-    );
+    // TypeScript imports and references are resolved once in refresh_proof_gaps,
+    // after merging compiler and syntax evidence.
     arcs.sort_by(|a, b| {
         (a.source, a.target, a.kind, &a.evidence).cmp(&(b.source, b.target, b.kind, &b.evidence))
     });

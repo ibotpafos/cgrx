@@ -4,17 +4,165 @@
 //! status refresh, and coverage metadata filtering.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use cgrx_cgcr::CoverageMetadata;
 use cgrx_core::Scope;
 use serde_json::{Value, json};
 
-use super::{RuntimeError, path_in_scope};
+use super::{Runtime, RuntimeError, SourceFingerprint, path_in_scope, source_fingerprint};
 
 pub(super) const UNBORN_REVISION: &str = "unborn";
+
+const STATUS: &[&str] = &[
+    "-c",
+    "core.untrackedCache=true",
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--no-ahead-behind",
+    "-z",
+    "--untracked-files=normal",
+    "--no-renames",
+    "--",
+];
+
+// Keep Git's directory cache in a disposable index. Never cache status output.
+pub(super) struct StatusIndex {
+    directory: tempfile::TempDir,
+    original: PathBuf,
+    stamp: SourceFingerprint,
+}
+
+fn index_path(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    let metadata = fs::symlink_metadata(&dot).ok()?;
+    if metadata.is_dir() {
+        return Some(dot.join("index"));
+    }
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return None;
+    }
+    let file = fs::read_to_string(dot).ok()?;
+    Some(
+        root.join(file.strip_prefix("gitdir: ")?.trim_end())
+            .join("index"),
+    )
+}
+
+impl StatusIndex {
+    pub(super) fn path(&self) -> PathBuf {
+        self.directory.path().join("index")
+    }
+
+    fn prepare(root: &Path, original: PathBuf, metadata: &fs::Metadata) -> Option<Self> {
+        // Split indexes depend on another mutable file. Git also confirms
+        // the worktree's own index location before we read any bytes.
+        let resolved = git_text(
+            root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--shared-index-path",
+                "--git-path",
+                "index",
+            ],
+        )
+        .ok()?;
+        if Path::new(&resolved) != original {
+            return None;
+        }
+        let cache = Self {
+            directory: tempfile::tempdir().ok()?,
+            original,
+            stamp: source_fingerprint(metadata),
+        };
+        if cache.directory.path().starts_with(root) {
+            return None;
+        }
+        let input = fs::File::open(&cache.original).ok()?;
+        let mut output = fs::File::create_new(cache.path()).ok()?;
+        if std::io::copy(&mut input.take(metadata.len()), &mut output).ok()? != metadata.len() {
+            return None;
+        }
+        // Preserve Git's racy-clean timestamp boundary.
+        output.set_modified(metadata.modified().ok()?).ok()?;
+        Some(cache)
+    }
+
+    fn status(&self, root: &Path) -> Option<Vec<u8>> {
+        let path = self.path();
+        if !path.is_file() {
+            return None;
+        }
+        let result = Command::new(crate::git_executable())
+            .current_dir(root)
+            .env("GIT_INDEX_FILE", path)
+            .env("GIT_OPTIONAL_LOCKS", "1")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.splitIndex=false",
+            ])
+            .args(STATUS)
+            .output()
+            .ok()?;
+        if !result.status.success()
+            || index_path(root)? != self.original
+            || source_fingerprint(&fs::symlink_metadata(&self.original).ok()?) != self.stamp
+        {
+            return None;
+        }
+        Some(result.stdout)
+    }
+}
+
+impl Runtime {
+    pub(super) fn worktree_status(&self, root: &Path) -> Result<Vec<u8>, RuntimeError> {
+        let fallback = || git_bytes(root, STATUS);
+        if [
+            "CGRX_GIT",
+            "GIT_INDEX_FILE",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+            || root.join(".gitmodules").exists()
+        {
+            return fallback();
+        }
+        let Some(original) = index_path(root) else {
+            return fallback();
+        };
+        let Ok(metadata) = fs::symlink_metadata(&original) else {
+            return fallback();
+        };
+        if !metadata.is_file() || !(64 * 1024..=64 * 1024 * 1024).contains(&metadata.len()) {
+            return fallback();
+        }
+        let Ok(mut slot) = self.status_index.try_lock() else {
+            return fallback();
+        };
+        if slot.as_ref().is_none_or(|cache| {
+            cache.original != original || cache.stamp != source_fingerprint(&metadata)
+        }) {
+            *slot = StatusIndex::prepare(root, original, &metadata);
+        }
+        if let Some(bytes) = slot.as_ref().and_then(|cache| cache.status(root)) {
+            return Ok(bytes);
+        }
+        *slot = None;
+        fallback()
+    }
+}
 
 /// Resolve once before indexing; subsequent operations use only the pinned OID.
 pub(super) fn resolve_commit(root: &Path, revision: &str) -> Result<String, RuntimeError> {
@@ -172,7 +320,11 @@ impl GitBlobBatch {
         })
     }
 
-    pub(super) fn read_blob(&mut self, object: &str) -> Result<Vec<u8>, RuntimeError> {
+    pub(super) fn read_blob_limited(
+        &mut self,
+        object: &str,
+        max_len: usize,
+    ) -> Result<Option<Vec<u8>>, RuntimeError> {
         let stdin = self
             .stdin
             .as_mut()
@@ -194,10 +346,25 @@ impl GitBlobBatch {
                 format!("unexpected cat-file header: {}", header.trim()),
             ));
         }
-        let mut source = vec![0; size.expect("validated blob size")];
-        self.stdout
-            .read_exact(&mut source)
-            .map_err(|error| RuntimeError::new("git_batch", error.to_string()))?;
+        let size = size.expect("validated blob size");
+        let mut source = Vec::new();
+        if size <= max_len {
+            source = vec![0; size];
+            self.stdout
+                .read_exact(&mut source)
+                .map_err(|error| RuntimeError::new("git_batch", error.to_string()))?;
+        } else {
+            // Discard without allocating so the batch stream stays in sync.
+            let mut remaining = size as u64;
+            let mut sink = [0_u8; 8192];
+            while remaining > 0 {
+                let chunk = remaining.min(sink.len() as u64) as usize;
+                self.stdout
+                    .read_exact(&mut sink[..chunk])
+                    .map_err(|error| RuntimeError::new("git_batch", error.to_string()))?;
+                remaining -= chunk as u64;
+            }
+        }
         let mut newline = [0_u8; 1];
         self.stdout
             .read_exact(&mut newline)
@@ -208,7 +375,7 @@ impl GitBlobBatch {
                 "cat-file blob was not newline terminated",
             ));
         }
-        Ok(source)
+        Ok(if size <= max_len { Some(source) } else { None })
     }
 
     pub(super) fn finish(mut self) -> Result<(), RuntimeError> {

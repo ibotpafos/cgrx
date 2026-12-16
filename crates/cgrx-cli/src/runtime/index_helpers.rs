@@ -27,6 +27,53 @@ use super::{
     open_current_report,
 };
 
+/// Extraction runs in bounded batches so indexing never retains every
+/// source file's bytes at once (many files x the per-file cap would OOM).
+const EXTRACTION_BATCH_FILES: usize = 128;
+const EXTRACTION_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn absorb_extracted(
+    extracted_sources: Vec<super::extraction::ExtractedSource>,
+    path_hashes: &mut BTreeMap<String, Hash32>,
+    rust_files: &mut BTreeMap<String, cgrx_languages::RustFileFacts>,
+    python_files: &mut BTreeMap<String, super::StoredPythonFileFacts>,
+    ts_files: &mut BTreeMap<String, StoredTsFileFacts>,
+    documents: &mut Vec<super::StoredDocument>,
+    parser_error_ranges: &mut Vec<cgrx_cgcr::SourceRange>,
+    dynamic_dispatch: &mut Vec<String>,
+) {
+    for source in extracted_sources {
+        path_hashes.insert(source.relative.clone(), source.hash);
+        let extracted = source.extracted;
+        if let Some(facts) = extracted.rust_file {
+            rust_files.insert(source.relative.clone(), facts);
+        }
+        if let Some(facts) = extracted.python_file {
+            python_files.insert(
+                source.relative.clone(),
+                super::StoredPythonFileFacts {
+                    source_hash: source.hash,
+                    facts,
+                },
+            );
+        }
+        if let Some(facts) = extracted.ts_file {
+            ts_files.insert(
+                source.relative.clone(),
+                StoredTsFileFacts {
+                    source_hash: source.hash,
+                    facts,
+                    inventory_only: false,
+                },
+            );
+        }
+        documents.extend(extracted.documents);
+        parser_error_ranges.extend(extracted.parser_error_ranges);
+        dynamic_dispatch.extend(extracted.dynamic_dispatch);
+    }
+}
+
 pub(super) fn index_source(
     root: &Path,
     state: &Path,
@@ -216,12 +263,18 @@ fn build_source_index(
         .then(|| GitBlobBatch::spawn(root))
         .transpose()?;
     let mut sources = Vec::new();
+    let mut buffered_bytes = 0_usize;
+    let mut indexed_files = 0_u64;
     let mut go_modules = BTreeMap::new();
     let mut cargo_manifests = BTreeMap::new();
     let mut rust_files = BTreeMap::new();
     let mut python_files = BTreeMap::new();
     let mut ts_files = BTreeMap::new();
     let mut ts_resolution_configs = BTreeMap::new();
+    // Config bytes read from the committed tree, so committed-head indexing
+    // resolves `extends`/`paths` exactly like a live refresh instead of
+    // falling back to the legacy policy that drops cross-file TS call arcs.
+    let mut committed_configs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for relative in paths {
         let relative_path = Path::new(&relative);
         let is_go_module = relative_path
@@ -238,12 +291,26 @@ fn build_source_index(
             let object = committed_objects.get(&relative).ok_or_else(|| {
                 RuntimeError::new("git_tree", format!("missing object for {relative}"))
             })?;
-            blob_batch
+            match blob_batch
                 .as_mut()
                 .expect("committed indexing has a blob batch")
-                .read_blob(object)?
+                .read_blob_limited(object, super::MAX_INDEXED_SOURCE_BYTES as usize)?
+            {
+                Some(source) => source,
+                None => {
+                    excluded_paths.push(relative);
+                    continue;
+                }
+            }
         } else {
-            fs::read(root.join(relative_path))
+            let absolute = root.join(relative_path);
+            let metadata = fs::metadata(&absolute)
+                .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
+            if metadata.len() > super::MAX_INDEXED_SOURCE_BYTES {
+                excluded_paths.push(relative);
+                continue;
+            }
+            fs::read(&absolute)
                 .map_err(|error| RuntimeError::new("source_read", error.to_string()))?
         };
         if is_cargo {
@@ -283,46 +350,51 @@ fn build_source_index(
             if is_ts_resolution_config(relative_path) {
                 ts_resolution_configs.insert(relative.clone(), TsResolutionConfig::legacy(&source));
             }
+            if committed_head
+                && relative_path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            {
+                committed_configs.insert(relative.clone(), source.clone());
+            }
             excluded_paths.push(relative);
             continue;
         }
         index_input_bytes = index_input_bytes
             .checked_add(source.len() as u64)
             .ok_or_else(|| RuntimeError::new("overflow", "index byte counter overflow"))?;
+        buffered_bytes += source.len();
+        indexed_files += 1;
         sources.push((relative, source));
+        if sources.len() >= EXTRACTION_BATCH_FILES || buffered_bytes >= EXTRACTION_BATCH_BYTES {
+            absorb_extracted(
+                extract_sources_parallel(&sources)?,
+                &mut path_hashes,
+                &mut rust_files,
+                &mut python_files,
+                &mut ts_files,
+                &mut documents,
+                &mut parser_error_ranges,
+                &mut dynamic_dispatch,
+            );
+            sources.clear();
+            buffered_bytes = 0;
+        }
     }
     if let Some(batch) = blob_batch {
         batch.finish()?;
     }
-    let indexed_files = sources.len() as u64;
-    for source in extract_sources_parallel(&sources)? {
-        path_hashes.insert(source.relative.clone(), source.hash);
-        let extracted = source.extracted;
-        if let Some(facts) = extracted.rust_file {
-            rust_files.insert(source.relative.clone(), facts);
-        }
-        if let Some(facts) = extracted.python_file {
-            python_files.insert(
-                source.relative.clone(),
-                super::StoredPythonFileFacts {
-                    source_hash: source.hash,
-                    facts,
-                },
-            );
-        }
-        if let Some(facts) = extracted.ts_file {
-            ts_files.insert(
-                source.relative.clone(),
-                StoredTsFileFacts {
-                    source_hash: source.hash,
-                    facts,
-                    inventory_only: false,
-                },
-            );
-        }
-        documents.extend(extracted.documents);
-        parser_error_ranges.extend(extracted.parser_error_ranges);
-        dynamic_dispatch.extend(extracted.dynamic_dispatch);
+    if !sources.is_empty() {
+        absorb_extracted(
+            extract_sources_parallel(&sources)?,
+            &mut path_hashes,
+            &mut rust_files,
+            &mut python_files,
+            &mut ts_files,
+            &mut documents,
+            &mut parser_error_ranges,
+            &mut dynamic_dispatch,
+        );
     }
     if !committed_head {
         let (_, invalid_ts_sources) = scan_ts_inventory(
@@ -337,6 +409,17 @@ fn build_source_index(
                 "TypeScript source changed identity during coherent indexing",
             ));
         }
+    } else if !committed_configs.is_empty() {
+        let candidates: std::collections::BTreeSet<String> =
+            committed_configs.keys().cloned().collect();
+        let mut directory_cache = super::ts_helpers::TsDirectoryCache::default();
+        let (collected, _, _) = super::ts_config::collect_with_sources(
+            root,
+            &candidates,
+            &mut directory_cache,
+            Some(&committed_configs),
+        );
+        ts_resolution_configs = collected;
     }
     documents.sort_by(|left, right| {
         (&left.path, left.span_start, left.node_id).cmp(&(

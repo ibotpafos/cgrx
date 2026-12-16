@@ -483,6 +483,10 @@ fn inherent_method<'a>(
 }
 
 fn nominal_type_name(ty: Node<'_>) -> Option<Node<'_>> {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return None;
+    }
     match ty.kind() {
         "type_identifier" => Some(ty),
         "generic_type" => nominal_type_name(ty.child_by_field_name("type")?),
@@ -694,6 +698,10 @@ fn condition_binds_before(
     binding: &str,
     source: &[u8],
 ) -> bool {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return false;
+    }
     match condition.kind() {
         "let_condition" => {
             condition.end_byte() <= before
@@ -712,6 +720,10 @@ fn condition_binds_before(
 }
 
 fn pattern_binds(pattern: Node<'_>, binding: &str, source: &[u8]) -> bool {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return false;
+    }
     match pattern.kind() {
         "identifier" | "shorthand_field_identifier" => {
             let name = text(pattern, source);
@@ -799,7 +811,11 @@ fn module_call_proof(call: Node<'_>, function: Node<'_>, source: &[u8]) -> Optio
         }
         index += 1;
     }
-    for name in &parts[index..parts.len().checked_sub(1)?] {
+    let end = parts.len().checked_sub(1)?;
+    if index > end {
+        return None;
+    }
+    for name in &parts[index..end] {
         let child = unique_module_member(module, name, source)?;
         if child.kind() != "mod_item" {
             return None;
@@ -959,6 +975,10 @@ fn collect_module_aliases(
     source: &[u8],
     facts: &mut RustFileFacts,
 ) {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return;
+    }
     match node.kind() {
         "use_list" => {
             let mut cursor = node.walk();
@@ -1029,6 +1049,10 @@ fn direct_crate_module<'a>(path: Node<'a>, crate_group: bool, source: &[u8]) -> 
 }
 
 fn import_bindings(node: Node<'_>, source: &[u8], facts: &mut RustFileFacts) {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return;
+    }
     match node.kind() {
         "line_comment" | "block_comment" => {}
         "identifier" => facts.blocked_names.push(text(node, source)),
@@ -1082,6 +1106,10 @@ fn import_bindings(node: Node<'_>, source: &[u8], facts: &mut RustFileFacts) {
 }
 
 fn collect_root_calls(node: Node<'_>, root: Node<'_>, source: &[u8], facts: &mut RustFileFacts) {
+    let _depth_guard = crate::pack::DepthGuard::enter();
+    if _depth_guard.exceeded() {
+        return;
+    }
     if node != root && (node.kind() == "mod_item" || attributed(node)) {
         return;
     }

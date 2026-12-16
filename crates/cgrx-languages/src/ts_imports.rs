@@ -1,6 +1,6 @@
 //! Bounded source-based TypeScript import/export identity.
 //! The parent runtime must use these targets instead of name fallback.
-use crate::pack::text;
+use crate::pack::{text, visit};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -198,13 +198,6 @@ fn string(node: Node<'_>, source: &[u8]) -> Option<String> {
     // Decoding escape sequences and resolver-specific paths are separate gates.
     (!value.contains(['\\', '?', '#']) && !value.is_empty()).then(|| value.to_owned())
 }
-fn visit(node: Node<'_>, f: &mut impl FnMut(Node<'_>)) {
-    f(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, f);
-    }
-}
 
 fn belongs_to_method(node: Node<'_>, method: Node<'_>) -> bool {
     let mut current = node.parent();
@@ -364,18 +357,74 @@ fn collect_receiver_facts(root: Node<'_>, source: &[u8], facts: &mut TsFileFacts
         }
     });
 }
+fn parse_tree(path: &str, source: &[u8]) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    let language = if path.ends_with(".tsx") {
+        tree_sitter_typescript::LANGUAGE_TSX
+    } else {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT
+    };
+    parser.set_language(&language.into()).ok()?;
+    parser.parse(source, None)
+}
+
+/// File-level edges for isolated TS tests. Symbol facts alone omit side
+/// effects, default imports and star re-exports. Reject runtime loading.
+pub fn static_modules(path: &str, source: &[u8]) -> Option<BTreeSet<String>> {
+    let tree = parse_tree(path, source)?;
+    let root = tree.root_node();
+    let mut complete = !root.has_error();
+    let mut modules = BTreeSet::new();
+    visit(root, &mut |node| match node.kind() {
+        "import_statement" | "export_statement" => {
+            if token(node, "type") {
+                return;
+            }
+            if let Some(spec) = node.child_by_field_name("source") {
+                if let Some(module) = string(spec, source) {
+                    modules.insert(module);
+                } else {
+                    complete = false;
+                }
+            } else if node.kind() == "import_statement" {
+                complete = false;
+            }
+        }
+        "import" | "import_require_clause" => complete = false,
+        // Node's context.mock.method patches an object, not a module.
+        "property_identifier"
+            if node.utf8_text(source) == Ok("mock")
+                && node
+                    .parent()
+                    .and_then(|n| n.parent())
+                    .is_some_and(|parent| {
+                        parent
+                            .utf8_text(source)
+                            .is_ok_and(|s| s.ends_with(".mock.method"))
+                    }) => {}
+        "identifier" | "property_identifier"
+            if matches!(
+                node.utf8_text(source).unwrap_or_default(),
+                "require"
+                    | "eval"
+                    | "createRequire"
+                    | "mock"
+                    | "doMock"
+                    | "glob"
+                    | "readFile"
+                    | "readFileSync"
+            ) =>
+        {
+            complete = false
+        }
+        _ => {}
+    });
+    complete.then_some(modules)
+}
+
 impl TsFileFacts {
     pub fn parse(path: &str, source: &[u8]) -> Self {
-        let mut parser = Parser::new();
-        let language = if path.ends_with(".tsx") {
-            tree_sitter_typescript::LANGUAGE_TSX
-        } else {
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT
-        };
-        if parser.set_language(&language.into()).is_err() {
-            return Self::default();
-        }
-        let Some(tree) = parser.parse(source, None) else {
+        let Some(tree) = parse_tree(path, source) else {
             return Self::default();
         };
         let root = tree.root_node();

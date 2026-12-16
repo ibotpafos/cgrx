@@ -185,6 +185,8 @@ class Stdio:
             obj = read_json(raw.decode('utf-8'))
             if isinstance(obj, dict) and 'id' not in obj and 'method' in obj:
                 continue  # notifications count against byte/time budgets
+            if isinstance(obj, dict) and type(obj.get('id')) is int and obj['id'] < self.seq:
+                continue  # late response to a timed-out attempt; a retry must not desync
             return response(raw.decode('utf-8'), self.seq), raw.decode('utf-8')
         raise ValueError('request timeout')
 

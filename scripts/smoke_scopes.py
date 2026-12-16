@@ -46,8 +46,13 @@ with tempfile.TemporaryDirectory(prefix="cgrx-scopes-") as directory:
         input="".join(json.dumps(frame) + "\n" for frame in frames),
         text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    responses = {r["id"]: r for r in map(json.loads, result.stdout.splitlines())}
-    assert len(responses) == 12, responses
+    responses = {}
+    for line in result.stdout.splitlines():
+        response = json.loads(line)
+        request_id = response.get("id")
+        assert type(request_id) is int and request_id not in responses, response
+        responses[request_id] = response
+    assert set(responses) == {frame["id"] for frame in frames if "id" in frame}, responses
     for i, (scope, expected) in enumerate(cases, 2):
         response = responses[i]
         assert "error" not in response, response

@@ -108,6 +108,22 @@ pub struct Scope {
     pub max_depth: u8,
 }
 
+impl Scope {
+    /// Bound pattern count/length at trust boundaries: the glob matcher is
+    /// recursive per pattern char, so an unbounded pattern overflows the stack.
+    pub fn validate_patterns(&self) -> Result<(), String> {
+        if self.include.len() > 512 || self.exclude.len() > 512 {
+            return Err("scope pattern count exceeds 512".to_owned());
+        }
+        for pattern in self.include.iter().chain(&self.exclude) {
+            if pattern.chars().count() > 1024 {
+                return Err("scope pattern exceeds 1024 characters".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Retrieval mode selected by a query.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

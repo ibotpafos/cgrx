@@ -6,6 +6,7 @@ use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, Symbol,
     UnresolvedKind, normalize_extraction, text, unresolved, walk_with,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
@@ -59,11 +60,19 @@ impl LanguagePack for Swift {
                     "directive" | "macro_invocation" | "macro_declaration"
                 ) || (node.kind() == "attribute" && !known_attribute(node, source))
             });
-        let proof = Proof {
+        let mut proof = Proof {
             source,
             declarations,
             closed_file,
+            by_name: BTreeMap::new(),
+            types_by_name: BTreeMap::new(),
+            by_size: Vec::new(),
+            node_counts: BTreeMap::new(),
+            bound_names: std::cell::RefCell::new(BTreeMap::new()),
+            members_index: BTreeMap::new(),
+            blocked_nominals: BTreeSet::new(),
         };
+        proof.build_indexes();
         for &node in &nodes {
             match node.kind() {
                 "call_expression" => {
@@ -265,11 +274,64 @@ fn spelling(node: Node<'_>, source: &[u8]) -> String {
     text(node, source).trim_matches('`').to_owned()
 }
 
+/// All names bound anywhere inside `scope` (see the per-node rules that
+/// `shadows` used to evaluate inline for every call site).
+fn collect_bound_names(scope: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    fn identifiers(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            if matches!(n.kind(), "simple_identifier" | "type_identifier") {
+                names.insert(spelling(n, source));
+            }
+            stack.extend(children(n).into_iter().rev());
+        }
+    }
+    let mut names = BTreeSet::new();
+    let mut stack = vec![scope];
+    while let Some(node) = stack.pop() {
+        // Optional bindings in if/guard/while are flattened by 0.7.3;
+        // unlike for-loop bindings, they need not have a pattern node.
+        let mut cursor = node.walk();
+        for binding in node.children_by_field_name("bound_identifier", &mut cursor) {
+            identifiers(binding, source, &mut names);
+        }
+        match node.kind() {
+            "parameter" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    names.insert(spelling(n, source));
+                }
+            }
+            "pattern" | "type_parameter" => identifiers(node, source, &mut names),
+            "function_declaration"
+            | "class_declaration"
+            | "typealias_declaration"
+            | "associatedtype_declaration"
+                if node != scope =>
+            {
+                if let Some(n) = node.child_by_field_name("name") {
+                    names.insert(spelling(n, source));
+                }
+            }
+            // `catch { ... }` introduces an implicit `error` binding.
+            "catch_block" => {
+                names.insert("error".to_owned());
+            }
+            _ => {}
+        }
+        stack.extend(children(node).into_iter().rev());
+    }
+    names
+}
+
 fn any(node: Node<'_>, predicate: &impl Fn(Node<'_>) -> bool) -> bool {
-    predicate(node)
-        || children(node)
-            .into_iter()
-            .any(|child| any(child, predicate))
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if predicate(node) {
+            return true;
+        }
+        stack.extend(children(node).into_iter().rev());
+    }
+    false
 }
 
 fn has_direct(node: Node<'_>, kind: &str) -> bool {
@@ -311,9 +373,85 @@ struct Proof<'a> {
     source: &'a [u8],
     declarations: Vec<Decl<'a>>,
     closed_file: bool,
+    // Precomputed once per file: per-site scans over all declarations were
+    // quadratic on large files (owner/shadows/members called per call site).
+    by_name: BTreeMap<String, Vec<Decl<'a>>>,
+    types_by_name: BTreeMap<String, Vec<Decl<'a>>>,
+    by_size: Vec<Decl<'a>>,
+    node_counts: BTreeMap<usize, usize>,
+    bound_names: std::cell::RefCell<BTreeMap<usize, BTreeSet<String>>>,
+    members_index: BTreeMap<(usize, usize, String), Vec<Decl<'a>>>,
+    blocked_nominals: BTreeSet<(usize, usize)>,
 }
 
 impl<'a> Proof<'a> {
+    fn build_indexes(&mut self) {
+        for decl in &self.declarations {
+            self.by_name
+                .entry(spelling(decl.name, self.source))
+                .or_default()
+                .push(*decl);
+            *self.node_counts.entry(decl.node.id()).or_default() += 1;
+        }
+        for decl in &self.declarations {
+            if decl.is_type()
+                && decl
+                    .node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "source_file")
+            {
+                self.types_by_name
+                    .entry(spelling(decl.name, self.source))
+                    .or_default()
+                    .push(*decl);
+            }
+        }
+        self.by_size = self.declarations.clone();
+        self.by_size
+            .sort_by_key(|decl| decl.node.end_byte() - decl.node.start_byte());
+        let nominals: Vec<Decl<'a>> = self.types_by_name.values().flatten().copied().collect();
+        for nominal in nominals {
+            if self.nominal_blocked(nominal) {
+                let span = nominal.span();
+                self.blocked_nominals.insert((span.start, span.end));
+            }
+        }
+        for decl in &self.declarations {
+            if let Some(nominal) = self.nominal_for(*decl) {
+                let span = nominal.span();
+                self.members_index
+                    .entry((span.start, span.end, spelling(decl.name, self.source)))
+                    .or_default()
+                    .push(*decl);
+            }
+        }
+    }
+
+    fn nominal_blocked(&self, nominal: Decl<'a>) -> bool {
+        let type_name = spelling(nominal.name, self.source);
+        for ext in self
+            .declarations
+            .iter()
+            .filter(|decl| declaration_kind(decl.node) == "extension")
+        {
+            let parts = children(ext.name);
+            let [part] = parts.as_slice() else {
+                return true;
+            };
+            if part.kind() != "type_identifier"
+                || self
+                    .local_type(&spelling(*part, self.source))
+                    .is_some_and(|decl| decl.node.kind() == "typealias_declaration")
+            {
+                return true;
+            }
+            if text(ext.name, self.source) == type_name && !self.plain_nominal(*ext) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn edge(
         &self,
         relation: RelationKind,
@@ -335,19 +473,11 @@ impl<'a> Proof<'a> {
     }
 
     fn owner(&self, site: Node<'_>) -> Option<Decl<'a>> {
-        let smallest = self
-            .declarations
-            .iter()
-            .filter(|d| contains(d.node, site))
-            .min_by_key(|d| d.node.end_byte() - d.node.start_byte())?;
+        // by_size is stably sorted ascending, so the first containing
+        // declaration is the smallest (ties keep declaration order).
+        let smallest = self.by_size.iter().find(|decl| contains(decl.node, site))?;
         // A multi-binding declaration has several equally small owners.
-        (self
-            .declarations
-            .iter()
-            .filter(|d| d.node == smallest.node)
-            .count()
-            == 1)
-            .then_some(*smallest)
+        (self.node_counts.get(&smallest.node.id()).copied() == Some(1)).then_some(*smallest)
     }
 
     fn blocked_context(&self, mut site: Node<'_>) -> bool {
@@ -386,53 +516,20 @@ impl<'a> Proof<'a> {
     // A local binding anywhere in a lexical owner is a blocker. This deliberately
     // overapproximates branch and declaration-order scopes, rather than guessing.
     fn shadows(&self, scope: Node<'_>, name: &str) -> bool {
-        any(scope, &|node| {
-            // Optional bindings in if/guard/while are flattened by 0.7.3;
-            // unlike for-loop bindings, they need not have a pattern node.
-            let mut cursor = node.walk();
-            if node
-                .children_by_field_name("bound_identifier", &mut cursor)
-                .any(|binding| {
-                    any(binding, &|n| {
-                        matches!(n.kind(), "simple_identifier" | "type_identifier")
-                            && spelling(n, self.source) == name
-                    })
-                })
-            {
-                return true;
-            }
-            match node.kind() {
-                "parameter" => node
-                    .child_by_field_name("name")
-                    .is_some_and(|n| spelling(n, self.source) == name),
-                "pattern" | "type_parameter" => any(node, &|n| {
-                    matches!(n.kind(), "simple_identifier" | "type_identifier")
-                        && spelling(n, self.source) == name
-                }),
-                "function_declaration"
-                | "class_declaration"
-                | "typealias_declaration"
-                | "associatedtype_declaration"
-                    if node != scope =>
-                {
-                    node.child_by_field_name("name")
-                        .is_some_and(|n| spelling(n, self.source) == name)
-                }
-                // `catch { ... }` introduces an implicit `error` binding.
-                "catch_block" => name == "error",
-                _ => false,
-            }
-        })
+        // Bound names per scope node are computed once and cached: the same
+        // owner scope is otherwise rescanned for every call site inside it.
+        let mut cache = self.bound_names.borrow_mut();
+        let names = cache
+            .entry(scope.id())
+            .or_insert_with(|| collect_bound_names(scope, self.source));
+        names.contains(name)
     }
 
     fn local_type(&self, name: &str) -> Option<Decl<'a>> {
-        let mut types = self.declarations.iter().filter(|d| {
-            d.is_type()
-                && d.node.parent().is_some_and(|p| p.kind() == "source_file")
-                && spelling(d.name, self.source) == name
-        });
-        let target = *types.next()?;
-        types.next().is_none().then_some(target)
+        match self.types_by_name.get(name).map(Vec::as_slice) {
+            Some([target]) => Some(*target),
+            _ => None,
+        }
     }
 
     fn type_reference(&self, site: Node<'_>) -> Option<(Decl<'a>, Decl<'a>)> {
@@ -514,14 +611,15 @@ impl<'a> Proof<'a> {
                 return None;
             }
             // Nested typealiases and associated types can hide a top-level type.
-            if self.declarations.iter().any(|d| {
-                d.node != target.node
-                    && d.node != owner.node
-                    && d.is_type()
-                    && spelling(d.name, self.source) == name
-                    && d.node
-                        .parent()
-                        .is_some_and(|p| contains(node, p) && p.kind() != "source_file")
+            if self.by_name.get(&name).is_some_and(|decls| {
+                decls.iter().any(|d| {
+                    d.node != target.node
+                        && d.node != owner.node
+                        && d.is_type()
+                        && d.node
+                            .parent()
+                            .is_some_and(|p| contains(node, p) && p.kind() != "source_file")
+                })
             }) {
                 return None;
             }
@@ -598,41 +696,15 @@ impl<'a> Proof<'a> {
         if !self.plain_nominal(nominal) {
             return None;
         }
-        let type_name = spelling(nominal.name, self.source);
-        // Constrained extensions may supply different overloads or conformances.
-        for ext in self
-            .declarations
-            .iter()
-            .filter(|d| declaration_kind(d.node) == "extension")
-        {
-            // A qualified or aliased extension may add overloads to this very
-            // nominal. Without semantic type expansion its identity is unknown.
-            let parts = children(ext.name);
-            let [part] = parts.as_slice() else {
-                return None;
-            };
-            if part.kind() != "type_identifier"
-                || self
-                    .local_type(&spelling(*part, self.source))
-                    .is_some_and(|d| d.node.kind() == "typealias_declaration")
-            {
-                return None;
-            }
-            if text(ext.name, self.source) == type_name && !self.plain_nominal(*ext) {
-                return None;
-            }
+        let span = nominal.span();
+        if self.blocked_nominals.contains(&(span.start, span.end)) {
+            return None;
         }
         Some(
-            self.declarations
-                .iter()
-                .filter(|d| {
-                    spelling(d.name, self.source) == name
-                        && self
-                            .nominal_for(**d)
-                            .is_some_and(|n| n.span() == nominal.span())
-                })
-                .copied()
-                .collect(),
+            self.members_index
+                .get(&(span.start, span.end, name.to_owned()))
+                .cloned()
+                .unwrap_or_default(),
         )
     }
 
@@ -765,14 +837,13 @@ impl<'a> Proof<'a> {
             self.members(nominal, &name)?
         } else {
             // Global variables/closures and types share the value lookup scope.
-            self.declarations
-                .iter()
-                .filter(|d| {
-                    d.node.parent().is_some_and(|p| p.kind() == "source_file")
-                        && spelling(d.name, self.source) == name
-                })
-                .copied()
-                .collect()
+            self.by_name.get(&name).map_or_else(Vec::new, |decls| {
+                decls
+                    .iter()
+                    .copied()
+                    .filter(|d| d.node.parent().is_some_and(|p| p.kind() == "source_file"))
+                    .collect()
+            })
         };
         let mut matching = Vec::new();
         for candidate in candidates {

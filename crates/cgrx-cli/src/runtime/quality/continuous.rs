@@ -1,5 +1,6 @@
 //! Bounded producer lifecycle, cross-process locks and source-independent triage.
 use super::*;
+use std::io::Write as _;
 use std::{
     fs::{File, OpenOptions},
     sync::{
@@ -18,11 +19,17 @@ fn now() -> u64 {
 }
 pub struct QualityWorker {
     stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<()>, Condvar)>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
     join: Option<thread::JoinHandle<()>>,
     interval: Duration,
 }
 impl QualityWorker {
+    /// Coalesce edits, including publications during an in-flight scan.
+    pub fn request_refresh(&self) {
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_one();
+    }
+
     #[must_use]
     pub fn interval(&self) -> Duration {
         self.interval
@@ -31,7 +38,7 @@ impl QualityWorker {
 impl Drop for QualityWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.wake.1.notify_all();
+        self.request_refresh();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -79,14 +86,26 @@ impl Runtime {
             ));
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, bytes)
-            .and_then(|_| fs::rename(&tmp, path))
-            .map_err(|_| {
-                error(
-                    "cgrx.quality_state_io",
-                    "cannot atomically write quality state",
-                )
-            })
+        // fsync the temp file before rename and the directory after, so a
+        // crash cannot leave a torn or vanished status file behind.
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        written.map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            error(
+                "cgrx.quality_state_io",
+                "cannot atomically write quality state",
+            )
+        })
     }
     pub(super) fn quality_check_cancel(&self) -> Result<(), RuntimeError> {
         if self
@@ -98,7 +117,7 @@ impl Runtime {
                 && !self
                     .publication
                     .pin()
-                    .is_some_and(|pin| Arc::ptr_eq(&pin.stored, &self.stored.0)))
+                    .is_some_and(|pin| Arc::ptr_eq(&pin.stored, &self.stored.graph)))
         {
             return Err(error(
                 "cgrx.quality_cancelled",
@@ -109,7 +128,7 @@ impl Runtime {
     }
     pub fn start_quality_worker(&self, root: &Path) -> QualityWorker {
         let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let stopped = stop.clone();
         let signaled = wake.clone();
         let state = self.state_root.clone();
@@ -169,7 +188,8 @@ impl Runtime {
                     }
                 }
                 let guard = signaled.0.lock().unwrap();
-                let _wait = signaled.1.wait_timeout_while(guard, interval, |_| !stopped.load(Ordering::Acquire));
+                let (mut pending, _) = signaled.1.wait_timeout_while(guard, interval, |pending| !*pending && !stopped.load(Ordering::Acquire)).unwrap();
+                *pending = false;
             }
             if lease.is_some() {
                 let _ = Runtime::quality_write_json(&status_path, &json!({
@@ -203,13 +223,14 @@ impl Runtime {
             quality_cancel: Some(stopped),
             quality_deadline: Some(Instant::now() + Duration::from_secs(10)),
             state_root: state.to_path_buf(),
-            stored: RuntimeGraph(pin.stored),
+            stored: RuntimeGraph::new(pin.stored),
             publication,
             similarity_background: SimilarityBackground::ready(
                 base_snapshot.clone(),
                 Default::default(),
             ),
             architecture_cache: Default::default(),
+            search_pages: Default::default(),
             bm25_cache: Default::default(),
             base_snapshot,
             base_path_hashes: Default::default(),
@@ -217,8 +238,11 @@ impl Runtime {
             refresh_input_bytes: 0,
             source_fingerprints: Default::default(),
             ts_verified_fingerprints: Default::default(),
+            ts_probes: None,
+            excluded_edits: Default::default(),
             base_traversal_truncated: false,
             untracked_scan_cache: None,
+            status_index: Default::default(),
             swift_compiler: Default::default(),
         }
     }

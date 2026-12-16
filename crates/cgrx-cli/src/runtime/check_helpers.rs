@@ -25,6 +25,12 @@ pub(super) fn check_index_coverage(
             "coverage limit must be from 1 to 500",
         ));
     }
+    if paths.len() + scopes.len() > 500 {
+        return Err(RuntimeError::new(
+            "cgrx.invalid_arguments",
+            "at most 500 paths and scopes may be checked at once",
+        ));
+    }
     if paths.is_empty() && scopes.is_empty() {
         return Err(RuntimeError::new(
             "cgrx.invalid_arguments",

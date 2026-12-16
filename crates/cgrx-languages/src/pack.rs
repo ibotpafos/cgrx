@@ -507,29 +507,74 @@ pub(crate) fn normalize_extraction(extraction: &mut Extraction) {
     extraction.unresolved.dedup();
 }
 
+thread_local! {
+    static RECURSION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII recursion bound for pack helper functions that descend tree-sitter
+/// trees: past the cap the helper abstains (its callers already treat
+/// missing/false as unresolved) instead of overflowing the stack.
+pub(crate) struct DepthGuard;
+
+impl DepthGuard {
+    pub(crate) fn enter() -> Self {
+        RECURSION_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        DepthGuard
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        RECURSION_DEPTH.with(|depth| depth.get() > 512)
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        RECURSION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Iterative pre-order walk: explicit stack so pathologically nested trees
+/// cannot overflow the call stack (an abort, unlike a panic, is uncatchable).
 pub(crate) fn walk_with<'tree>(
-    node: Node<'tree>,
+    root: Node<'tree>,
     source: &[u8],
     extraction: &mut Extraction,
     inside_error: bool,
     classify: &mut impl FnMut(Node<'tree>, &[u8], &mut Extraction),
 ) {
-    let covered_by_error = inside_error || node.is_error() || node.is_missing();
-    if node.is_error() || node.is_missing() {
-        let span = Span::from(node);
-        extraction.parser_error_ranges.push(span);
-        extraction.unresolved.push(Unresolved {
-            kind: UnresolvedKind::ParserError,
-            span,
-            text: text(node, source),
-        });
+    let mut stack = vec![(root, inside_error)];
+    while let Some((node, inside_error)) = stack.pop() {
+        let covered_by_error = inside_error || node.is_error() || node.is_missing();
+        if node.is_error() || node.is_missing() {
+            let span = Span::from(node);
+            extraction.parser_error_ranges.push(span);
+            extraction.unresolved.push(Unresolved {
+                kind: UnresolvedKind::ParserError,
+                span,
+                text: text(node, source),
+            });
+        }
+        if !covered_by_error {
+            classify(node, source, extraction);
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, covered_by_error));
+        }
     }
-    if !covered_by_error {
-        classify(node, source, extraction);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_with(child, source, extraction, covered_by_error, classify);
+}
+
+/// Iterative pre-order visit over named children (shared by all packs).
+pub(crate) fn visit<'tree>(root: Node<'tree>, apply: &mut impl FnMut(Node<'tree>)) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        apply(node);
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 

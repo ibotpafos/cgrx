@@ -652,10 +652,17 @@ impl MemoryStore {
         let _lock = acquire_writer_lock(&self.root)?;
         let mut memory = self.open_agent_memory(&_lock)?;
         let versions = read_versions(&mut memory)?;
-        let current = latest(&versions)
-            .remove(id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "memory not found"))?
-            .1;
+        let current = match latest(&versions).remove(id) {
+            Some((_, record)) => record,
+            None => {
+                // A previous forget may have committed but failed to reach
+                // backup cleanup; retrying forget must still clean the orphan.
+                // Propagate failures: swallowing them would report a clean
+                // NotFound while forgotten content survives on disk.
+                self.remove_legacy_backup(id)?;
+                return Err(io::Error::new(io::ErrorKind::NotFound, "memory not found"));
+            }
+        };
         if current.version != expected_version {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -673,9 +680,11 @@ impl MemoryStore {
                 removed += 1;
             }
         }
-        self.commit_agent_write(memory, pending)?;
+        // Remove the legacy backup BEFORE committing: after the commit the
+        // record is gone, so a cleanup failure could never be retried.
         self.remove_legacy_backup(id)
             .map_err(|error| PendingAgentWrite::Forget(id, expected_version).uncertain(error))?;
+        self.commit_agent_write(memory, pending)?;
         Ok(removed)
     }
 
@@ -923,15 +932,17 @@ impl MemoryStore {
         }
         if !dry_run && !removed_frames.is_empty() {
             drop(memory);
+            // Backups first: after publishing, a cleanup failure could not
+            // be retried (the records would no longer look expired).
+            for id in &expired {
+                self.remove_legacy_backup(id)?;
+            }
             self.edit_agent_copy(&retained_versions, |memory| {
                 for &frame in &removed_frames {
                     memory.delete_frame(frame).map_err(memvid_backend_error)?;
                 }
                 Ok(())
             })?;
-            for id in expired {
-                self.remove_legacy_backup(&id)?;
-            }
         }
         Ok(report)
     }
@@ -1227,6 +1238,15 @@ impl MemoryStore {
                 if pending_wal {
                     detach_sketch_before_replay(&snapshot.0)?;
                 }
+                // Baseline BEFORE Memvid replays the WAL on open: replay is
+                // the only known-lossy step, so a post-replay inventory
+                // compared against itself would prove nothing. Sketch detach
+                // above only drops the derived index, so a read-only open
+                // after it still inventories the pre-replay committed records.
+                let mut baseline_memory =
+                    Memvid::open_read_only(&snapshot.0).map_err(memvid_backend_error)?;
+                let baseline_versions = read_versions(&mut baseline_memory)?;
+                drop(baseline_memory);
                 let mut memory = open(&snapshot.0).map_err(memvid_backend_error)?;
                 if pending_wal {
                     // Memvid can retain stale frame bounds in the handle that replayed the WAL.
@@ -1262,6 +1282,27 @@ impl MemoryStore {
                 {
                     return Err(invalid_data(
                         "recovered memory changed history, metadata or embeddings on close",
+                    ));
+                }
+                let baseline_inventory =
+                    record_inventory(baseline_versions.iter().map(|(_, record)| record))?;
+                let recovered_inventory =
+                    record_inventory(actual.iter().map(|(_, record)| record))?;
+                let forgotten_inventory = record_inventory(
+                    baseline_versions
+                        .iter()
+                        .filter(|(_, record)| {
+                            matches!(pending, Some(PendingAgentWrite::Forget(id, _)) if &record.decision.id == id)
+                        })
+                        .map(|(_, record)| record),
+                )?;
+                let baseline_preserved = baseline_inventory.iter().all(|(fp, count)| {
+                    forgotten_inventory.contains_key(fp)
+                        || recovered_inventory.get(fp).copied().unwrap_or(0) >= *count
+                });
+                if !baseline_preserved {
+                    return Err(invalid_data(
+                        "recovery lost committed records outside the pending write",
                     ));
                 }
                 Ok(actual)
@@ -1539,7 +1580,59 @@ impl MemoryStore {
     }
 }
 
+/// Namespace persisted code passages by model revision and encoding contract.
+pub fn code_model_key() -> Option<blake3::Hash> {
+    let repo = model_cache().join(format!("models--{}", MODEL.replace('/', "--")));
+    let revision = fs::read_to_string(repo.join("refs/main")).ok()?;
+    let revision = revision.trim();
+    (!revision.is_empty())
+        .then(|| blake3::hash(format!("cgrx-e5-passage-v1:{MODEL}:{revision}").as_bytes()))
+}
+
+/// Code search is optional. Do not initialize a download on a code-only request.
+pub fn code_model_available() -> bool {
+    if !matches!(
+        std::env::var("CGRX_MEMORY_EMBEDDINGS").as_deref(),
+        Ok("on" | "true" | "1") | Err(std::env::VarError::NotPresent)
+    ) {
+        return false;
+    }
+    let repo = model_cache().join(format!("models--{}", MODEL.replace('/', "--")));
+    let Ok(revision) = fs::read_to_string(repo.join("refs/main")) else {
+        return false;
+    };
+    let base = repo.join("snapshots").join(revision.trim());
+    [
+        "onnx/model.onnx",
+        "tokenizer.json",
+        "config.json",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+    ]
+    .iter()
+    .all(|f| base.join(f).is_file())
+}
+
+/// Reuse the memory model and its configured inference isolation.
+pub fn code_embeddings(texts: &[String], query: bool) -> io::Result<Vec<Vec<f32>>> {
+    if texts.is_empty() || texts.len() > 128 || !code_model_available() {
+        return Err(invalid_input("code embedding batch unavailable"));
+    }
+    let prefix = if query { "query" } else { "passage" };
+    let texts: Vec<_> = texts.iter().map(|t| format!("{prefix}: {t}")).collect();
+    crate::embedding_worker::embed_batch(&texts).unwrap_or_else(|| embed_local_batch(&texts))
+}
+
 pub(super) fn embed_local(text: &str) -> io::Result<Vec<f32>> {
+    embed_local_batch(&[text.to_owned()])?
+        .pop()
+        .ok_or_else(|| invalid_data("missing embedding"))
+}
+
+pub(super) fn embed_local_batch(texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+    if texts.is_empty() || texts.len() > 128 {
+        return Err(invalid_input("invalid embedding batch"));
+    }
     let mut guard = EMBEDDER
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1550,18 +1643,19 @@ pub(super) fn embed_local(text: &str) -> io::Result<Vec<f32>> {
             .with_show_download_progress(false);
         *guard = Some(TextEmbedding::try_new(options).map_err(memvid_error)?);
     }
-    let mut vectors = guard
+    let vectors = guard
         .as_mut()
         .expect("initialized model")
-        .embed(vec![text.to_owned()], Some(1))
+        .embed(texts.to_vec(), Some(16))
         .map_err(memvid_error)?;
-    let vector = vectors
-        .pop()
-        .ok_or_else(|| invalid_data("embedding model returned no vector"))?;
-    if vector.len() != 384 || vector.iter().any(|v| !v.is_finite()) {
+    if vectors.len() != texts.len()
+        || vectors
+            .iter()
+            .any(|vector| vector.len() != 384 || vector.iter().any(|v| !v.is_finite()))
+    {
         return Err(invalid_data("invalid multilingual embedding"));
     }
-    Ok(vector)
+    Ok(vectors)
 }
 
 fn duplicate_publication(

@@ -322,6 +322,33 @@ fn dependency_proofs_withdraw_on_export_source_or_resolution_changes_and_restore
 }
 
 #[test]
+fn reopened_dependencies_recheck_case_collisions_including_inventory_only_files() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import type {Payload} from './types'; export function caller(x: Payload) {}",
+        ),
+        ("types.ts", "export type Payload = string;"),
+    ]);
+    let original = f.stored();
+    let mut blocker = original["ts_files"]["types.ts"].clone();
+    blocker["inventory_only"] = serde_json::json!(true);
+    // Publish a second spelling even on case-insensitive filesystems.
+    for (path, expected) in [("Other.ts", 1), ("Types.ts", 0), ("elsewhere.ts", 1)] {
+        let mut nodes = original.clone();
+        nodes["ts_files"][path] = blocker.clone();
+        publish_metadata(&mut f, nodes);
+        for kind in ["IMPORTS", "REFERENCES"] {
+            assert_eq!(
+                dependency_targets(&f, kind).len(),
+                expected,
+                "{path} {kind}"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_or_hash_mismatched_dependency_ledger_never_retains_a_proven_arc() {
     for missing in [true, false] {
         let mut f = Fixture::new(&[
@@ -1012,6 +1039,65 @@ fn nested_repository_candidate_is_presence_only() {
 }
 
 #[test]
+fn asset_import_does_not_create_config_paths_inside_a_file() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './icon.svg'; function caller(){ target(); }",
+        ),
+        ("icon.svg", "<svg/>"),
+    ]);
+    f.refresh();
+    let first = f.runtime.changed_paths();
+    f.refresh();
+    assert_eq!(f.runtime.changed_paths(), first);
+    assert!(
+        !first
+            .iter()
+            .any(|p| p.starts_with("icon.svg/") && p.ends_with("config.json"))
+    );
+}
+
+#[test]
+fn removed_ignored_manifest_leaves_inventory_after_import_is_removed() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './worker'; function caller(){ target(); }",
+        ),
+        (".gitignore", "worker/\n"),
+    ]);
+    fs::create_dir(f.root.join("worker")).unwrap();
+    fs::write(f.root.join("worker/package.json"), "{}").unwrap();
+    f.refresh();
+    let manifest = "worker/package.json".to_owned();
+    assert!(f.runtime.changed_paths().contains(&manifest));
+    fs::write(f.root.join("main.ts"), "function caller() {}").unwrap();
+    fs::remove_file(f.root.join(&manifest)).unwrap();
+    f.refresh();
+    assert!(!f.runtime.changed_paths().contains(&manifest));
+}
+
+#[test]
+fn ignored_source_added_after_index_stays_inventory_only_until_git_reports_it() {
+    let mut f = Fixture::new(&[
+        (
+            "main.ts",
+            "import { target } from './worker'; function caller(){ target(); }",
+        ),
+        (".gitignore", "worker.ts\n"),
+    ]);
+    fs::write(f.root.join("worker.ts"), "export function target() {}").unwrap();
+    f.refresh();
+    assert!(f.targets().is_empty());
+    f.refresh();
+    assert!(f.targets().is_empty());
+    fs::write(f.root.join(".gitignore"), "").unwrap();
+    f.refresh();
+    assert_eq!(f.targets(), ["worker.ts"]);
+}
+
+#[test]
 fn ignored_source_promotes_when_git_makes_same_bytes_eligible() {
     let mut f = Fixture::new(&[
         (
@@ -1161,6 +1247,24 @@ fn gd_config_alias_workspace_chain_exact_identity() {
 }
 
 #[test]
+fn gd_config_alias_committed_head_index_keeps_cross_file_calls() {
+    let mut f = gd_alias_fixture();
+    // Dirty the worktree so committed-head content differs from disk: the
+    // committed tsconfig (workspace extends + paths) must still prove calls.
+    fs::write(
+        f.root.join("apps/CRM/tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    let state = f.root.parent().unwrap().join("gd-committed-state");
+    let _ = fs::remove_dir_all(&state);
+    Runtime::index_committed_head(&f.root, &state).unwrap();
+    f.runtime = Runtime::open(&state).unwrap();
+    assert_eq!(gd_targets(&f), ["apps/CRM/utils/time.utils.ts"]);
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[test]
 fn gd_config_alias_retarget_delete_and_hash_dependencies() {
     let mut f = gd_alias_fixture();
     let stored = f.stored();
@@ -1300,6 +1404,8 @@ fn gd_config_alias_symlink_config_dependency_and_candidate() {
         "apps/CRM/tsconfig.json",
         "apps/CRM/utils/time.utils.ts",
     ] {
+        f.refresh();
+        f.refresh();
         let p = f.root.join(path);
         let original = fs::read(&p).unwrap();
         fs::write(f.root.join("copy"), &original).unwrap();
@@ -1386,6 +1492,8 @@ fn gd_config_alias_noop_refresh_stable_generation() {
 #[test]
 fn gd_config_alias_nearer_installed_config_package_abstains() {
     let mut f = gd_alias_fixture();
+    f.refresh();
+    f.refresh();
     let dir = f.root.join("apps/CRM/node_modules/@repo/tsconfig");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("package.json"), r#"{"name":"@repo/tsconfig"}"#).unwrap();

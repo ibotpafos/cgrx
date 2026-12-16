@@ -816,10 +816,10 @@ impl super::Runtime {
         self.get_code_snippet_selected(SymbolSelector::new(symbol, path))
     }
 
-    pub fn get_code_snippet_selected(
+    fn snippet_document(
         &self,
         selector: SymbolSelector<'_>,
-    ) -> Result<Value, RuntimeError> {
+    ) -> Result<&super::StoredDocument, RuntimeError> {
         let symbol = selector.symbol;
         let path = selector.path;
         let symbol = symbol.trim();
@@ -830,7 +830,14 @@ impl super::Runtime {
             ));
         }
         let matches = matching_symbol_documents(&self.stored, symbol, path);
-        let document = self.select_document(selector, matches)?;
+        self.select_document(selector, matches)
+    }
+
+    pub fn get_code_snippet_selected(
+        &self,
+        selector: SymbolSelector<'_>,
+    ) -> Result<Value, RuntimeError> {
+        let document = self.snippet_document(selector)?;
         Ok(json!({
             "snapshot":self.stored.snapshot,
             "node_id":document.node_id,
@@ -844,6 +851,107 @@ impl super::Runtime {
             "source":document.search_text,
             "provenance":document.provenance
         }))
+    }
+
+    /// Resolve every selector against the same refreshed index. Preview only.
+    pub fn snippet_batch(
+        &self,
+        root: Option<&Path>,
+        selectors: &[SymbolSelector<'_>],
+        edits: &[(Hash32, &str)],
+    ) -> Result<Value, RuntimeError> {
+        let invalid = |message| RuntimeError::new("cgrx.invalid_arguments", message);
+        if !(1..=16).contains(&selectors.len())
+            || (!edits.is_empty() && edits.len() != selectors.len())
+        {
+            return Err(invalid(
+                "expected 1–16 selectors and either zero or one edit per selector",
+            ));
+        }
+        if edits.is_empty() {
+            let mut items = Vec::new();
+            let mut bytes = 0;
+            for &selector in selectors {
+                let mut item = self.get_code_snippet_selected(selector)?;
+                bytes += item["source"].as_str().map_or(0, str::len);
+                if bytes > 1024 * 1024 {
+                    return Err(invalid("batch exceeds 1 MiB of source; split the request"));
+                }
+                item.as_object_mut()
+                    .expect("snippet object")
+                    .remove("snapshot");
+                items.push(item);
+            }
+            return Ok(json!({"snapshot":self.snapshot(),"items":items}));
+        }
+        let root = root.ok_or_else(|| invalid("patch preview requires a working tree"))?;
+        let mut files = BTreeMap::new();
+        for (&selector, &(hash, replacement)) in selectors.iter().zip(edits) {
+            let doc = self.snippet_document(selector)?;
+            let path = doc.path.as_str();
+            if path.trim() != path
+                || path.contains(['\n', '\r', '\\'])
+                || replacement.contains(['\r', '\0'])
+            {
+                return Err(invalid("unsupported patch path or replacement"));
+            }
+            if self.stored.path_hashes.get(path) != Some(&hash) {
+                return Err(RuntimeError::new(
+                    "cgrx.stale_snapshot",
+                    "source_hash changed; read the batch again",
+                ));
+            }
+            files.entry(path).or_insert_with(Vec::new).push((
+                doc.body_start,
+                doc.body_end,
+                hash,
+                replacement,
+            ));
+        }
+        let mut patch = String::from("*** Begin Patch\n");
+        let mut bytes = 0;
+        for (path, mut changes) in files {
+            let text = super::ast_search::source(root, path, changes[0].2, &mut bytes)?
+                .ok_or_else(|| invalid("patch source exceeds the read limit or is not UTF-8"))?;
+            if text.contains(['\r', '\0']) || !text.ends_with('\n') {
+                return Err(invalid("patch preview requires LF-terminated text"));
+            }
+            patch.push_str(&format!("*** Update File: {path}\n"));
+            changes.sort_unstable_by_key(|item| item.0);
+            let mut cursor = 0;
+            for (start, end, _, replacement) in changes {
+                if start >= end || text.get(start..end).is_none() {
+                    return Err(invalid("invalid symbol range"));
+                }
+                let left = text[..start].rfind('\n').map_or(0, |i| i + 1);
+                let right = end + text[end..].find('\n').unwrap_or(text.len() - end);
+                let old = &text[left..right];
+                if left < cursor
+                    || old.trim().is_empty()
+                    || text.match_indices(old).nth(1).is_some()
+                {
+                    return Err(invalid("overlapping or ambiguous source lines"));
+                }
+                let new = format!("{}{}{}", &text[left..start], replacement, &text[end..right]);
+                if new == old {
+                    return Err(invalid("replacement leaves source unchanged"));
+                }
+                patch.push_str("@@\n");
+                for (prefix, block) in [('-', old), ('+', new.as_str())] {
+                    for line in block.split('\n') {
+                        patch.push(prefix);
+                        patch.push_str(line);
+                        patch.push('\n');
+                    }
+                }
+                if patch.len() > 1024 * 1024 {
+                    return Err(invalid("patch exceeds 1 MiB; split the request"));
+                }
+                cursor = right + 1;
+            }
+        }
+        patch.push_str("*** End Patch\n");
+        Ok(json!({"snapshot":self.snapshot(),"patch":patch}))
     }
 }
 

@@ -85,6 +85,8 @@ For an example, the pending-journal regression fixture contains 20 history recor
 
 Project memory requires an attached repository backend. Multi-repo calls require the absolute Git worktree root in `repo`. Single-repo mode derives it and accepts `repo` only when it matches. The server refreshes its snapshot before project memory operations. `standard` and `full` expose memory commands. `minimal` exposes only recall.
 
+On an indexed worktree, multi-repo mode can answer `memory_recall` without code and `memory_record` without a symbol from a verified snapshot when the graph is unloaded. Call these tools directly. The server checks worktree changes first and opens the full graph when needed, including for `include_code: true` or symbol binding. Only the server writes memory, so a failed snapshot check cannot cause a duplicate write.
+
 ### Record
 
 Call `memory_record`:

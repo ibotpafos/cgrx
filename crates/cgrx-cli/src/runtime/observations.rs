@@ -145,9 +145,18 @@ impl Runtime {
         let mut ambiguous = 0_u64;
         let mut unresolved = 0_u64;
         let mut gaps = Vec::new();
+        let mut source_cache: BTreeMap<String, (Vec<u8>, Vec<usize>)> = BTreeMap::new();
         for observation in &normalized.observations {
-            let source = self.resolve_runtime_endpoint(&canonical_root, &observation.caller)?;
-            let target = self.resolve_runtime_endpoint(&canonical_root, &observation.callee)?;
+            let source = self.resolve_runtime_endpoint(
+                &canonical_root,
+                &observation.caller,
+                &mut source_cache,
+            )?;
+            let target = self.resolve_runtime_endpoint(
+                &canonical_root,
+                &observation.callee,
+                &mut source_cache,
+            )?;
             match (source, target) {
                 (
                     Resolution::Unique(source, source_resolution),
@@ -619,6 +628,7 @@ impl Runtime {
         &self,
         root: &Path,
         endpoint: &RuntimeEndpoint,
+        cache: &mut BTreeMap<String, (Vec<u8>, Vec<usize>)>,
     ) -> Result<Resolution, RuntimeError> {
         let path = endpoint
             .file
@@ -631,21 +641,49 @@ impl Runtime {
             .iter()
             .filter(|document| document.provenance == "SYNTAX");
         if let (Some(path), Some(line)) = (path.as_deref(), endpoint.line) {
-            let source = fs::read(root.join(path))
-                .map_err(|error| RuntimeError::new("cgrx.runtime_source", error.to_string()))?;
-            let actual_hash = cgrx_core::Hash32(*blake3::hash(&source).as_bytes());
-            if self.stored.path_hashes.get(path) != Some(&actual_hash) {
-                return Err(RuntimeError::new(
+            let stale = || {
+                RuntimeError::new(
                     "cgrx.runtime_source_stale",
                     format!("runtime path {path} does not match the active graph generation"),
-                ));
-            }
-            let offset = line_offset(&source, line).ok_or_else(|| {
-                RuntimeError::new(
-                    "cgrx.invalid_runtime_evidence",
-                    format!("line {line} is outside {path}"),
                 )
-            })?;
+            };
+            // Hash identity first: absent or oversized paths are rejected
+            // without reading them into memory once per observation.
+            let Some(&expected_hash) = self.stored.path_hashes.get(path) else {
+                return Err(stale());
+            };
+            if !cache.contains_key(path) {
+                let absolute = root.join(path);
+                let metadata = fs::metadata(&absolute)
+                    .map_err(|error| RuntimeError::new("cgrx.runtime_source", error.to_string()))?;
+                if metadata.len() > super::MAX_INDEXED_SOURCE_BYTES {
+                    return Err(stale());
+                }
+                let source = fs::read(&absolute)
+                    .map_err(|error| RuntimeError::new("cgrx.runtime_source", error.to_string()))?;
+                let actual_hash = cgrx_core::Hash32(*blake3::hash(&source).as_bytes());
+                if actual_hash != expected_hash {
+                    return Err(stale());
+                }
+                let mut starts = vec![0_usize];
+                starts.extend(
+                    source
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, byte)| (*byte == b'\n').then_some(at + 1)),
+                );
+                cache.insert(path.to_owned(), (source, starts));
+            }
+            let (source, starts) = cache.get(path).expect("source was just cached");
+            let offset = line
+                .checked_sub(1)
+                .and_then(|index| starts.get(index as usize).copied())
+                .ok_or_else(|| {
+                    RuntimeError::new(
+                        "cgrx.invalid_runtime_evidence",
+                        format!("line {line} is outside {path}"),
+                    )
+                })?;
             let line_end = source[offset..]
                 .iter()
                 .position(|byte| *byte == b'\n')
@@ -1075,22 +1113,6 @@ fn normalize_runtime_path(path: &str) -> Result<String, RuntimeError> {
         })
         .collect::<Vec<_>>()
         .join("/"))
-}
-
-fn line_offset(source: &[u8], line: u32) -> Option<usize> {
-    if line == 0 {
-        return None;
-    }
-    let mut current = 1_u32;
-    for (offset, byte) in source.iter().enumerate() {
-        if current == line {
-            return Some(offset);
-        }
-        if *byte == b'\n' {
-            current += 1;
-        }
-    }
-    (current == line).then_some(source.len())
 }
 
 fn terminal_name(value: &str) -> &str {

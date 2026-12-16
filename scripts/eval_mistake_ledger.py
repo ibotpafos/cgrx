@@ -78,8 +78,16 @@ def trace_callees(binary, repo, caller, path, relation_kind="CALLS"):
     by_id = {}
     for line in result.stdout.splitlines():
         response = json.loads(line)
-        if isinstance(response.get("id"), int):
-            by_id[response["id"]] = response
+        request_id = response.get("id")
+        if type(request_id) is not int:
+            continue  # notifications carry no id
+        if request_id not in (1, 2) or request_id in by_id:
+            raise RuntimeError("unexpected or duplicate MCP response id")
+        by_id[request_id] = response
+    if set(by_id) != {1, 2}:
+        raise RuntimeError("missing MCP responses")
+    if "error" in by_id[1] or not isinstance(by_id[1].get("result"), dict):
+        raise RuntimeError("MCP initialize failed")
     response = by_id.get(2)
     if response is None or "error" in response or response["result"].get("isError"):
         raise RuntimeError(f"trace failed: {response}")

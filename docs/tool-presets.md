@@ -9,13 +9,17 @@ managed calls may refresh persistent indexes and session state.
 | Preset | Count | Tools |
 | --- | ---: | --- |
 | `minimal` | 10 | `status`, `memory_recall`, `search_graph`, `get_outline`, `trace_path`, `find_usages`, `get_code_snippet`, `check_index_coverage`, `check_framework_gates`, `check_security_gates` |
-| `standard` | 17 (+ Papr) | `minimal` + `orient`, `papr_search_calls`, `expand`, `get_architecture`, `memory_record`, `memory_record_batch`, `memory_update`, `memory_forget` |
-| `full` | 26 (+ Papr) | `standard` + `scan_risks`, `check_change_gates`, `check_repository_gates`, `ingest_runtime_evidence`, `suggest_refactors`, `list_quality_candidates`, `get_candidate_details`, `get_quality_index_status`, `update_quality_candidate_status` |
+| `standard` | 27 (+ Papr) | `minimal` + `orient`, `prepare_task_context`, `prepare_change_plan`, `prepare_edit_bundle`, `diagnose_failure`, `prepare_fix`, `review_change`, `generate_test_plan`, `find_implementation_examples`, `analyze_change_impact`, `validate_change`, `papr_search_calls`, `expand`, `get_architecture`, `memory_record`, `memory_record_batch`, `memory_update`, `memory_forget` |
+| `full` | 36 (+ Papr) | `standard` + `scan_risks`, `check_change_gates`, `check_repository_gates`, `ingest_runtime_evidence`, `suggest_refactors`, `list_quality_candidates`, `get_candidate_details`, `get_quality_index_status`, `update_quality_candidate_status` |
 
 Both serving modes default to **standard**. To keep using tools from the
 previous multi-repository default, add `--toolset full` to the server arguments
 and restart the MCP connection. Use `list_quality_candidates` with
 `kind: "dead_code"` for dead-code triage.
+
+Both presets expose [validate_change](../README.md#validate-a-change).
+Execution requires a trusted configuration for that exact worktree and
+an explicit `run: true` request.
 
 To add `papr_search_calls` to `standard` or `full`, configure `CGRX_PAPR_SOCKET` and
 restart the connection. See [Papr provider setup](papr.md).

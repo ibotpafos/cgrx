@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path, PurePosixPath
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -307,11 +308,10 @@ def main():
         report = measured[0][0]
         require(all(candidate == report for candidate, _ in measured[1:]), "candidate output changed between samples")
         latencies = [elapsed for _, elapsed in measured]
-        ordered = sorted(latencies)
         report["benchmark"] = {
             "samples": args.samples,
             "latency_ms": latencies,
-            "median_ms": ordered[len(ordered) // 2],
+            "median_ms": statistics.median(latencies),
             "deterministic": True,
             "scope": "one fresh multi-repo MCP process per sample",
         }

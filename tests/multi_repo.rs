@@ -311,8 +311,17 @@ fn multi_repo_lazy_schema_and_notifications() {
     );
     let r = m.rpc("tools/list", json!({}));
     let ts = r["result"]["tools"].as_array().unwrap();
-    assert_eq!(ts.len(), 26);
-    for name in ["list_quality_candidates", "get_candidate_details"] {
+    assert_eq!(ts.len(), 36);
+    for name in [
+        "list_quality_candidates",
+        "get_candidate_details",
+        "prepare_edit_bundle",
+        "diagnose_failure",
+        "review_change",
+        "prepare_fix",
+        "generate_test_plan",
+        "find_implementation_examples",
+    ] {
         assert!(ts.iter().any(|t| t["name"] == name));
     }
     for t in ts {
@@ -578,6 +587,131 @@ fn multi_repo_memory_survives_eviction_restart_and_checks_current_sources() {
     assert!(!logged.contains("private-parser"));
     assert!(!logged.contains("checked changed source"));
     assert!(!logged.contains(&id));
+}
+
+#[test]
+fn snippet_batches_preserve_order_and_preview_only_verified_edits() {
+    let d = Dir::new();
+    let original = "fn first() {}\nfn second() {}\n";
+    let repo = d.repo("batch", original);
+    fs::write(repo.join("extra.rs"), "fn third() {}\n").unwrap();
+    let mut m = Mcp::new(&d.0, "1", &d.0.join("batch.jsonl"));
+    let mut batch = |items: Value| m.tool("get_code_snippet", json!({"repo":repo,"symbols":items}));
+    let read = batch(json!([{"symbol":"second"},{"symbol":"third"},{"symbol":"first"}]));
+    let items = &read["result"]["structuredContent"]["items"];
+    assert_eq!(items[0]["source"], "fn second() {}", "{read}");
+    assert_eq!(items[1]["path"], "extra.rs");
+    let pinned = batch(json!([{"symbol":"second","symbol_ref":items[0]["symbol_ref"]}]));
+    assert_eq!(pinned["result"]["structuredContent"]["items"][0], items[0]);
+    error(
+        &batch(json!([{"symbol":"first"},{"symbol":"missing"}])),
+        "cgrx.symbol_not_found",
+    );
+    error(
+        &batch(json!([{"symbol":"first","replacement":"fn first() {}"}])),
+        "cgrx.invalid_arguments",
+    );
+    let edits = json!([{"symbol":"second","source_hash":items[0]["source_hash"],"replacement":"fn second() { first(); }"},
+        {"symbol":"third","source_hash":items[1]["source_hash"],"replacement":"fn third() { first(); }"},
+        {"symbol":"first","source_hash":items[2]["source_hash"],"replacement":"fn first() { return; }"}]);
+    let preview = batch(edits.clone());
+    assert_eq!(
+        preview["result"]["structuredContent"]["patch"],
+        "*** Begin Patch\n*** Update File: extra.rs\n@@\n-fn third() {}\n+fn third() { first(); }\n*** Update File: main.rs\n@@\n-fn first() {}\n+fn first() { return; }\n@@\n-fn second() {}\n+fn second() { first(); }\n*** End Patch\n",
+        "{preview}"
+    );
+    assert_eq!(fs::read_to_string(repo.join("main.rs")).unwrap(), original);
+    error(
+        &batch(json!([edits[0], edits[0]])),
+        "cgrx.invalid_arguments",
+    );
+    error(
+        &batch(json!([edits[0],{"symbol":"first"}])),
+        "cgrx.invalid_arguments",
+    );
+    error(&batch(json!([])), "cgrx.invalid_arguments");
+    error(
+        &batch(json!(vec![json!({"symbol":"first"}); 17])),
+        "cgrx.invalid_arguments",
+    );
+    fs::write(repo.join("extra.rs"), "fn third() { return; }\n").unwrap();
+    error(&batch(edits), "cgrx.stale_snapshot");
+    error(
+        &m.tool(
+            "get_code_snippet",
+            json!({"repo":repo,"symbol":"first","symbols":[{"symbol":"second"}]}),
+        ),
+        "cgrx.invalid_arguments",
+    );
+}
+
+#[test]
+fn oversize_frame_preserves_the_next_request() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
+        .args(["serve", "--multi-repo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&vec![b'x'; 16 * 1024 * 1024]).unwrap();
+    input
+        .write_all(b"xx\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n")
+        .unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[1]["id"], 42);
+}
+
+#[test]
+fn cold_memory_search_and_record_leave_graph_unloaded() {
+    let d = Dir::new();
+    let repo = d.repo("cold-memory", "fn parse() {}\n");
+    fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
+    let mut seed = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+    let snapshot =
+        seed.tool("status", json!({"repo":repo}))["result"]["structuredContent"]["snapshot"]
+            .clone();
+    drop(seed);
+    let log = d.0.join("cold.jsonl");
+    let mut m = Mcp::new(&d.0, "1", &log);
+    let saved = m.tool(
+        "memory_record",
+        json!({"repo":repo,"memory_kind":"semantic",
+        "path":"main.rs","fact":"Parser checkpoint.","confidence":1000,"source_kind":"code"}),
+    );
+    assert_eq!(
+        saved["result"]["structuredContent"]["snapshot"], snapshot,
+        "{saved}"
+    );
+    let search = json!({"repo":repo,"query":"Parser checkpoint"});
+    let found = m.tool("memory_recall", search.clone());
+    assert_eq!(
+        found["result"]["structuredContent"]["results"][0]["freshness"], "unchanged",
+        "{found}"
+    );
+    fs::write(repo.join("main.rs"), "fn renamed() {}\n").unwrap();
+    let stale = m.tool("memory_recall", search);
+    assert_eq!(
+        stale["result"]["structuredContent"]["results"],
+        json!([]),
+        "{stale}"
+    );
+    let code = m.tool("memory_recall", json!({"repo":repo,"include_code":true}));
+    assert!(code.get("result").is_some(), "{code}");
+    let caches: Vec<_> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["cache"].clone())
+        .collect();
+    assert_eq!(caches, ["none", "none", "none", "miss"]);
 }
 
 #[test]

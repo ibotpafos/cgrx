@@ -2,7 +2,7 @@
 #[cfg(feature = "experimental-javascript")]
 use crate::pack::{
     Edge, ExtractError, Extraction, LanguagePack, Provenance, RelationKind, Span, Symbol,
-    UnresolvedKind, normalize_extraction, text, unresolved, walk_with,
+    UnresolvedKind, normalize_extraction, text, unresolved, visit, walk_with,
 };
 #[cfg(feature = "experimental-javascript")]
 use crate::typescript::LexicalContext;
@@ -105,15 +105,6 @@ fn span(value: [usize; 2]) -> Span {
         end: value[1],
     }
 }
-#[cfg(feature = "experimental-javascript")]
-fn visit(node: Node<'_>, apply: &mut impl FnMut(Node<'_>)) {
-    apply(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit(child, apply);
-    }
-}
-
 #[cfg(feature = "experimental-javascript")]
 pub(crate) fn callable_name<'a>(node: Node<'a>, _source: &[u8]) -> Option<Node<'a>> {
     match node.kind() {

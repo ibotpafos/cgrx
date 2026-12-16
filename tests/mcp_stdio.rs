@@ -336,12 +336,8 @@ fn tools_list_advertises_bounded_graph_search_and_trace() {
             "rust",
             "c",
             "cpp",
-            "csharp",
-            "ruby",
             "php",
             "swift",
-            "scala",
-            "elixir",
             "kotlin"
         ])
     );

@@ -629,7 +629,7 @@ const fn lane_rank(lane: &str) -> u8 {
     }
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(super) fn is_test_path(path: &str) -> bool {
     path.contains("/tests/")
         || path.starts_with("tests/")
         || path.ends_with("_test.go")

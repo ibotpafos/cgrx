@@ -1,8 +1,10 @@
 //! MCP adapter over the local runtime.
+mod validation;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -20,6 +22,7 @@ pub(super) struct RuntimeMcpBackend {
     quality_worker: Option<cgrx_cli::QualityWorker>,
     quality_refresh_due: Option<Instant>,
     risk_baseline: Option<cgrx_cli::RiskBaseline>,
+    validation_cache: validation::Cache,
     runtime: Runtime,
     watch_root: Option<PathBuf>,
     managed_state: Option<PathBuf>,
@@ -106,6 +109,7 @@ impl RuntimeMcpBackend {
             orient_preparation_order: VecDeque::new(),
             next_handle_cursor: 0,
             risk_baseline: None,
+            validation_cache: Default::default(),
         }
     }
 
@@ -135,6 +139,7 @@ impl RuntimeMcpBackend {
             orient_preparation_order: VecDeque::new(),
             next_handle_cursor: 0,
             risk_baseline: None,
+            validation_cache: Default::default(),
         }
     }
 
@@ -210,6 +215,10 @@ impl RuntimeMcpBackend {
             self.risk_baseline = None;
         }
         if changed {
+            self.runtime.refresh_task_vectors();
+            if let Some(worker) = &self.quality_worker {
+                worker.request_refresh();
+            }
             self.expansions.clear();
             self.expansion_order.clear();
             self.orient_preparations.clear();
@@ -270,7 +279,15 @@ impl RuntimeMcpBackend {
             let Some(evicted) = self.orient_preparation_order.pop_front() else {
                 break;
             };
-            self.orient_preparations.remove(&evicted);
+            if let Some(prepared) = self.orient_preparations.remove(&evicted) {
+                // Handles pin their preparation by Arc; evicting the cache
+                // entry alone would retain it indefinitely. Drop pinned
+                // expansions too so the byte bound actually frees memory.
+                self.expansions
+                    .retain(|_, state| !Arc::ptr_eq(&state.prepared, &prepared));
+                self.expansion_order
+                    .retain(|handle| self.expansions.contains_key(handle));
+            }
         }
         self.orient_preparations
             .insert(cache_key, Arc::clone(&prepared));
@@ -338,12 +355,16 @@ impl ToolBackend for RuntimeMcpBackend {
         revision: Option<&str>,
         environment: Option<&str>,
     ) -> Result<Value, BackendError> {
-        let (Some(root), Some(state)) = (&self.watch_root, &self.managed_state) else {
+        let (Some(root), Some(state)) = (self.watch_root.clone(), self.managed_state.clone())
+        else {
             return Err(BackendError::new(
                 "cgrx.runtime_evidence_unavailable",
                 "runtime evidence import requires serve --root or --multi-repo",
             ));
         };
+        // Import against the current graph like every other tool: evidence
+        // accepted under a stale snapshot would be invisible to later queries.
+        self.refresh()?;
         let candidate = Path::new(input_path);
         let candidate = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -357,8 +378,9 @@ impl ToolBackend for RuntimeMcpBackend {
             )
         })?;
         let import_root = state.join(".cgrx/imports").canonicalize().ok();
+        let allowed_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         if !canonical.is_file()
-            || (!canonical.starts_with(root)
+            || (!canonical.starts_with(&allowed_root)
                 && !import_root
                     .as_ref()
                     .is_some_and(|allowed| canonical.starts_with(allowed)))
@@ -368,7 +390,10 @@ impl ToolBackend for RuntimeMcpBackend {
                 "runtime input must be a file inside the repository or managed imports directory",
             ));
         }
-        let metadata = fs::metadata(&canonical)
+        let file = fs::File::open(&canonical)
+            .map_err(|error| BackendError::new("cgrx.runtime_input", error.to_string()))?;
+        let metadata = file
+            .metadata()
             .map_err(|error| BackendError::new("cgrx.runtime_input", error.to_string()))?;
         if metadata.len() > cgrx_core::MAX_TRACE_BYTES as u64 {
             return Err(BackendError::new(
@@ -376,8 +401,16 @@ impl ToolBackend for RuntimeMcpBackend {
                 "runtime input exceeds the configured byte limit",
             ));
         }
-        let input = fs::read(&canonical)
+        let mut input = Vec::new();
+        file.take(cgrx_core::MAX_TRACE_BYTES as u64 + 1)
+            .read_to_end(&mut input)
             .map_err(|error| BackendError::new("cgrx.runtime_input", error.to_string()))?;
+        if input.len() > cgrx_core::MAX_TRACE_BYTES {
+            return Err(BackendError::new(
+                "cgrx.runtime_evidence_too_large",
+                "runtime input exceeds the configured byte limit",
+            ));
+        }
         let format = match format {
             "auto" => RuntimeEvidenceFormat::Auto,
             "ndjson" => RuntimeEvidenceFormat::Ndjson,
@@ -391,15 +424,37 @@ impl ToolBackend for RuntimeMcpBackend {
         };
         let report = self
             .runtime
-            .import_runtime_evidence(root, &input, format, revision, environment)
+            .import_runtime_evidence(&root, &input, format, revision, environment)
             .map_err(runtime_backend_error)?;
         serde_json::to_value(report)
             .map_err(|error| BackendError::new("cgrx.runtime_evidence", error.to_string()))
     }
 
+    fn validate_change(
+        &mut self,
+        base: Option<&str>,
+        run: bool,
+        incremental: bool,
+    ) -> Result<Value, BackendError> {
+        let impact = self.scan_risks("impact", 50, None, base)?;
+        let root = self.watch_root.as_ref().expect("managed risk scan");
+        let mut next = std::mem::take(&mut self.validation_cache);
+        let mut report =
+            validation::validate(root, &impact, run, incremental, &mut next, &self.runtime)?;
+        if report["executed"] == true {
+            self.refresh()?;
+            if json!(self.runtime.snapshot()) != impact["snapshot"] {
+                report["status"] = json!("stale");
+            }
+        }
+        if report["status"] != "stale" {
+            self.validation_cache = next;
+        }
+        Ok(report)
+    }
     fn scan_risks(
         &mut self,
-        _mode: &str,
+        mode: &str,
         limit: usize,
         runs: Option<Value>,
         base: Option<&str>,
@@ -437,6 +492,27 @@ impl ToolBackend for RuntimeMcpBackend {
             );
         }
         let baseline = self.risk_baseline.as_ref().expect("baseline loaded");
+        if matches!(mode, "impact" | "review" | "test_plan") {
+            let mut result = self
+                .runtime
+                .refreshed_analysis(baseline, root, limit, mode != "impact")
+                .map_err(runtime_backend_error)?;
+            if mode == "test_plan" {
+                let mut preview = validation::validate(
+                    root,
+                    &result,
+                    false,
+                    false,
+                    &mut validation::Cache::new(),
+                    &self.runtime,
+                )?;
+                self.runtime
+                    .populate_test_plan(&result, &mut preview, limit);
+                return Ok(preview);
+            }
+            result["baseline_cache_hit"] = json!(cache_hit);
+            return Ok(result);
+        }
         let mut result = match runs {
             Some(value) => {
                 let parsed =
@@ -482,6 +558,53 @@ impl ToolBackend for RuntimeMcpBackend {
             }
             result => result.map_err(runtime_backend_error),
         }
+    }
+
+    fn prepare_fix(&mut self, log: &str, scope: &Scope) -> Result<Value, BackendError> {
+        let mut packet = self.edit_evidence(log, scope, true)?;
+        let root = self.watch_root.as_deref().expect("local evidence");
+        self.runtime.populate_fix(root, &mut packet);
+        Ok(packet)
+    }
+
+    fn edit_evidence(
+        &mut self,
+        input: &str,
+        scope: &Scope,
+        diagnose: bool,
+    ) -> Result<Value, BackendError> {
+        self.refresh()?;
+        let root = self.watch_root.as_deref().ok_or_else(|| {
+            BackendError::new("cgrx.context_unavailable", "local repository required")
+        })?;
+        self.runtime
+            .edit_evidence(root, input, scope, diagnose)
+            .map_err(runtime_backend_error)
+    }
+
+    fn implementation_examples(
+        &mut self,
+        task: &str,
+        scope: &Scope,
+    ) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .implementation_examples(task, scope)
+            .map_err(runtime_backend_error)
+    }
+
+    fn prepare_change_plan(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .prepare_change_plan(task, scope)
+            .map_err(runtime_backend_error)
+    }
+
+    fn prepare_task_context(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .prepare_mcp_task_context(task, scope)
+            .map_err(runtime_backend_error)
     }
 
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError> {
@@ -794,6 +917,17 @@ impl ToolBackend for RuntimeMcpBackend {
             .map_err(runtime_backend_error)
     }
 
+    fn snippet_batch(
+        &mut self,
+        selectors: &[SymbolSelector<'_>],
+        edits: &[(Hash32, &str)],
+    ) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .snippet_batch(self.watch_root.as_deref(), selectors, edits)
+            .map_err(runtime_backend_error)
+    }
+
     fn memory_symbol_ref(&self, path: &str, link: &cgrx_store::MemoryCodeLink) -> Option<String> {
         self.runtime.memory_symbol_ref(path, link)
     }
@@ -911,43 +1045,56 @@ impl ToolBackend for RuntimeMcpBackend {
         const COVERAGE_OUTPUT_LIMIT: usize = 8;
         let (lock_wait_us, refresh_us) = self.refresh_with_timing()?;
         let scope = status_scope(&paths_or_scope)?;
-        let coverage = self.runtime.coverage_for_scope(&scope);
-        let mut coverage_gaps = Vec::new();
-        coverage_gaps.extend(
-            coverage
-                .excluded_paths
+        let scoped;
+        let all_paths = scope.include.is_empty()
+            || scope
+                .include
                 .iter()
-                .map(|path| json!({"code":"EXCLUDED_PATH","path":path})),
-        );
-        coverage_gaps.extend(coverage.parser_error_ranges.iter().map(|range| {
-            json!({
-                "code":"PARSER_ERROR_RANGE",
-                "path":range.path,
-                "start":range.start,
-                "end":range.end
-            })
-        }));
-        coverage_gaps.extend(
-            coverage
-                .stale_paths
-                .iter()
-                .map(|path| json!({"code":"STALE_PATH","path":path})),
-        );
-        if coverage.traversal_truncated {
-            coverage_gaps.push(json!({
-                "code":"TRAVERSAL_TRUNCATED",
-                "scope":scope
-            }));
-        }
-        coverage_gaps.extend(
-            coverage
-                .dynamic_dispatch
-                .iter()
-                .map(|location| json!({"code":"DYNAMIC_DISPATCH","location":location})),
-        );
-        let coverage_gap_count = coverage_gaps.len();
+                .any(|p| matches!(p.as_str(), "**/*" | "**" | "."));
+        let coverage = if all_paths && scope.exclude.is_empty() {
+            self.runtime.coverage()
+        } else {
+            scoped = self.runtime.coverage_for_scope(&scope);
+            &scoped
+        };
+        let coverage_gap_count = coverage.excluded_paths.len()
+            + coverage.parser_error_ranges.len()
+            + coverage.stale_paths.len()
+            + usize::from(coverage.traversal_truncated)
+            + coverage.dynamic_dispatch.len();
         let coverage_gaps_truncated = coverage_gap_count > COVERAGE_OUTPUT_LIMIT;
-        coverage_gaps.truncate(COVERAGE_OUTPUT_LIMIT);
+        let coverage_gaps: Vec<_> = coverage
+            .excluded_paths
+            .iter()
+            .map(|path| json!({"code":"EXCLUDED_PATH","path":path}))
+            .chain(coverage.parser_error_ranges.iter().map(|range| {
+                json!({
+                    "code":"PARSER_ERROR_RANGE",
+                    "path":range.path,
+                    "start":range.start,
+                    "end":range.end
+                })
+            }))
+            .chain(
+                coverage
+                    .stale_paths
+                    .iter()
+                    .map(|path| json!({"code":"STALE_PATH","path":path})),
+            )
+            .chain(coverage.traversal_truncated.then(|| {
+                json!({
+                    "code":"TRAVERSAL_TRUNCATED",
+                    "scope":scope
+                })
+            }))
+            .chain(
+                coverage
+                    .dynamic_dispatch
+                    .iter()
+                    .map(|location| json!({"code":"DYNAMIC_DISPATCH","location":location})),
+            )
+            .take(COVERAGE_OUTPUT_LIMIT)
+            .collect();
         let dynamic_dispatch_paths = coverage
             .dynamic_dispatch
             .iter()
@@ -956,7 +1103,7 @@ impl ToolBackend for RuntimeMcpBackend {
                     .rsplit_once(':')
                     .map_or(location.as_str(), |(path, _)| path)
             })
-            .collect::<BTreeSet<_>>()
+            .collect::<std::collections::HashSet<_>>()
             .len();
         let coverage_summary = json!({
             "excluded_paths": coverage.excluded_paths.len(),
@@ -982,7 +1129,7 @@ impl ToolBackend for RuntimeMcpBackend {
             "similarity_index":self.runtime.similarity_index_status(),
             "swift_compiler":self.runtime.swift_compiler_status(),
             "freshness":if self.watch_root.is_some() { "WATCHED" } else { "PINNED" },
-            "changed_paths":self.runtime.changed_paths(),
+            "changed_paths":self.runtime.git_changed_paths(),
             "coverage":bounded_coverage,
             "coverage_summary":coverage_summary,
             "coverage_gap_count":coverage_gap_count,
@@ -1028,14 +1175,18 @@ fn status_scope(paths_or_scope: &Value) -> Result<Scope, BackendError> {
                     format!("invalid status scope: {error}"),
                 )
             })?;
-        return Ok(Scope {
+        let scope = Scope {
             include: partial.include.unwrap_or_default(),
             exclude: partial.exclude.unwrap_or_default(),
             relation_kinds: partial
                 .relation_kinds
                 .unwrap_or_else(|| vec![RelationKind::Calls]),
             max_depth: partial.max_depth.unwrap_or(4),
-        });
+        };
+        scope
+            .validate_patterns()
+            .map_err(|error| BackendError::new("cgrx.invalid_arguments", error))?;
+        return Ok(scope);
     }
     let include = if let Some(path) = paths_or_scope.as_str() {
         vec![path.to_owned()]
@@ -1057,15 +1208,20 @@ fn status_scope(paths_or_scope: &Value) -> Result<Scope, BackendError> {
             "status paths_or_scope must be a path, path array, or scope object",
         ));
     };
-    Ok(Scope {
+    let scope = Scope {
         include,
         exclude: Vec::new(),
         relation_kinds: vec![RelationKind::Calls],
         max_depth: 4,
-    })
+    };
+    scope
+        .validate_patterns()
+        .map_err(|error| BackendError::new("cgrx.invalid_arguments", error))?;
+    Ok(scope)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PartialScope {
     include: Option<Vec<String>>,
     exclude: Option<Vec<String>>,

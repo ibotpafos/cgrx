@@ -4,7 +4,7 @@
 //! source collection, watch scan paths, index normalization, and qualified call
 //! gap refreshing.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -262,6 +262,7 @@ fn expand_untracked_with_budget(
     }
     ignored.finish()?;
     Ok(UntrackedScanCache {
+        analysis: None,
         discovered,
         expanded,
         watched_metadata,
@@ -508,6 +509,17 @@ impl GitIgnoreMatcher {
 }
 
 pub(super) fn normalize_stored(stored: &mut StoredIndex) {
+    normalize_documents(stored);
+    if stored.arcs.iter().any(|arc| arc.evidence.is_none()) {
+        migrate_arcs(stored);
+    }
+    super::php_resolution::normalize(stored);
+    refresh_proof_gaps(stored);
+    // QueryIndex stores positions into normalized documents and arcs.
+    rebuild_query_index(stored);
+}
+
+pub(super) fn normalize_documents(stored: &mut StoredIndex) {
     for document in &mut stored.documents {
         if document.provenance == "SYNTAX" && document.body_start == 0 && document.body_end == 0 {
             document.body_start = document.span_start;
@@ -530,150 +542,146 @@ pub(super) fn normalize_stored(stored: &mut StoredIndex) {
     stored.coverage.dynamic_dispatch.dedup();
     stored.coverage.stale_paths.sort();
     stored.coverage.stale_paths.dedup();
-    if stored.arcs.iter().any(|arc| arc.evidence.is_none()) {
-        let mut migrated = rebuild_arcs_with_cargo(
-            &stored.documents,
-            &stored.path_hashes,
-            &stored.go_modules,
-            &stored.cargo_manifests,
-            &stored.rust_files,
-            &stored.ts_files,
-            &stored.ts_resolution_configs,
-        );
-        migrated.extend(
-            stored
-                .arcs
-                .iter()
-                .filter(|arc| arc.evidence.is_some())
-                .cloned(),
-        );
-        migrated.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
-        migrated.dedup();
-        stored.arcs = migrated;
-    }
-    super::php_resolution::normalize(stored);
-    super::ts_dependency_resolution::normalize(stored);
-    refresh_proof_gaps(stored);
-    // QueryIndex stores positions into the normalized documents/arcs vectors.
-    // Rebuild it unconditionally after every normalization pass so an early
-    // proof-gap return cannot leave indices from the previous watched snapshot.
-    rebuild_query_index(stored);
+}
+
+fn migrate_arcs(stored: &mut StoredIndex) {
+    let mut migrated = rebuild_arcs_with_cargo(
+        &stored.documents,
+        &stored.path_hashes,
+        &stored.go_modules,
+        &stored.cargo_manifests,
+        &stored.rust_files,
+        &stored.ts_files,
+        &stored.ts_resolution_configs,
+    );
+    migrated.extend(
+        stored
+            .arcs
+            .iter()
+            .filter(|arc| arc.evidence.is_some())
+            .cloned(),
+    );
+    migrated.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
+    migrated.dedup();
+    stored.arcs = migrated;
 }
 
 // Re-evaluate unresolved bindings, including PHP type references. A site is
 // discharged only by the expected relation with a current source hash. The v1
 // coverage schema stores these binding gaps in its legacy dynamic_dispatch list.
 pub(super) fn refresh_proof_gaps(stored: &mut StoredIndex) {
+    refresh_proof_gaps_with_paths(stored, &mut Default::default());
+}
+
+pub(super) fn refresh_proof_gaps_with_paths(
+    stored: &mut StoredIndex,
+    paths: &mut super::ts_helpers::ModulePaths,
+) {
+    super::ts_dependency_resolution::normalize(stored, paths);
     super::python_import_resolution::normalize(stored);
     if cgrx_languages::EXPERIMENTAL_JAVASCRIPT_ENABLED {
         super::javascript_resolution::normalize(stored);
     }
-    let dynamic_sites: BTreeMap<_, _> = stored
-        .documents
-        .iter()
-        .filter(|doc| {
-            doc.semantic_tags
+    // Keep one location string per site. The final coverage list is sorted
+    // independently, so the intermediate table needs no ordering.
+    struct Site<'a> {
+        kind: cgrx_core::RelationKind,
+        dynamic: Option<(&'a str, usize, usize)>,
+        proven: bool,
+    }
+    let mut sites = HashMap::new();
+    for doc in &stored.documents {
+        let dynamic = doc
+            .semantic_tags
+            .iter()
+            .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY");
+        if dynamic
+            || doc.go_import_path.is_some()
+            || (doc.path.ends_with(".py")
+                && doc.provenance == "CALLS"
+                && doc.semantic_tags.iter().any(|tag| tag == "EXACT_CALL"))
+            || (matches!(doc.provenance.as_str(), "CALLS" | "REFERENCES")
+                && super::php_resolution::is_php_path(&doc.path))
+            || doc
+                .semantic_tags
                 .iter()
-                .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY")
-        })
-        .map(|doc| {
-            (
-                format!("{}:{}-{}", doc.path, doc.span_start, doc.span_end),
-                (doc.path.clone(), doc.span_start, doc.span_end),
-            )
-        })
-        .collect();
-    let sites: BTreeMap<_, _> = stored
-        .documents
-        .iter()
-        .filter(|doc| {
-            doc.go_import_path.is_some()
-                || (doc.path.ends_with(".py")
-                    && doc.provenance == "CALLS"
-                    && doc.semantic_tags.iter().any(|tag| tag == "EXACT_CALL"))
-                || (matches!(doc.provenance.as_str(), "CALLS" | "REFERENCES")
-                    && super::php_resolution::is_php_path(&doc.path))
-                || doc
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "GO_LOCAL_CONSTRUCTOR_CALL")
-                || doc
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "JAVA_CONSTRUCTOR_CALL")
-                || doc.semantic_tags.iter().any(|tag| {
-                    matches!(
-                        tag.as_str(),
-                        "TS_IMPORT_CALL"
-                            | "TS_IMPORT_REJECTED"
-                            | "TS_IMPORT_BINDING"
-                            | "TS_DECLARATION_REFERENCE"
-                    )
-                })
-                || doc
-                    .semantic_tags
-                    .iter()
-                    .any(|tag| tag == "DYNAMIC_DISPATCH" || tag == "DYNAMIC_PROPERTY")
-                || doc.path.ends_with(".rs")
-                    && doc.provenance == "CALLS"
-                    && doc.qualified_name.contains("::")
-        })
-        .map(|doc| {
-            (
-                format!("{}:{}-{}", doc.path, doc.span_start, doc.span_end),
-                match doc.provenance.as_str() {
-                    "REFERENCES" => cgrx_core::RelationKind::References,
-                    "IMPORTS" => cgrx_core::RelationKind::Imports,
-                    _ => cgrx_core::RelationKind::Calls,
-                },
-            )
-        })
-        .collect();
+                .any(|tag| tag == "GO_LOCAL_CONSTRUCTOR_CALL")
+            || doc
+                .semantic_tags
+                .iter()
+                .any(|tag| tag == "JAVA_CONSTRUCTOR_CALL")
+            || doc.semantic_tags.iter().any(|tag| {
+                matches!(
+                    tag.as_str(),
+                    "TS_IMPORT_CALL"
+                        | "TS_IMPORT_REJECTED"
+                        | "TS_IMPORT_BINDING"
+                        | "TS_DECLARATION_REFERENCE"
+                )
+            })
+            || doc.path.ends_with(".rs")
+                && doc.provenance == "CALLS"
+                && doc.qualified_name.contains("::")
+        {
+            let kind = match doc.provenance.as_str() {
+                "REFERENCES" => cgrx_core::RelationKind::References,
+                "IMPORTS" => cgrx_core::RelationKind::Imports,
+                _ => cgrx_core::RelationKind::Calls,
+            };
+            let location = format!("{}:{}-{}", doc.path, doc.span_start, doc.span_end);
+            let site = sites.entry(location).or_insert(Site {
+                kind,
+                dynamic: None,
+                proven: false,
+            });
+            site.kind = kind;
+            if dynamic {
+                site.dynamic = Some((doc.path.as_str(), doc.span_start, doc.span_end));
+            }
+        }
+    }
     if sites.is_empty() {
         return;
     }
-    let proven: BTreeSet<_> = stored
-        .arcs
-        .iter()
-        .filter_map(|arc| {
-            let evidence = arc.evidence.as_ref()?;
-            let location = format!(
+    for arc in &stored.arcs {
+        if let Some(evidence) = &arc.evidence
+            && evidence.is_definitive()
+            && stored.path_hashes.get(&evidence.path) == Some(&evidence.source_hash)
+            && let Some(site) = sites.get_mut(&format!(
                 "{}:{}-{}",
                 evidence.path, evidence.span.start, evidence.span.end
-            );
-            (evidence.is_definitive()
-                && stored.path_hashes.get(&evidence.path) == Some(&evidence.source_hash)
-                && sites.get(&location) == Some(&arc.kind))
-            .then_some(location)
-        })
-        .collect();
+            ))
+            && site.kind == arc.kind
+        {
+            site.proven = true;
+        }
+    }
     stored
         .coverage
         .dynamic_dispatch
         .retain(|location| !sites.contains_key(location));
-    stored.coverage.dynamic_dispatch.extend(
-        sites
-            .keys()
-            .filter(|site| !proven.contains(*site) && !dynamic_sites.contains_key(*site))
-            .cloned(),
-    );
-    let unresolved_dynamic = dynamic_sites
-        .iter()
-        .filter(|(location, _)| !proven.contains(*location))
-        .map(|(location, (path, start, end))| (path.as_str(), *start, *end, location.as_str()))
-        .collect();
-    stored.coverage.dynamic_dispatch.extend(
-        outermost_dynamic_sites(unresolved_dynamic)
-            .into_iter()
-            .map(str::to_owned),
-    );
+    let mut unresolved_dynamic = Vec::new();
+    for (location, site) in sites {
+        if site.proven {
+            continue;
+        }
+        if let Some((path, start, end)) = site.dynamic {
+            unresolved_dynamic.push((path, start, end, location));
+        } else {
+            stored.coverage.dynamic_dispatch.push(location);
+        }
+    }
+    stored
+        .coverage
+        .dynamic_dispatch
+        .extend(outermost_dynamic_sites(unresolved_dynamic));
     stored.coverage.dynamic_dispatch.sort();
     stored.coverage.dynamic_dispatch.dedup();
 }
 
 // Sort by file, then opening position, with enclosing spans first. A running
 // maximum end replaces comparing every unresolved site with every other site.
-fn outermost_dynamic_sites<'a>(mut sites: Vec<(&'a str, usize, usize, &'a str)>) -> Vec<&'a str> {
+fn outermost_dynamic_sites<T>(mut sites: Vec<(&str, usize, usize, T)>) -> Vec<T> {
     sites.sort_unstable_by_key(|(path, start, end, _)| (*path, *start, std::cmp::Reverse(*end)));
     let mut outer: Option<(&str, usize, usize)> = None;
     let mut result = Vec::new();
@@ -697,7 +705,7 @@ pub(super) struct ScopedQuery<'a, F> {
     paths: BTreeMap<&'a str, bool>,
     // Endpoint eligibility only; document filtering must retain path identity
     // even when distinct records share a node ID.
-    pub(super) live: BTreeSet<u64>,
+    live: Option<BTreeSet<u64>>,
     matches_scope: F,
 }
 
@@ -706,10 +714,14 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
         let mut query = Self {
             scope,
             paths: BTreeMap::new(),
-            live: BTreeSet::new(),
+            live: None,
             matches_scope,
         };
-        query.live = if stored.query_index.ready {
+        let imports = scope.relation_kinds.is_empty()
+            || scope
+                .relation_kinds
+                .contains(&cgrx_core::RelationKind::Imports);
+        let mut live: BTreeSet<_> = if stored.query_index.ready {
             stored
                 .query_index
                 .syntax_document_indices_by_path
@@ -734,15 +746,39 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
                 .map(|document| document.node_id)
                 .collect()
         };
-        if scope.relation_kinds.is_empty()
-            || scope
+        if imports {
+            let imports = query.import_documents(stored);
+            live.extend(imports.iter().map(|d| d.node_id));
+        }
+        query.live = Some(live);
+        query
+    }
+
+    pub(super) fn for_task(stored: &'a StoredIndex, scope: &'a Scope, matches_scope: F) -> Self {
+        // Indexed arcs already require both endpoints to be live syntax
+        // or named imports. Only narrower scopes need a fresh node set.
+        if stored.query_index.ready
+            && scope.include.is_empty()
+            && scope.exclude.is_empty()
+            && scope
                 .relation_kinds
                 .contains(&cgrx_core::RelationKind::Imports)
         {
-            let imports = query.import_documents(stored);
-            query.live.extend(imports.iter().map(|d| d.node_id));
+            Self {
+                scope,
+                paths: BTreeMap::new(),
+                live: None,
+                matches_scope,
+            }
+        } else {
+            Self::new(stored, scope, matches_scope)
         }
-        query
+    }
+
+    fn allows_endpoints(&self, arc: &StoredArc) -> bool {
+        self.live
+            .as_ref()
+            .is_none_or(|live| live.contains(&arc.source) && live.contains(&arc.target))
     }
 
     pub(super) fn contains_path(&mut self, path: &'a str) -> bool {
@@ -807,7 +843,10 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
             .collect()
     }
 
-    fn import_documents<'s: 'a>(&mut self, stored: &'s StoredIndex) -> Vec<&'s StoredDocument> {
+    pub(super) fn import_documents<'s: 'a>(
+        &mut self,
+        stored: &'s StoredIndex,
+    ) -> Vec<&'s StoredDocument> {
         if stored.query_index.ready {
             let mut result = Vec::new();
             for (path, indices) in &stored.query_index.import_document_indices_by_path {
@@ -926,8 +965,7 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
             .filter_map(|index| stored.arcs.get(*index))
             .filter(|arc| {
                 self.scope.relation_kinds.contains(&arc.kind)
-                    && self.live.contains(&arc.source)
-                    && self.live.contains(&arc.target)
+                    && self.allows_endpoints(arc)
                     && arc
                         .evidence
                         .as_ref()
@@ -1036,8 +1074,7 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
                 .filter_map(|index| stored.arcs.get(*index))
                 .filter(|arc| {
                     self.scope.relation_kinds.contains(&arc.kind)
-                        && self.live.contains(&arc.source)
-                        && self.live.contains(&arc.target)
+                        && self.allows_endpoints(arc)
                         && arc
                             .evidence
                             .as_ref()
@@ -1050,8 +1087,7 @@ impl<'a, F: FnMut(&str, &Scope) -> bool> ScopedQuery<'a, F> {
             .iter()
             .filter(|arc| {
                 self.scope.relation_kinds.contains(&arc.kind)
-                    && self.live.contains(&arc.source)
-                    && self.live.contains(&arc.target)
+                    && self.allows_endpoints(arc)
                     && arc.evidence.as_ref().is_some_and(|evidence| {
                         evidence.is_definitive()
                             && self.contains_path(&evidence.path)
@@ -1134,6 +1170,20 @@ pub(super) fn matching_symbols<'a>(
     matches
 }
 
+pub(super) fn path_documents<'a>(stored: &'a StoredIndex, path: &str) -> Vec<&'a StoredDocument> {
+    if stored.query_index.ready {
+        return stored
+            .query_index
+            .document_indices_by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|&i| &stored.documents[i])
+            .collect();
+    }
+    stored.documents.iter().filter(|d| d.path == path).collect()
+}
+
 pub(super) fn syntax_document(stored: &StoredIndex, node_id: u64) -> Option<&StoredDocument> {
     if stored.query_index.ready {
         let indices = stored.query_index.syntax_documents_by_node.get(&node_id)?;
@@ -1150,10 +1200,23 @@ pub(super) fn syntax_document(stored: &StoredIndex, node_id: u64) -> Option<&Sto
     matches.next().is_none().then_some(document)
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static FULL_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(super) fn rebuild_refreshed_arcs(stored: &StoredIndex) -> Vec<StoredArc> {
+    #[cfg(test)]
+    FULL_REBUILDS.set(FULL_REBUILDS.get() + 1);
+    rebuild_document_arcs(stored, |_| true, &mut Default::default())
+}
+
+pub(super) fn rebuild_document_arcs(
+    stored: &StoredIndex,
+    include: impl Fn(&str) -> bool,
+    paths: &mut super::ts_helpers::ModulePaths,
+) -> Vec<StoredArc> {
     // Rebuild CALLS and syntax containment from the effective documents and
     // hashes. Other relation proofs lack a refresh rebuilder and are invalidated.
-    let mut arcs = rebuild_arcs_with_cargo(
+    let mut arcs = super::arc_resolution::rebuild_with_paths(
         &stored.documents,
         &stored.path_hashes,
         &stored.go_modules,
@@ -1161,13 +1224,17 @@ pub(super) fn rebuild_refreshed_arcs(stored: &StoredIndex) -> Vec<StoredArc> {
         &stored.rust_files,
         &stored.ts_files,
         &stored.ts_resolution_configs,
+        paths,
     );
 
-    arcs.extend(super::containment::syntax_containment_arcs(
+    arcs.extend(super::containment::syntax_containment_arcs_for(
         &stored.documents,
         &stored.path_hashes,
+        include,
     ));
-    arcs.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
+    arcs.sort_by(|a, b| {
+        (a.source, a.target, a.kind, &a.evidence).cmp(&(b.source, b.target, b.kind, &b.evidence))
+    });
     arcs.dedup();
     arcs
 }

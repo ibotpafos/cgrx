@@ -120,6 +120,16 @@ impl Toolset {
                 "get_code_snippet",
                 "check_index_coverage",
                 "orient",
+                "prepare_task_context",
+                "prepare_change_plan",
+                "prepare_edit_bundle",
+                "diagnose_failure",
+                "prepare_fix",
+                "generate_test_plan",
+                "review_change",
+                "find_implementation_examples",
+                "analyze_change_impact",
+                "validate_change",
                 "papr_search_calls",
                 "memory_record",
                 "memory_record_batch",
@@ -140,6 +150,16 @@ impl Toolset {
                 "get_code_snippet",
                 "check_index_coverage",
                 "orient",
+                "prepare_task_context",
+                "prepare_change_plan",
+                "prepare_edit_bundle",
+                "diagnose_failure",
+                "prepare_fix",
+                "generate_test_plan",
+                "review_change",
+                "find_implementation_examples",
+                "analyze_change_impact",
+                "validate_change",
                 "papr_search_calls",
                 "memory_record",
                 "memory_record_batch",
@@ -279,7 +299,17 @@ mod tests {
         ] {
             assert!(names.contains(&memory));
         }
-        assert_eq!(names.len(), 18);
+        assert!(names.contains(&"prepare_task_context"));
+        assert!(names.contains(&"prepare_change_plan"));
+        assert!(names.contains(&"analyze_change_impact"));
+        assert!(names.contains(&"validate_change"));
+        assert!(names.contains(&"prepare_edit_bundle"));
+        assert!(names.contains(&"diagnose_failure"));
+        assert!(names.contains(&"review_change"));
+        assert!(names.contains(&"find_implementation_examples"));
+        assert!(names.contains(&"prepare_fix"));
+        assert!(names.contains(&"generate_test_plan"));
+        assert_eq!(names.len(), 28);
     }
 
     #[test]
@@ -296,7 +326,7 @@ mod tests {
         assert!(!names.contains(&"detect_dead_code"));
         assert!(!names.contains(&"prepare_candidate_patch"));
         assert!(names.contains(&"suggest_refactors"));
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 37);
     }
 
     #[test]

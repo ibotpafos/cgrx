@@ -329,7 +329,10 @@ fn add_lane<F: Fn(&mut ScoreComponents, u64)>(
     for (offset, hit) in hits.iter().enumerate() {
         let score = scores.entry(hit.node_id).or_default();
         assign(score, hit.raw_score);
-        score.rrf += u64::from(weight) * 1_000_000 / u64::from(rrf_k + offset as u32 + 1);
+        let denominator = u64::from(rrf_k)
+            .saturating_add(offset as u64)
+            .saturating_add(1);
+        score.rrf += u64::from(weight) * 1_000_000 / denominator;
         reasons.entry(hit.node_id).or_default().insert(reason);
     }
 }
@@ -430,6 +433,11 @@ pub fn path_in_scope(path: &str, scope: &Scope) -> bool {
 }
 
 fn path_matches(path: &str, pattern: &str) -> bool {
+    // Defense in depth for internal/CLI callers that skip scope validation:
+    // the recursive matcher uses one frame per pattern char.
+    if pattern.chars().count() > 4096 {
+        return false;
+    }
     let mut pattern = pattern;
     while let Some(relative) = pattern.strip_prefix("./") {
         pattern = relative;
@@ -519,6 +527,31 @@ mod tests {
             relation_kinds: Vec::new(),
             max_depth: 2,
         }
+    }
+
+    #[test]
+    fn rrf_denominator_saturates_instead_of_overflowing() {
+        let hits = [LaneHit {
+            node_id: 7,
+            raw_score: 1,
+        }];
+        let mut scores = BTreeMap::new();
+        let mut reasons = BTreeMap::new();
+        add_lane(
+            &hits,
+            4,
+            u32::MAX,
+            &mut scores,
+            &mut reasons,
+            "exact",
+            |score, raw| score.exact = raw,
+        );
+        let score = scores.get(&7).expect("hit scored");
+        assert!(
+            score.rrf <= 1,
+            "saturated denominator yields ~0, got {}",
+            score.rrf
+        );
     }
 
     #[test]

@@ -2,6 +2,8 @@ mod arguments;
 mod memory_validation;
 mod response;
 mod schema;
+mod task_context;
+pub use task_context::bound_task_context;
 
 use arguments::*;
 pub use memory_validation::validate_memory_arguments;
@@ -90,6 +92,17 @@ pub trait ToolBackend: Send + Sync {
             "runtime evidence import requires a managed repository backend",
         ))
     }
+    fn validate_change(
+        &mut self,
+        _base: Option<&str>,
+        _run: bool,
+        _incremental: bool,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.risk_scan_unavailable",
+            "validation requires a managed repository",
+        ))
+    }
     fn scan_risks(
         &mut self,
         _mode: &str,
@@ -104,6 +117,57 @@ pub trait ToolBackend: Send + Sync {
     }
     fn snapshot(&self) -> &RepoSnapshot;
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError>;
+    fn prepare_fix(
+        &mut self,
+        _log: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "local repository required",
+        ))
+    }
+    fn edit_evidence(
+        &mut self,
+        _input: &str,
+        _scope: &cgrx_core::Scope,
+        _diagnose: bool,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "local repository required",
+        ))
+    }
+    fn implementation_examples(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "repository graph required",
+        ))
+    }
+    fn prepare_task_context(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "repository graph required",
+        ))
+    }
+    fn prepare_change_plan(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "repository graph required",
+        ))
+    }
     fn expand(&mut self, handle: &str, budget: u32) -> Result<Value, BackendError>;
     fn status(&mut self, paths_or_scope: Value) -> Result<Value, BackendError>;
     fn search_graph(
@@ -224,6 +288,16 @@ pub trait ToolBackend: Send + Sync {
     }
     fn get_code_snippet(&mut self, symbol: &str, path: Option<&str>)
     -> Result<Value, BackendError>;
+    fn snippet_batch(
+        &mut self,
+        _selectors: &[SymbolSelector<'_>],
+        _edits: &[(Hash32, &str)],
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.index_adapter_not_connected",
+            "batch snippets require an indexed runtime",
+        ))
+    }
     /// Resolve a persistent code link within the already-refreshed snapshot.
     fn memory_symbol_ref(&self, _path: &str, _link: &MemoryCodeLink) -> Option<String> {
         None
@@ -687,7 +761,47 @@ impl Server {
             self.snapshot = backend.snapshot().clone();
         }
         let structured = match call.name.as_str() {
-            "scan_risks" => {
+            "scan_risks"
+            | "analyze_change_impact"
+            | "review_change"
+            | "validate_change"
+            | "generate_test_plan" => {
+                let validate = call.name == "validate_change";
+                let mut arguments = call.arguments;
+                let mut flag = |name: &str| -> Result<bool, JsonRpcError> {
+                    if !validate {
+                        return Ok(false);
+                    }
+                    arguments
+                        .as_object_mut()
+                        .and_then(|o| o.remove(name))
+                        .map(from_value::<bool>)
+                        .transpose()
+                        .map(|value| value.unwrap_or(false))
+                };
+                let run = flag("run")?;
+                let incremental = flag("incremental")?;
+                if validate
+                    && arguments
+                        .as_object()
+                        .is_some_and(|o| o.keys().any(|k| k != "base"))
+                {
+                    return Err(JsonRpcError::typed(
+                        -32602,
+                        "cgrx.invalid_arguments",
+                        "expected base, run and incremental only",
+                    ));
+                }
+                let review = call.name == "review_change";
+                let tests = call.name == "generate_test_plan";
+                let impact = review || tests || call.name == "analyze_change_impact";
+                if impact && (arguments.get("runs").is_some() || arguments.get("mode").is_some()) {
+                    return Err(JsonRpcError::typed(
+                        -32602,
+                        "cgrx.invalid_arguments",
+                        "expected base and limit only",
+                    ));
+                }
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Args {
@@ -700,7 +814,7 @@ impl Server {
                     #[serde(default)]
                     base: Option<String>,
                 }
-                let args: Args = from_value(call.arguments)?;
+                let args: Args = from_value(arguments)?;
                 let mode = args.mode.as_deref().unwrap_or("changes");
                 let limit = args.limit.unwrap_or(20);
                 if mode != "changes" || !(1..=50).contains(&limit) {
@@ -723,17 +837,32 @@ impl Server {
                         "base must be a Git commit revision (OID, tag, branch or HEAD~N), at most 1024 bytes without surrounding whitespace, controls or a leading dash",
                     ));
                 }
-                self.backend
-                    .as_mut()
-                    .ok_or_else(|| {
-                        JsonRpcError::typed(
-                            -32602,
-                            "cgrx.risk_scan_unavailable",
-                            "managed repository required",
-                        )
-                    })?
-                    .scan_risks(mode, limit, args.runs, args.base.as_deref())
-                    .map_err(backend_error)?
+                let backend = self.backend.as_mut().ok_or_else(|| {
+                    JsonRpcError::typed(
+                        -32602,
+                        "cgrx.risk_scan_unavailable",
+                        "managed repository required",
+                    )
+                })?;
+                if validate {
+                    backend.validate_change(args.base.as_deref(), run, incremental)
+                } else {
+                    backend.scan_risks(
+                        if tests {
+                            "test_plan"
+                        } else if review {
+                            "review"
+                        } else if impact {
+                            "impact"
+                        } else {
+                            mode
+                        },
+                        limit,
+                        args.runs,
+                        args.base.as_deref(),
+                    )
+                }
+                .map_err(backend_error)?
             }
             "check_change_gates" => {
                 #[derive(Deserialize)]
@@ -865,6 +994,15 @@ impl Server {
                 )
             }
             "orient" => self.orient(from_value(call.arguments)?)?,
+            name @ ("prepare_task_context"
+            | "prepare_change_plan"
+            | "prepare_edit_bundle"
+            | "find_implementation_examples") => {
+                self.task_packet(from_value(call.arguments)?, name)?
+            }
+            name @ ("diagnose_failure" | "prepare_fix") => {
+                self.diagnose(from_value(call.arguments)?, name)?
+            }
             "ingest_runtime_evidence" => {
                 self.ingest_runtime_evidence(from_value(call.arguments)?)?
             }
@@ -963,6 +1101,17 @@ impl Server {
                 "task must be non-empty",
             ));
         }
+        if arguments.scope.max_depth > 4 {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "orient scope max_depth must be at most 4",
+            ));
+        }
+        arguments
+            .scope
+            .validate_patterns()
+            .map_err(|error| JsonRpcError::typed(-32602, "cgrx.invalid_arguments", error))?;
         let budget = arguments.resolved_budget()?;
         let query = QueryRequest {
             task: arguments.task,
@@ -1219,9 +1368,46 @@ impl Server {
                 "get_code_snippet requires an indexed runtime backend",
             ));
         };
+        let invalid = |message| JsonRpcError::typed(-32602, "cgrx.invalid_arguments", message);
+        if let Some(items) = arguments.symbols {
+            if !(1..=16).contains(&items.len())
+                || arguments.symbol.is_some()
+                || arguments.path.is_some()
+                || arguments.symbol_ref.is_some()
+            {
+                return Err(invalid("use either a single selector or 1–16 symbols"));
+            }
+            let mut selectors = Vec::with_capacity(items.len());
+            let mut edits = Vec::new();
+            for item in &items {
+                selectors.push(SymbolSelector {
+                    symbol: &item.symbol,
+                    path: item.path.as_deref(),
+                    symbol_ref: item.symbol_ref.as_deref(),
+                });
+                match (item.source_hash, item.replacement.as_deref()) {
+                    (Some(hash), Some(text)) => edits.push((hash, text)),
+                    (None, None) => {}
+                    _ => {
+                        return Err(invalid(
+                            "replacement and source_hash must be supplied together",
+                        ));
+                    }
+                }
+            }
+            if !edits.is_empty() && edits.len() != items.len() {
+                return Err(invalid("do not mix edits and reads in a batch"));
+            }
+            return backend
+                .snippet_batch(&selectors, &edits)
+                .map_err(backend_error);
+        }
         backend
             .get_code_snippet_selected(SymbolSelector {
-                symbol: &arguments.symbol,
+                symbol: arguments
+                    .symbol
+                    .as_deref()
+                    .ok_or_else(|| invalid("provide symbol or symbols"))?,
                 path: arguments.path.as_deref(),
                 symbol_ref: arguments.symbol_ref.as_deref(),
             })
@@ -1317,6 +1503,13 @@ impl Server {
                 -32004,
                 "cgrx.handle_not_found",
                 "handle is unknown or belongs to another snapshot",
+            ));
+        }
+        if arguments.budget > 16_000 {
+            return Err(JsonRpcError::typed(
+                -32602,
+                "cgrx.invalid_arguments",
+                "budget must not exceed 16000",
             ));
         }
         if let Some(backend) = &mut self.backend {
