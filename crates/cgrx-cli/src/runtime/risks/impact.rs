@@ -14,22 +14,34 @@ pub(super) fn header(doc: &StoredDocument) -> Option<Hash32> {
         .then(|| Hash32(*blake3::hash(prefix.as_bytes()).as_bytes()))
 }
 
+pub(super) fn call_scope() -> Scope {
+    Scope {
+        include: vec![],
+        exclude: vec![],
+        relation_kinds: vec![RelationKind::Calls, RelationKind::Imports],
+        max_depth: 1,
+    }
+}
+
+pub(super) struct LiveReview<'a, 'b> {
+    pub evidence: &'a mut EvidenceReader<'b>,
+    pub gaps: &'a mut BTreeSet<(String, String)>,
+    pub coverage: &'a CoverageGapIndex,
+    pub budget_exceeded: bool,
+}
+
 pub(super) fn summarize(
     stored: &StoredIndex,
     baseline: &RiskBaseline,
     changed: &BTreeSet<String>,
     current: &BTreeMap<(&str, &str), Vec<&StoredDocument>>,
     findings: &[Value],
-    impacts: &[Value],
+    live: &mut LiveReview<'_, '_>,
     limit: usize,
 ) -> Value {
     // Match by path and name: byte offsets move after unrelated edits.
     let mut previous = BTreeMap::new();
-    for old in baseline
-        .symbols
-        .values()
-        .filter(|s| changed.contains(&s.path))
-    {
+    for old in baseline.definitions(changed) {
         previous
             .entry((old.path.as_str(), old.symbol.as_str()))
             .and_modify(|v| *v = None)
@@ -42,8 +54,7 @@ pub(super) fn summarize(
     // Matched definitions still have both sides of the comparison.
     let cap = RuntimeConfig::default().max_documents;
     let baseline_full = baseline.partial && baseline.symbols.len() >= cap;
-    let current_full =
-        stored.documents.len() > cap && current.values().map(Vec::len).sum::<usize>() >= cap;
+    let current_full = live.budget_exceeded;
     let mut targets = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut add = |path, symbol, kind: &str, contract: Option<bool>| {
         if changes.len() >= limit {
@@ -96,15 +107,61 @@ pub(super) fn summarize(
     let mut consumers = Vec::new();
     let mut tests = BTreeMap::new();
     let mut proven = BTreeSet::new();
-    for row in impacts {
-        let path = row["path"].as_str().unwrap();
-        let symbol = row["changed_target"]["symbol"].as_str().unwrap();
-        proven.insert((path, symbol));
-        if is_test_path(path) {
-            tests.insert(path, "call");
-        } else {
-            consumers.push(json!({"path":path,"line":row["line"],"caller":row["caller"]["symbol"],
-                "target":row["changed_target"],"basis":"call","file_changed":changed.contains(path)}));
+    let scope = call_scope();
+    let mut query = ScopedQuery::for_task(stored, &scope, path_in_scope);
+    let mut seen = BTreeSet::new();
+    let mut remaining = RuntimeConfig::default().max_edges;
+    'targets: for change in &changes {
+        let key = (
+            change["path"].as_str().unwrap(),
+            change["symbol"].as_str().unwrap(),
+        );
+        let Some([target]) = current.get(&key).map(Vec::as_slice) else {
+            continue;
+        };
+        for edge in query.incoming_arcs(stored, target.node_id) {
+            if edge.kind != RelationKind::Calls {
+                continue;
+            }
+            if remaining == 0 {
+                live.gaps
+                    .insert((".".into(), "SCAN_BUDGET_EXCEEDED".into()));
+                truncated = true;
+                break 'targets;
+            }
+            remaining -= 1;
+            if !seen.insert((edge.source, edge.target)) {
+                continue;
+            }
+            let Some(caller) = scan_helpers::syntax_document(stored, edge.source) else {
+                ambiguous = true;
+                continue;
+            };
+            let path = caller.path.as_str();
+            let mut blocked = false;
+            for doc in [caller, *target] {
+                for reason in live.coverage.reasons(&doc.path) {
+                    live.gaps.insert((doc.path.to_string(), reason.into()));
+                    blocked |= reason != "DYNAMIC_DISPATCH";
+                }
+                if live.evidence.line(&doc.path, doc.span_start).is_none() {
+                    live.gaps
+                        .insert((doc.path.to_string(), "SOURCE_UNVERIFIED_OR_BUDGET".into()));
+                    blocked = true;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            proven.insert((path, target.qualified_name.as_str()));
+            if is_test_path(path) {
+                tests.insert(path, "call");
+            } else if consumers.len() < limit {
+                consumers.push(json!({"path":path,"line":live.evidence.line(path,caller.span_start),"caller":caller.qualified_name,
+                    "target":{"path":target.path,"symbol":target.qualified_name},"basis":"call","file_changed":changed.contains(path)}));
+            } else {
+                truncated = true;
+            }
         }
     }
     let mut stems = BTreeSet::new();

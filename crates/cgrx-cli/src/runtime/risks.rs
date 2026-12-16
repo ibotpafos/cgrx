@@ -60,12 +60,16 @@ pub struct RiskBaseline {
     path_hashes: BTreeMap<String, Hash32>,
     symbols: BTreeMap<u64, RiskSymbol>,
     edges: Vec<StoredArc>,
-    coverage: CoverageMetadata,
+    by_path: BTreeMap<String, Vec<u64>>,
+    incoming: BTreeMap<u64, Vec<usize>>,
+    coverage: CoverageGapIndex,
+    traversal_truncated: bool,
     partial: bool,
     partial_reason: Option<String>,
 }
 
 struct RiskSymbol {
+    id: u64,
     path: String,
     symbol: String,
     span: ByteRange,
@@ -103,6 +107,16 @@ fn capped_review_keeps_definitions_after_call_sites() {
 }
 
 impl RiskBaseline {
+    fn definitions<'a>(
+        &'a self,
+        paths: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a RiskSymbol> {
+        paths
+            .iter()
+            .flat_map(|p| self.by_path.get(p).into_iter().flatten())
+            .filter_map(|id| self.symbols.get(id))
+    }
+
     #[must_use]
     pub fn revision(&self) -> &str {
         &self.snapshot.repo_revision
@@ -112,8 +126,20 @@ impl RiskBaseline {
         let config = RuntimeConfig::default();
         let scope = all_scope();
         let edges = definitive_stored_arcs(stored, &scope);
-        let partial =
-            stored.documents.len() > config.max_documents || edges.len() > config.max_edges;
+        // Call-site records are not retained in the baseline. Charge only
+        // definitions and proven edges against its storage limits.
+        let mut by_path = BTreeMap::<String, Vec<u64>>::new();
+        let mut incoming = BTreeMap::<u64, Vec<usize>>::new();
+        for (i, edge) in edges.iter().take(config.max_edges).enumerate() {
+            incoming.entry(edge.target).or_default().push(i);
+        }
+        let partial = edges.len() > config.max_edges
+            || stored
+                .documents
+                .iter()
+                .filter(|d| d.provenance == "SYNTAX")
+                .nth(config.max_documents)
+                .is_some();
         let partial_reason = if partial {
             Some("SCAN_BUDGET_EXCEEDED".to_owned())
         } else {
@@ -125,9 +151,14 @@ impl RiskBaseline {
             symbols: risk_documents(&stored.documents, config.max_documents)
                 .filter(|d| d.provenance == "SYNTAX")
                 .map(|d| {
+                    by_path
+                        .entry(d.path.to_string())
+                        .or_default()
+                        .push(d.node_id);
                     (
                         d.node_id,
                         RiskSymbol {
+                            id: d.node_id,
                             path: d.path.to_string(),
                             symbol: d.qualified_name.to_string(),
                             span: ByteRange::new(d.span_start, d.span_end),
@@ -138,7 +169,10 @@ impl RiskBaseline {
                 })
                 .collect(),
             edges: edges.into_iter().take(config.max_edges).cloned().collect(),
-            coverage: stored.coverage.clone(),
+            by_path,
+            incoming,
+            coverage: CoverageGapIndex::new(&stored.coverage),
+            traversal_truncated: stored.coverage.traversal_truncated,
             partial,
             partial_reason,
         }
@@ -283,8 +317,54 @@ impl Runtime {
         if !unindexed_changed_paths.is_empty() && partial_reason.is_none() {
             partial_reason = Some("UNINDEXED_CHANGED_PATH".to_owned());
         }
-        let budget_exceeded = self.stored.documents.len() > config.max_documents
-            || self.stored.arcs.len() > config.max_edges;
+        // Impact consumers come from live incoming edges. Only removed
+        // definitions need historical callers and their retained call sites.
+        let focused = runs.is_none();
+        let mut paths = changed.clone();
+        let mut selected = Vec::new();
+        if focused {
+            for old in baseline.definitions(&changed) {
+                if !scan_helpers::matching_symbols(&self.stored, &old.symbol, Some(&old.path))
+                    .is_empty()
+                {
+                    continue;
+                }
+                for &i in baseline.incoming.get(&old.id).into_iter().flatten() {
+                    let edge = &baseline.edges[i];
+                    if let Some(caller) = baseline.symbols.get(&edge.source) {
+                        paths.insert(caller.path.clone());
+                        selected.push(edge);
+                    }
+                }
+            }
+        }
+        let docs: Vec<_> = if focused {
+            paths
+                .iter()
+                .flat_map(|p| scan_helpers::path_documents(&self.stored, p))
+                .take(config.max_documents + 1)
+                .collect()
+        } else {
+            risk_documents(&self.stored.documents, config.max_documents).collect()
+        };
+        let scope = impact::call_scope();
+        let mut query = scan_helpers::ScopedQuery::for_task(&self.stored, &scope, path_in_scope);
+        let live_arcs = if focused {
+            docs.iter()
+                .filter(|d| !selected.is_empty() && d.provenance == "SYNTAX")
+                .flat_map(|d| query.outgoing_arcs(&self.stored, d.node_id))
+                .filter(|e| e.kind == RelationKind::Calls)
+                .take(config.max_edges + 1)
+                .collect()
+        } else {
+            definitive_stored_arcs(&self.stored, &all_scope())
+        };
+        let budget_exceeded = if focused {
+            docs.len() > config.max_documents || live_arcs.len() > config.max_edges
+        } else {
+            self.stored.documents.len() > config.max_documents
+                || self.stored.arcs.len() > config.max_edges
+        };
         let mut partial = baseline.partial || budget_exceeded;
         if budget_exceeded {
             partial_reason = Some("SCAN_BUDGET_EXCEEDED".to_owned());
@@ -299,20 +379,20 @@ impl Runtime {
             }
             gaps.insert((".".to_owned(), "NO_COMMITTED_BASELINE".to_owned()));
         }
-        if baseline.coverage.traversal_truncated || self.stored.coverage.traversal_truncated {
+        if baseline.traversal_truncated || self.stored.coverage.traversal_truncated {
             partial = true;
             if partial_reason.is_none() {
                 partial_reason = Some("INDEX_TRAVERSAL_TRUNCATED".to_owned());
             }
             gaps.insert((".".to_owned(), "INDEX_TRAVERSAL_TRUNCATED".to_owned()));
         }
-        let baseline_gap_index = CoverageGapIndex::new(&baseline.coverage);
+        let baseline_gap_index = &baseline.coverage;
         let current_gap_index = CoverageGapIndex::new(&self.stored.coverage);
         let mut current = BTreeMap::<(&str, &str), Vec<&StoredDocument>>::new();
         let mut current_by_id = BTreeMap::<u64, Vec<&StoredDocument>>::new();
         let mut names = BTreeSet::new();
         let mut calls = BTreeMap::<(&str, &str), Vec<&StoredDocument>>::new();
-        for d in risk_documents(&self.stored.documents, config.max_documents) {
+        for d in docs.into_iter().take(config.max_documents) {
             if d.provenance == "SYNTAX" {
                 current
                     .entry((&d.path, &d.qualified_name))
@@ -328,7 +408,6 @@ impl Runtime {
                     .push(d);
             }
         }
-        let live_arcs = definitive_stored_arcs(&self.stored, &all_scope());
         // Keep one actual proof per live pair; do not reuse a baseline callsite
         // whose byte span or source hash may no longer describe the working tree.
         let live_pairs: BTreeMap<_, _> = live_arcs
@@ -370,7 +449,12 @@ impl Runtime {
         };
         let global_incomplete = partial || !gaps.is_empty();
         let mut inspected = 0;
-        for edge in &baseline.edges {
+        let edges = if focused {
+            selected
+        } else {
+            baseline.edges.iter().collect()
+        };
+        for edge in edges {
             let (Some(caller), Some(target)) = (
                 baseline.symbols.get(&edge.source),
                 baseline.symbols.get(&edge.target),
@@ -392,7 +476,7 @@ impl Runtime {
             let mut material_gap = false;
             let mut relation_gap = false;
             for path in [&caller.path, &target.path] {
-                for gap_index in [&baseline_gap_index, &current_gap_index] {
+                for gap_index in [baseline_gap_index, &current_gap_index] {
                     for reason in gap_index.reasons(path) {
                         gaps.insert((path.clone(), reason.to_owned()));
                         relation_gap = true;
@@ -466,6 +550,9 @@ impl Runtime {
                 || relation_gap
                 || body_hash(now_caller) != caller.body_hash
                 || names.contains(target.symbol.as_str())
+                || (focused
+                    && !scan_helpers::matching_symbols(&self.stored, &target.symbol, None)
+                        .is_empty())
             {
                 continue;
             }
@@ -524,7 +611,12 @@ impl Runtime {
                 &changed,
                 &current,
                 &findings,
-                &impacts,
+                &mut impact::LiveReview {
+                    evidence: &mut evidence,
+                    gaps: &mut gaps,
+                    coverage: &current_gap_index,
+                    budget_exceeded,
+                },
                 limit,
             );
             let truncated = result["truncated"] == true

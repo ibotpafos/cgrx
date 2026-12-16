@@ -636,6 +636,17 @@ class ResourceTests(unittest.TestCase):
         self.assertFalse(any(x["basis"] == "import_name" and x.get("symbol") == "POST"
                              for x in result["consumers"]), result)
 
+    def test_change_impact_tracks_new_calls_without_import_guessing(self):
+        source = self.a / "local.ts"
+        source.write_text("function fresh(){return 1}\nfunction start(){return fresh()}")
+        client = self.client()
+        def callers():
+            return [(c["caller"], c["target"]["symbol"]) for c in
+                    client.tool("review_change", self.a)["consumers"] if c["basis"] == "call"]
+        self.assertIn(("start", "fresh"), callers())
+        source.write_text("function fresh(){return 1}\nfunction start(){return 2}")
+        self.assertNotIn(("start", "fresh"), callers())
+
     def test_change_impact_refresh_and_evidence(self):
         source = self.a / "main.rs"
         caller = "fn caller() { target(); }\n"

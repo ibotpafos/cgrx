@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Impact analysis, review, test planning and validation now follow callers
+  from changed definitions. New calls in the same diff can replace import
+  hints with verified evidence. No configuration change is needed.
+
 - After restarting standard or full MCP, use `prepare_fix` with a sanitized
   diagnostic to explore fixes and `generate_test_plan` with a local diff
   to plan regression tests. Both leave files untouched and checks unexecuted.

@@ -491,8 +491,12 @@ embedding model, model weights, or external AI API.
 
 `analyze_change_impact` in standard and full MCP compares your current tree
 with HEAD after edits. Pass `{"base":"HEAD~1","limit":10}` to include the last
-commit. The default limit is 20 per section (1–50), with a shared cap for
-warnings and proven impacts. Start with retained calls to removed definitions,
+commit. The default limit is 20 per section (1–50). The analysis follows
+direct incoming calls to modified and added definitions in the live graph,
+including callers introduced in the same diff. For deleted definitions it
+checks historical callers against current source. Large unrelated files
+do not consume the local scan budget. Baseline storage, source verification
+and output limits still apply. Start with retained calls to removed definitions,
 then inspect changed definitions and consumers with `file_changed: false`.
 `review_contract` flags removals and changed declaration prefixes before
 the first opening brace. Null means no comparison was available. This

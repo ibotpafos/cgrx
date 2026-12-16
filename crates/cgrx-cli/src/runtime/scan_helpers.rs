@@ -1162,6 +1162,20 @@ pub(super) fn matching_symbols<'a>(
     matches
 }
 
+pub(super) fn path_documents<'a>(stored: &'a StoredIndex, path: &str) -> Vec<&'a StoredDocument> {
+    if stored.query_index.ready {
+        return stored
+            .query_index
+            .document_indices_by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|&i| &stored.documents[i])
+            .collect();
+    }
+    stored.documents.iter().filter(|d| d.path == path).collect()
+}
+
 pub(super) fn syntax_document(stored: &StoredIndex, node_id: u64) -> Option<&StoredDocument> {
     if stored.query_index.ready {
         let indices = stored.query_index.syntax_documents_by_node.get(&node_id)?;
