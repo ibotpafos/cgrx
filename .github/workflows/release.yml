@@ -8,6 +8,8 @@ on:
       - .github/release-notes/**
       - install.sh
       - scripts/test_validate_release.py
+      - scripts/await_release_gates.py
+      - scripts/test_validate_release_gates.py
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -97,14 +99,6 @@ jobs:
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "release_candidate_pending=$changed ($previous_version -> $version)"
 
-      - name: Require all gates on the release SHA
-        if: steps.meta.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-          RELEASE_REPO: ${{ github.repository }}
-        run: python3 scripts/await_release_gates.py --repo "$RELEASE_REPO" --sha "$RELEASE_SHA"
-
       - name: Check release identity
         if: steps.meta.outputs.changed == 'true'
         id: existing
@@ -152,6 +146,16 @@ jobs:
           if [[ "$(uname -m)" == "arm64" || "$(uname -m)" == "aarch64" ]]; then
             "$binary" --version
           fi
+
+      - name: Require all gates on the release SHA and built binary
+        if: steps.meta.outputs.changed == 'true' && steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/await_release_gates.py --repo "$RELEASE_REPO" --sha "$RELEASE_SHA" \
+            --binary target/aarch64-apple-darwin/release/cgrx
 
       - name: Package and checksum
         if: steps.meta.outputs.changed == 'true' && steps.existing.outputs.skip != 'true'
