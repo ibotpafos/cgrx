@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Repeated MCP reviews, test plans and validation requests share HEAD impact
+  analysis after a fresh worktree check. Inspect `analysis_cache_hit` to see
+  reuse. No configuration change is required.
+
 - Impact analysis, review, test planning and validation now follow callers
   from changed definitions. New calls in the same diff can replace import
   hints with verified evidence. No configuration change is needed.

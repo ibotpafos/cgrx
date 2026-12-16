@@ -634,6 +634,9 @@ pub(super) struct SourceFingerprint {
 }
 
 struct UntrackedScanCache {
+    // One complete HEAD impact per worktree. A new path set replaces this
+    // scan, while a same-path graph edit clears the entry during refresh.
+    analysis: Option<Value>,
     discovered: BTreeSet<String>,
     expanded: BTreeSet<String>,
     watched_metadata: BTreeMap<String, SourceFingerprint>,
@@ -1278,6 +1281,11 @@ impl Runtime {
                 self.publication.publish(&self.stored);
             }
             return Ok(false);
+        }
+        // A refresh can rebuild resolution or coverage without moving HEAD
+        // or changing the set of paths reported by Git.
+        if let Some(scan) = &mut self.untracked_scan_cache {
+            scan.analysis = None;
         }
         if graph {
             if incremental {

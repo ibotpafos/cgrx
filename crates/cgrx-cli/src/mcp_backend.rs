@@ -493,12 +493,10 @@ impl ToolBackend for RuntimeMcpBackend {
         }
         let baseline = self.risk_baseline.as_ref().expect("baseline loaded");
         if matches!(mode, "impact" | "review" | "test_plan") {
-            let mut result = if mode != "impact" {
-                self.runtime.review_change(baseline, root, limit)
-            } else {
-                self.runtime.analyze_change_impact(baseline, root, limit)
-            }
-            .map_err(runtime_backend_error)?;
+            let mut result = self
+                .runtime
+                .refreshed_analysis(baseline, root, limit, mode != "impact")
+                .map_err(runtime_backend_error)?;
             if mode == "test_plan" {
                 let mut preview = validation::validate(
                     root,

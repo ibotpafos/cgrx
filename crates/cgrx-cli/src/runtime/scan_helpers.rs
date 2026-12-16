@@ -262,6 +262,7 @@ fn expand_untracked_with_budget(
     }
     ignored.finish()?;
     Ok(UntrackedScanCache {
+        analysis: None,
         discovered,
         expanded,
         watched_metadata,

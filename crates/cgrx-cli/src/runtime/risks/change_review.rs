@@ -45,7 +45,16 @@ impl Runtime {
         root: &Path,
         limit: usize,
     ) -> Result<Value, RuntimeError> {
-        let mut report = self.analyze_change_impact(baseline, root, limit)?;
+        let report = self.analyze_change_impact(baseline, root, limit)?;
+        self.enrich_review(root, limit, report)
+    }
+
+    pub(super) fn enrich_review(
+        &self,
+        root: &Path,
+        limit: usize,
+        mut report: Value,
+    ) -> Result<Value, RuntimeError> {
         let stored = &*self.stored;
         let mut reader = EvidenceReader {
             root,

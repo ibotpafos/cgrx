@@ -636,6 +636,35 @@ class ResourceTests(unittest.TestCase):
         self.assertFalse(any(x["basis"] == "import_name" and x.get("symbol") == "POST"
                              for x in result["consumers"]), result)
 
+    def test_analysis_cache_refresh_and_limits(self):
+        source = self.a / "cache.ts"
+        source.write_text("export function first() {}\nexport function second() {}")
+        client = self.client()
+        def request(tool="review_change", **args):
+            return client.tool(tool, self.a, **args)
+        first = request()
+        self.assertFalse(first["analysis_cache_hit"])
+        self.assertTrue(request("generate_test_plan")["analysis_cache_hit"])
+        self.assertTrue(request("validate_change")["analysis_cache_hit"])
+        small = request(limit=1)
+        self.assertEqual(len(small["changes"]), 1)
+        self.assertTrue(small["truncated"])
+        self.assertEqual(request()["changes"], first["changes"])
+        source.write_text("export function third() {}\nexport function fourth() {}")
+        updated = request("generate_test_plan")
+        self.assertFalse(updated["analysis_cache_hit"])
+        self.assertEqual({c["symbol"] for c in updated["cases"]}, {"third", "fourth"})
+        self.assertTrue(request()["analysis_cache_hit"])
+        other = self.a / "other.xyz"
+        other.write_text("not indexed")
+        self.assertIn("other.xyz", request("validate_change")["unindexed_changed_paths"])
+        other.unlink()
+        source.unlink()
+        self.assertFalse(request("validate_change")["analysis_cache_hit"])
+        clean = request()
+        self.assertTrue(clean["analysis_cache_hit"])
+        self.assertEqual(clean["changes"], [])
+
     def test_change_impact_tracks_new_calls_without_import_guessing(self):
         source = self.a / "local.ts"
         source.write_text("function fresh(){return 1}\nfunction start(){return fresh()}")
@@ -671,7 +700,10 @@ class ResourceTests(unittest.TestCase):
         removed = impact()
         self.assertEqual(removed["changes"][0]["change"], "removed")
         self.assertEqual(removed["warnings"][0]["rule"], "REMOVED_TARGET_RETAINED_CALL")
-        self.assertTrue(impact(base="HEAD~1", limit=1)["partial"])
+        historical = impact(base="HEAD~1", limit=1)
+        self.assertTrue(historical["partial"])
+        self.assertFalse(historical["analysis_cache_hit"])
+        self.assertEqual(impact()["changes"], removed["changes"])
         (self.a / "extra.xyz").write_text("unknown")
         self.assertIn("extra.xyz", impact()["unindexed_changed_paths"])
 

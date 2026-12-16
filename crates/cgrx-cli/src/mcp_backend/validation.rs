@@ -165,6 +165,7 @@ pub(super) fn validate(
     runtime: &Runtime,
 ) -> Result<Value, BackendError> {
     let mut report = json!({"snapshot":impact["snapshot"],"base_revision":impact["base_revision"],
+        "analysis_cache_hit":impact["analysis_cache_hit"],
         "partial":impact["partial"],"truncated":impact["truncated"],"coverage_gaps":impact["coverage_gaps"],
         "unindexed_changed_paths":impact["unindexed_changed_paths"],
         "tests":impact["tests"],"checks":{},"executed":false,"status":"unconfigured"});

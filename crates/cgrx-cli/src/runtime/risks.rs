@@ -222,7 +222,7 @@ impl Runtime {
         limit: usize,
         runs: &[TestRunRecord],
     ) -> Result<Value, RuntimeError> {
-        self.scan_changes(baseline, root, limit, Some(runs))
+        self.scan_changes(baseline, root, limit, Some(runs), None)
     }
 
     pub fn analyze_change_impact(
@@ -231,7 +231,57 @@ impl Runtime {
         root: &Path,
         limit: usize,
     ) -> Result<Value, RuntimeError> {
-        self.scan_changes(baseline, root, limit, None)
+        self.scan_changes(baseline, root, limit, None, None)
+    }
+
+    /// MCP calls this immediately after refresh. Reuse that Git observation
+    /// for HEAD only. Historical diffs still need a separate Git comparison.
+    pub fn refreshed_analysis(
+        &mut self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+        review: bool,
+    ) -> Result<Value, RuntimeError> {
+        let scan = self
+            .untracked_scan_cache
+            .as_ref()
+            .filter(|s| baseline.revision() == self.base_snapshot.repo_revision && !s.truncated);
+        // All impact sections are capped independently. Reuse a complete
+        // report across limits only when every section still fits.
+        let hit = scan.and_then(|s| s.analysis.as_ref()).filter(|entry| {
+            (1..=50).contains(&limit)
+                && entry.as_object().is_some_and(|sections| {
+                    sections
+                        .values()
+                        .filter_map(Value::as_array)
+                        .all(|rows| rows.len() <= limit)
+                })
+        });
+        let reused = hit.is_some();
+        let mut report = if let Some(entry) = hit {
+            entry.clone()
+        } else {
+            let report =
+                self.scan_changes(baseline, root, limit, None, scan.map(|s| &s.discovered))?;
+            // Never pin transient verification failures or unindexed inputs.
+            if scan.is_some()
+                && report["unindexed_changed_path_count"] == 0
+                && report["coverage_gaps"]
+                    .as_array()
+                    .is_some_and(|gaps| gaps.iter().all(|g| g["code"] == "DYNAMIC_DISPATCH"))
+                && report["truncated"] == false
+                && let Some(s) = &mut self.untracked_scan_cache
+            {
+                s.analysis = Some(report.clone());
+            }
+            report
+        };
+        if review {
+            report = self.enrich_review(root, limit, report)?;
+        }
+        report["analysis_cache_hit"] = json!(reused);
+        Ok(report)
     }
 
     fn scan_changes(
@@ -240,6 +290,7 @@ impl Runtime {
         root: &Path,
         limit: usize,
         runs: Option<&[TestRunRecord]>,
+        refreshed: Option<&BTreeSet<String>>,
     ) -> Result<Value, RuntimeError> {
         if !(1..=50).contains(&limit) {
             return Err(RuntimeError::new(
@@ -254,8 +305,14 @@ impl Runtime {
         // The graph only hashes registered language packs. Git may report edits
         // to other first-party sources (for example C++ or Swift) that would
         // otherwise disappear from a change-risk report without a warning.
-        let status = self.worktree_status(root)?;
-        let (revision, mut worktree_paths) = refresh_status(&status)?;
+        let status;
+        let (revision, mut worktree_paths) = if let Some(paths) = refreshed {
+            status = Vec::new();
+            (self.base_snapshot.repo_revision.clone(), paths.clone())
+        } else {
+            status = self.worktree_status(root)?;
+            refresh_status(&status)?
+        };
         if revision != self.base_snapshot.repo_revision {
             return Err(RuntimeError::new(
                 "revision_changed",

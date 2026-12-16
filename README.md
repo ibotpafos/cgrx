@@ -506,6 +506,16 @@ Ambiguous names suppress import hints. Check `partial`, coverage gaps
 and truncation before drawing conclusions.
 The tool leaves files untouched and suggests tests without executing them.
 
+On a running MCP server, `analyze_change_impact`, `review_change`,
+`generate_test_plan` and `validate_change` share one in-memory HEAD impact
+report per worktree. Each request refreshes Git and source state. A changed
+path set or graph rebuild invalidates the report. Historical bases, truncated
+reports, unindexed changes and verification failures bypass reuse. A different
+limit can reuse the report if every section fits. Dynamic dispatch gaps remain
+visible. `analysis_cache_hit` describes only this shared analysis. Review
+findings, test cases and check selection are computed again. Reusing test
+results still requires the separate incremental validation option.
+
 `scan_risks` turns the current working-tree diff into snapshot-bound Change
 Missions. Calls into the same changed target are grouped, independent path sets
 share a parallel group, overlapping path sets gain explicit dependencies, and
