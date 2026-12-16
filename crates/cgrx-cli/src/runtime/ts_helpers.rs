@@ -342,15 +342,27 @@ fn ts_portability_candidates(
 
 const MAX_PROBE_TEXT: usize = 16 * 1024 * 1024;
 
-// All inventory entries count, even presence-only or invalid facts. Rebuild
-// from the current snapshot so additions and removals can change a proof.
+// Only path-derived data may outlive one reconstruction. TsProbes is
+// discarded on inventory, config, or module specifier changes.
+#[derive(Default)]
+pub(super) struct ModulePaths {
+    pub reverse: Option<BTreeMap<String, Vec<String>>>,
+    pub aliases: std::sync::OnceLock<BTreeMap<(String, String), String>>,
+    pub cases: CaseCache,
+}
+
+#[derive(Default)]
+pub(super) struct CaseCache {
+    candidates: BTreeMap<String, Option<BTreeMap<String, String>>>,
+    cached_bytes: usize,
+}
+
+// All inventory entries count, even presence-only or invalid facts.
 pub(super) struct TsCaseInventory<'a> {
     files: &'a BTreeMap<String, StoredTsFileFacts>,
     configs: &'a BTreeMap<String, TsResolutionConfig>,
     folded: BTreeMap<String, Option<&'a str>>,
-    // Per reconstruction and resolution policy. Never reuse across edits.
-    candidates: BTreeMap<String, Option<BTreeMap<String, String>>>,
-    cached_bytes: usize,
+    pub cache: CaseCache,
 }
 
 impl<'a> TsCaseInventory<'a> {
@@ -369,37 +381,40 @@ impl<'a> TsCaseInventory<'a> {
             files,
             configs,
             folded: actual,
-            candidates: BTreeMap::new(),
-            cached_bytes: 0,
+            cache: Default::default(),
         }
     }
 
     pub(super) fn portable_for(&mut self, dependencies: &[String]) -> bool {
         // Evict only between proofs, never halfway through a conflict check.
-        if self.cached_bytes >= MAX_PROBE_TEXT {
-            self.candidates.clear();
-            self.cached_bytes = 0;
+        if self.cache.cached_bytes >= MAX_PROBE_TEXT {
+            self.cache.candidates.clear();
+            self.cache.cached_bytes = 0;
         }
         for path in dependencies {
-            let candidates = self.candidates.entry(path.clone()).or_insert_with(|| {
-                let mut expected = ts_portability_candidates(
-                    std::slice::from_ref(path),
-                    self.files,
-                    self.configs,
-                )?;
-                // Every file has to agree with known spellings. Only absent
-                // probes can still disagree across two otherwise valid files.
-                let mut valid = true;
-                expected.retain(|key, spelling| {
-                    if let Some(actual) = self.folded.get(key) {
-                        valid &= *actual == Some(spelling.as_str());
-                        return false;
-                    }
-                    self.cached_bytes += key.len() + spelling.len();
-                    true
+            let candidates = self
+                .cache
+                .candidates
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let mut expected = ts_portability_candidates(
+                        std::slice::from_ref(path),
+                        self.files,
+                        self.configs,
+                    )?;
+                    // Every file has to agree with known spellings. Only absent
+                    // probes can still disagree across two otherwise valid files.
+                    let mut valid = true;
+                    expected.retain(|key, spelling| {
+                        if let Some(actual) = self.folded.get(key) {
+                            valid &= *actual == Some(spelling.as_str());
+                            return false;
+                        }
+                        self.cache.cached_bytes += key.len() + spelling.len();
+                        true
+                    });
+                    valid.then_some(expected)
                 });
-                valid.then_some(expected)
-            });
             if candidates.is_none() {
                 return false;
             }
@@ -409,7 +424,7 @@ impl<'a> TsCaseInventory<'a> {
         }
         let mut seen = std::collections::HashMap::new();
         for path in dependencies {
-            for (key, spelling) in self.candidates[path].as_ref().expect("checked above") {
+            for (key, spelling) in self.cache.candidates[path].as_ref().expect("checked above") {
                 if seen
                     .insert(key, spelling)
                     .is_some_and(|old| old != spelling)
@@ -455,7 +470,7 @@ fn overlapping_ts_proofs_expand_each_source_once_and_detect_cross_file_conflicts
         assert_eq!(cases.portable_for(&[a.to_owned(), b.to_owned()]), expected);
     }
     assert_eq!(MODULE_EXPANSIONS.get(), 3);
-    cases.cached_bytes = MAX_PROBE_TEXT;
+    cases.cache.cached_bytes = MAX_PROBE_TEXT;
     assert!(!cases.portable_for(&["one.ts".into(), "two.ts".into()]));
     assert_eq!(MODULE_EXPANSIONS.get(), 5);
 }
@@ -595,6 +610,7 @@ pub(super) fn plan_ts_inventory_cached(
 // Configs and errors still go through discovery on every pass.
 #[derive(Default)]
 pub(super) struct TsProbes {
+    pub paths: ModulePaths,
     root: PathBuf,
     config_candidates: BTreeSet<String>,
     config_paths: BTreeSet<String>,

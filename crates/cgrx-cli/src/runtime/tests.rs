@@ -490,6 +490,16 @@ mod proof_edge_tests {
         fs::write(&leaf, initial).unwrap();
         fs::write(root.join("bridge.ts"), "export {work} from './leaf'").unwrap();
         fs::write(
+            root.join("alias.ts"),
+            "import {work as local} from './bridge'; export {local as alias}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("consumer.ts"),
+            "import {alias} from './alias'; export function call(){alias()}",
+        )
+        .unwrap();
+        fs::write(
             root.join("client.ts"),
             "import {work} from './bridge'; export function use(){work()}",
         )
@@ -521,6 +531,31 @@ mod proof_edge_tests {
         assert_eq!(pinned.snapshot(), runtime.snapshot());
         fs::remove_file(leaf).unwrap();
         check(&mut runtime, true);
+    }
+
+    #[test]
+    fn ts_delta_reuses_module_paths_but_rechecks_changed_exports() {
+        use super::ts_helpers::MODULE_EXPANSIONS;
+        let (repo, state, mut runtime, _) = refresh_fixture("ts-delta-paths");
+        let root = repo.path();
+        let leaf = root.join("leaf.ts");
+        let initial = "export function work(){} export function stay(){}";
+        fs::write(&leaf, initial).unwrap();
+        fs::write(
+            root.join("client.ts"),
+            "import {work,stay} from './leaf'; export function use(){work();stay()}",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        fs::write(&leaf, initial.replace("work", "gone")).unwrap();
+        runtime.refresh(root).unwrap();
+        MODULE_EXPANSIONS.set(0);
+        fs::write(&leaf, initial).unwrap();
+        assert!(runtime.refresh(root).unwrap());
+        assert_eq!(MODULE_EXPANSIONS.get(), 0);
+        let mut reference = Runtime::open(state.path()).unwrap();
+        reference.refresh(root).unwrap();
+        assert_eq!(*runtime.stored, *reference.stored);
     }
 
     #[test]

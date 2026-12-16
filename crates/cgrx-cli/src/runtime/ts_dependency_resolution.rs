@@ -10,7 +10,7 @@ use super::ts_config::{self, TsResolutionConfig};
 use super::ts_helpers::TsCaseInventory;
 use super::{StoredArc, StoredDocument, StoredIndex, StoredTsFileFacts};
 
-pub(super) fn normalize(stored: &mut StoredIndex) {
+pub(super) fn normalize(stored: &mut StoredIndex, paths: &mut super::ts_helpers::ModulePaths) {
     if !stored.documents.iter().any(|d| {
         d.semantic_tags.iter().any(|tag| {
             matches!(
@@ -46,7 +46,9 @@ pub(super) fn normalize(stored: &mut StoredIndex) {
             })
     });
     let files = super::ts_helpers::ts_current_inventory(&stored.ts_files, &stored.path_hashes);
-    let modules = super::ts_config_modules(&stored.ts_files, &stored.ts_resolution_configs);
+    let modules = paths
+        .aliases
+        .get_or_init(|| super::ts_config_modules(&stored.ts_files, &stored.ts_resolution_configs));
     let mut syntax = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     for document in stored.documents.iter().filter(|d| d.provenance == "SYNTAX") {
         syntax.entry(&document.path).or_default().push(document);
@@ -57,7 +59,8 @@ pub(super) fn normalize(stored: &mut StoredIndex) {
         &stored.ts_files,
         &files,
         &stored.ts_resolution_configs,
-        &modules,
+        modules,
+        &mut paths.cases,
         &syntax,
         &mut stored.arcs,
     );
@@ -107,6 +110,7 @@ fn append_arcs<F: Borrow<TsFileFacts>>(
     files: &BTreeMap<String, F>,
     configs: &BTreeMap<String, TsResolutionConfig>,
     modules: &BTreeMap<(String, String), String>,
+    cache: &mut super::ts_helpers::CaseCache,
     syntax: &BTreeMap<&str, Vec<&StoredDocument>>,
     arcs: &mut Vec<StoredArc>,
 ) {
@@ -124,6 +128,7 @@ fn append_arcs<F: Borrow<TsFileFacts>>(
     // even invalid and presence-only entries, in case-collision checks.
     let local_configs = BTreeMap::new();
     let mut cases = TsCaseInventory::new(stored, configs);
+    cases.cache = std::mem::take(cache);
     let mut local_cases = None;
     let mut portability = BTreeMap::new();
     let exact = |path: &str, span: [usize; 2]| {
@@ -219,4 +224,5 @@ fn append_arcs<F: Borrow<TsFileFacts>>(
             }),
         });
     }
+    *cache = cases.cache;
 }

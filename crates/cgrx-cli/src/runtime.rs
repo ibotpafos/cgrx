@@ -1289,7 +1289,12 @@ impl Runtime {
         }
         if graph {
             if incremental {
-                delta.apply(&mut self.stored);
+                let mut temporary = ts_helpers::ModulePaths::default();
+                let paths = self
+                    .ts_probes
+                    .as_mut()
+                    .map_or(&mut temporary, |p| &mut p.paths);
+                delta.apply(&mut self.stored, paths);
             } else {
                 self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
                 self.swift_compiler.apply(&mut self.stored);

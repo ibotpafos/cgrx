@@ -570,7 +570,14 @@ fn migrate_arcs(stored: &mut StoredIndex) {
 // discharged only by the expected relation with a current source hash. The v1
 // coverage schema stores these binding gaps in its legacy dynamic_dispatch list.
 pub(super) fn refresh_proof_gaps(stored: &mut StoredIndex) {
-    super::ts_dependency_resolution::normalize(stored);
+    refresh_proof_gaps_with_paths(stored, &mut Default::default());
+}
+
+pub(super) fn refresh_proof_gaps_with_paths(
+    stored: &mut StoredIndex,
+    paths: &mut super::ts_helpers::ModulePaths,
+) {
+    super::ts_dependency_resolution::normalize(stored, paths);
     super::python_import_resolution::normalize(stored);
     if cgrx_languages::EXPERIMENTAL_JAVASCRIPT_ENABLED {
         super::javascript_resolution::normalize(stored);
@@ -1199,16 +1206,17 @@ thread_local! { pub(super) static FULL_REBUILDS: std::cell::Cell<usize> = const 
 pub(super) fn rebuild_refreshed_arcs(stored: &StoredIndex) -> Vec<StoredArc> {
     #[cfg(test)]
     FULL_REBUILDS.set(FULL_REBUILDS.get() + 1);
-    rebuild_document_arcs(stored, |_| true)
+    rebuild_document_arcs(stored, |_| true, &mut Default::default())
 }
 
 pub(super) fn rebuild_document_arcs(
     stored: &StoredIndex,
     include: impl Fn(&str) -> bool,
+    paths: &mut super::ts_helpers::ModulePaths,
 ) -> Vec<StoredArc> {
     // Rebuild CALLS and syntax containment from the effective documents and
     // hashes. Other relation proofs lack a refresh rebuilder and are invalidated.
-    let mut arcs = rebuild_arcs_with_cargo(
+    let mut arcs = super::arc_resolution::rebuild_with_paths(
         &stored.documents,
         &stored.path_hashes,
         &stored.go_modules,
@@ -1216,6 +1224,7 @@ pub(super) fn rebuild_document_arcs(
         &stored.rust_files,
         &stored.ts_files,
         &stored.ts_resolution_configs,
+        paths,
     );
 
     arcs.extend(super::containment::syntax_containment_arcs_for(

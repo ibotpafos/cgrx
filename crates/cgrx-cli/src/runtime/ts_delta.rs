@@ -15,6 +15,24 @@ fn ts(path: &str) -> bool {
     path.ends_with(".ts") || path.ends_with(".tsx")
 }
 
+// Both TS resolvers follow explicit re-exports and exported import
+// bindings. A plain use cannot change the identity of a local export.
+fn forwards_import(file: &StoredTsFileFacts) -> bool {
+    use cgrx_languages::{ts_declarations, ts_imports};
+    let f = &file.facts;
+    f.exports.values().flatten().any(|e| match e {
+        ts_imports::Export::From { .. } => true,
+        ts_imports::Export::Local(name) => f.imports.iter().any(|i| i.local == *name),
+    }) || f.declaration_facts.as_ref().is_none_or(|d| {
+        d.exports.values().flatten().any(|e| match e {
+            ts_declarations::Export::From { .. } => true,
+            ts_declarations::Export::Local { local, .. } => {
+                d.imports.iter().any(|i| i.local == *local)
+            }
+        })
+    })
+}
+
 impl Delta {
     /// Ambient changes can affect consumers without a direct import.
     pub fn record(
@@ -76,10 +94,9 @@ impl Delta {
         None
     }
 
-    fn affected(&self, stored: &StoredIndex) -> BTreeSet<String> {
-        let mut affected = self.structural.clone();
+    fn reverse(stored: &StoredIndex) -> BTreeMap<String, Vec<String>> {
         // Include unresolved imports too. A new export can resolve a previous miss.
-        let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
+        let mut reverse = BTreeMap::<String, Vec<String>>::new();
         for (path, file) in &stored.ts_files {
             if file.inventory_only {
                 continue;
@@ -90,16 +107,26 @@ impl Delta {
                     path,
                     mapped.as_deref().unwrap_or(module),
                 ) {
-                    if let Some((target, _)) = stored.ts_files.get_key_value(&candidate) {
-                        reverse.entry(target).or_default().push(path);
+                    if stored.ts_files.contains_key(&candidate) {
+                        reverse.entry(candidate).or_default().push(path.clone());
                     }
                 }
             }
         }
+        reverse
+    }
+
+    fn affected(
+        &self,
+        stored: &StoredIndex,
+        paths: &mut ts_helpers::ModulePaths,
+    ) -> BTreeSet<String> {
+        let reverse = paths.reverse.get_or_insert_with(|| Self::reverse(stored));
+        let mut affected = self.structural.clone();
         let mut pending = Vec::from_iter(self.structural.iter().cloned());
         while let Some(path) = pending.pop() {
-            for &caller in reverse.get(path.as_str()).into_iter().flatten() {
-                if affected.insert(caller.to_owned()) {
+            for caller in reverse.get(path.as_str()).into_iter().flatten() {
+                if affected.insert(caller.to_owned()) && forwards_import(&stored.ts_files[caller]) {
                     pending.push(caller.to_owned());
                 }
             }
@@ -117,7 +144,7 @@ impl Delta {
         affected
     }
 
-    pub fn apply(self, stored: &mut StoredIndex) {
+    pub fn apply(self, stored: &mut StoredIndex, paths: &mut ts_helpers::ModulePaths) {
         for arc in &mut stored.arcs {
             if let Some(e) = &mut arc.evidence
                 && self.unchanged_edges.contains(&e.path)
@@ -129,7 +156,7 @@ impl Delta {
             return;
         }
         scan_helpers::normalize_documents(stored);
-        let affected = self.affected(stored);
+        let affected = self.affected(stored, paths);
         // Other languages can use global name resolution. Keep their source
         // sites and all target declarations visible to the existing resolvers.
         let include = |path: &str| !ts(path) || affected.contains(path);
@@ -142,9 +169,9 @@ impl Delta {
         let documents = std::mem::replace(&mut stored.documents, projection);
         let mut kept = std::mem::take(&mut stored.arcs);
         kept.retain(|a| a.evidence.as_ref().is_some_and(|e| !include(&e.path)));
-        stored.arcs = scan_helpers::rebuild_document_arcs(stored, include);
+        stored.arcs = scan_helpers::rebuild_document_arcs(stored, include, paths);
         php_resolution::normalize(stored);
-        scan_helpers::refresh_proof_gaps(stored);
+        scan_helpers::refresh_proof_gaps_with_paths(stored, paths);
         stored.documents = documents;
         stored.arcs.extend(kept);
         stored.arcs.sort_by(|a, b| {

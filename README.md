@@ -151,9 +151,12 @@ until Git reports it as tracked or untracked.
 The first graph edit after opening an index rebuilds native relations.
 On later edits to existing TypeScript and TSX files, CGRX replaces text
 and source hashes in place when extracted bindings, spans and graph metadata
-match. Structural edits recompute relations for changed sources, transitive
-importers (including re-exports), possible name matches and non-TypeScript
-sources with global lookup. Structural edits also rebuild the query indexes.
+match. Structural edits recompute relations for changed sources, direct
+importers, re-export chains, possible name matches and non-TypeScript
+sources with global lookup. CGRX reuses reverse imports, alias mappings
+and path spelling checks while the module paths, configuration and file
+inventory remain valid. It checks export identities again and rebuilds
+the query indexes.
 New or deleted sources, changes to resolution inputs, parser errors and
 ambient module changes use the full rebuild. No MCP setting is required.
 

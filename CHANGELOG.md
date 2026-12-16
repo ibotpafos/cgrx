@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Watched TypeScript and TSX edits refresh faster by reusing validated
+  module paths and following re-exports through the affected files.
+  No configuration change is needed.
+
 - Repeated MCP reviews, test plans and validation requests share HEAD impact
   analysis after a fresh worktree check. Inspect `analysis_cache_hit` to see
   reuse. No configuration change is required.
