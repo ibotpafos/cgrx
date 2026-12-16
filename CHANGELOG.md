@@ -4,6 +4,9 @@
 
 ## v0.1.0-alpha.29
 
+- Release checks verify that the source tree and packaged CLI omit the
+  removed visualizer. Builds with the interface still require GPU evidence.
+
 - Improve memory recovery, MCP request handling and bounds on large inputs.
 
 - Watched TypeScript and TSX edits refresh faster by reusing validated
