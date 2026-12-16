@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.29
+
+- Improve memory recovery, MCP request handling and bounds on large inputs.
+
 - Watched TypeScript and TSX edits refresh faster by reusing validated
   module paths and following re-exports through the affected files.
   No configuration change is needed.
