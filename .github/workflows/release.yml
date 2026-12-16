@@ -19,7 +19,9 @@ permissions:
 jobs:
   validate:
     if: github.event_name == 'pull_request'
-    runs-on: macos-latest
+    # Metadata checks are platform-independent; the Apple Silicon candidate
+    # build is already covered by the CI workflow's release-candidate job.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,8 +33,6 @@ jobs:
           python3 scripts/test_validate_release.py
           version=$(tr -d '\r\n' < RELEASE_VERSION)
           test -f ".github/release-notes/$version.md"
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.89.0 --profile minimal --target aarch64-apple-darwin
       - name: Refuse an existing release or tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,20 +53,6 @@ jobs:
             echo "tag $version already exists" >&2
             exit 1
           fi
-
-      - name: Cross-build Apple Silicon release candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +1.89.0 build --locked --release -p cgrx-cli --target aarch64-apple-darwin
-          binary=target/aarch64-apple-darwin/release/cgrx
-          file "$binary" | grep -E 'arm64|aarch64'
-          version=$(tr -d '\r\n' < RELEASE_VERSION)
-          asset="cgrx-$version-aarch64-apple-darwin.tar.gz"
-          COPYFILE_DISABLE=1 tar -czf "$asset" -C target/aarch64-apple-darwin/release cgrx
-          shasum -a 256 "$asset" > SHA256SUMS
-          tar -tzf "$asset" | grep -Fx cgrx
-          test -s SHA256SUMS
 
   publish:
     if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
