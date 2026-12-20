@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.30
+
 - Multi-repository status retries once after a graph worker disconnects. Usage
   reports now separate admission delay, partial and empty results, and analysis
   cache observations. Existing logs remain readable.
