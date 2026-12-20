@@ -844,9 +844,23 @@ impl MemoryStore {
             }
             // Exact source terms and punctuation remain searchable alongside BM25.
             let needle = text.to_lowercase();
+            let words = |s: &str| {
+                s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
+            };
+            let terms = words(&needle);
             for (frame, hit) in &candidates {
-                if hit.record.decision.fact.to_lowercase().contains(&needle) {
+                let fact = hit.record.decision.fact.to_lowercase();
+                if fact.contains(&needle) {
                     *scores.entry(*frame).or_default() += 1.0 / 61.0;
+                } else if terms.len() > 1
+                    && let Some(score) = scores.get_mut(frame)
+                    && terms.is_subset(&words(&fact))
+                {
+                    // Half a retrieval channel for complete, non-contiguous matches.
+                    *score += 0.5 / 61.0;
                 }
             }
             candidates.retain(|(frame, _)| scores.contains_key(frame));
@@ -2808,6 +2822,28 @@ mod tests {
             assert_eq!(recalled.results[1].record, current);
             assert!(recalled.results[1].score < exact.results[0].score);
         }
+    }
+
+    #[test]
+    fn feedback_query_rewards_distinct_words_over_repetition() {
+        let f = Fixture::new();
+        f.store
+            .agent_record(
+                &f.input(
+                    "graph feedback graph feedback graph feedback graph feedback graph feedback",
+                ),
+                NOW,
+            )
+            .unwrap();
+        f.store
+            .agent_record(&f.input("usage recovery"), NOW)
+            .unwrap();
+        let good = f.store.agent_record(&f.input("The weekly feedback summary contains the graph usage metrics and diagnostics for the last seven working days"), NOW+1).unwrap();
+        let hits = f
+            .store
+            .agent_recall(&f.query(Some("usage feedback graph")))
+            .unwrap();
+        assert_eq!(hits.results[0].record.decision.id, good.record.decision.id);
     }
 
     #[test]

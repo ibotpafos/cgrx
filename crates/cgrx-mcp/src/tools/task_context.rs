@@ -169,6 +169,12 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
         return Ok(());
     }
     value["truncated"] = json!(true);
+    if let Some(obj) = value.as_object_mut()
+        && obj.remove("reference_hints").is_some()
+        && fits(value)
+    {
+        return Ok(());
+    }
     if value.get("candidates").is_some() {
         return bound_plan(value, fits);
     }

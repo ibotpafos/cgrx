@@ -449,10 +449,12 @@ impl Router {
         } else {
             cgrx_mcp::validate_memory_arguments(&name, &request.params["arguments"])
         };
+        let admission = Instant::now();
         let permit = validation
             .as_ref()
             .ok()
             .map(|_| resources::acquire(&self.limits));
+        let admission_us = admission.elapsed().as_micros();
         let result = validation.and_then(|_| {
             permit
                 .as_ref()
@@ -482,7 +484,7 @@ impl Router {
                         serde_json::from_str(&self.transport.dispatch_line(line))
                             .map_err(|_| error("cgrx.internal", "invalid shared memory response"))
                     } else {
-                        self.call(request, &mut repo_id, &mut cache)
+                        self.call(request, &mut repo_id, &mut cache, true)
                     }
                 })
         });
@@ -528,8 +530,8 @@ impl Router {
             cache,
             &value,
             started,
-            line.len(),
-            text.len(),
+            (line.len(), text.len()),
+            admission_us,
         );
         drop(permit);
         text
@@ -540,6 +542,7 @@ impl Router {
         request: JsonRpcRequest,
         repo_id: &mut Option<String>,
         cache: &mut &'static str,
+        recover: bool,
     ) -> Result<Value, JsonRpcError> {
         let name = request.params["name"].as_str().unwrap_or("");
         let mut args = request.params["arguments"]
@@ -676,9 +679,27 @@ impl Router {
             Ok(reply) => reply,
             Err(_) => {
                 // A request may have reached the worker. Never replay a mutation.
+                let retry = recover && name == "status" && entry.backend.worker_pid().is_some();
                 self.entries.remove(&root);
                 self.reclaimed += 1;
                 resources::relieve();
+                if retry {
+                    let result = self.call(request, repo_id, cache, false);
+                    if result.is_ok() {
+                        *cache = "reopened";
+                    }
+                    return result;
+                }
+                if matches!(
+                    name,
+                    "memory_record" | "memory_record_batch" | "memory_update" | "memory_forget"
+                ) {
+                    return Err(JsonRpcError::typed(
+                        -32020,
+                        "cgrx.memory_write_uncertain",
+                        "Lost worker reply. Check stored facts and versions before retrying. No automatic replay.",
+                    ));
+                }
                 return Err(error(
                     "cgrx.repository_unavailable",
                     "repository backend exited or broke its response",
@@ -732,7 +753,10 @@ impl Router {
             self.recall_reader = Some((root.to_path_buf(), worker, Instant::now()));
         }
         let (_, worker, last_used) = self.recall_reader.as_mut()?;
-        let (snapshot, _) = worker.dispatch(worker::SNAPSHOT).ok()?;
+        let Ok((snapshot, _)) = worker.dispatch(worker::SNAPSHOT) else {
+            self.recall_reader = None;
+            return None;
+        };
         *last_used = Instant::now();
         serde_json::from_value(snapshot).ok()
     }
@@ -874,8 +898,8 @@ fn record_usage(
     cache: &str,
     response: &Value,
     started: Instant,
-    request_bytes: usize,
-    response_bytes: usize,
+    (request_bytes, response_bytes): (usize, usize),
+    admission_us: u128,
 ) {
     let Ok(path) = std::env::var("CGRX_USAGE_LOG") else {
         return;
@@ -896,11 +920,38 @@ fn record_usage(
     let client = std::env::var("CGRX_CLIENT").unwrap_or_else(|_| "unknown".to_owned());
     let session = std::env::var("CGRX_USAGE_SESSION")
         .unwrap_or_else(|_| format!("{}-{}", client, std::process::id()));
-    let snapshot = &response["result"]["structuredContent"]["snapshot"];
+    let data = &response["result"]["structuredContent"];
+    let snapshot = &data["snapshot"];
+    let ok = response.get("error").is_none() && response["result"]["isError"] != true;
+    let empty = [
+        "definitions",
+        "candidates",
+        "rows",
+        "results",
+        "matches",
+        "usages",
+    ]
+    .iter()
+    .find_map(|k| data[*k].as_array())
+    .map(Vec::is_empty)
+    .filter(|_| ok);
+    let partial = ok.then(|| {
+        data["partial"] == true
+            || data["truncated"] == true
+            || data["status"] == "partial"
+            || (name == "memory_record_batch"
+                && data["results"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["status"] == "error")))
+            || data["definitions"]
+                .as_array()
+                .is_some_and(|defs| defs.iter().any(|d| d["partial"] == true))
+    });
     let event = json!({
         "event":"tool_call", "timestamp_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
         "client":client,"session":session,"tool":if is_public_tool(name) {name} else {"unknown"},
-        "ok":response.get("error").is_none(),"latency_us":started.elapsed().as_micros(),
+        "ok":ok,"latency_us":started.elapsed().as_micros(),"admission_us":admission_us,
+        "partial":partial,"empty":empty,"analysis_cache_hit":data["analysis_cache_hit"].as_bool(),
         "request_bytes":request_bytes,"response_bytes":response_bytes,
         "repo_revision":snapshot["repo_revision"].as_str().unwrap_or(""),"graph_generation":snapshot["graph_generation"].as_u64().unwrap_or(0),
         "repo_id":repo_id,"cache":cache,"error_code":response["error"]["data"]["code"].as_str()

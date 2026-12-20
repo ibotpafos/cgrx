@@ -1,5 +1,25 @@
 # Agent skill
 
+When planning an edit, start with `prepare_change_plan`. For a known target
+use `prepare_edit_bundle`. In task context, `reference_hints` are bounded
+identifier matches in scoped indexed source, including possible comments and
+unrelated names. Inspect them when callers are missing. They never prove a call.
+Memory recall gives an additional ranking bonus to complete multi-word matches.
+
+In multi-repository mode, `status` retries once if its graph worker disconnects.
+The usage event records `cache=reopened` after recovery. Mutations are never
+replayed. Reconcile uncertain memory writes by ID before trying again. A lost
+worker reply can lack the ID. Recall the fact in the same scope and check its
+version. If the result remains uncertain, stop and report it.
+
+Use `cgrx usage-report --json --log-dir "$CGRX_LOG_DIR"` on local usage logs.
+Compare per-tool latency with admission wait in microseconds and response bytes.
+Admission measures waiting for a request permit. Partial batches include per-item
+errors even when the RPC itself succeeded. Empty counts refer to recognized
+primary arrays. Partial counts include explicit truncation and shortened definitions.
+Use each counter's `observed` denominator. Missing fields in old logs are unknown.
+Analysis cache hits are independent of repository routing hits.
+
 CGRX ships the reusable `cgrx-code-discovery` skill instead of requiring a
 large permanent block in `AGENTS.md`. Install or update it with:
 
