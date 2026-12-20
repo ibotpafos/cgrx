@@ -394,10 +394,79 @@ impl Runtime {
             evidence.populate(&mut packet, stored, &mut query);
             return Ok(packet);
         }
-        Ok(
-            json!({"snapshot":self.snapshot(),"definitions":definitions,"callers":callers,"dependencies":dependencies,
+        let mut references = Vec::new();
+        if !examples {
+            for (index, root) in roots.iter().enumerate() {
+                if callers
+                    .iter()
+                    .any(|row| row["definition"] == index && row["relation"] == "CALLS")
+                {
+                    continue;
+                }
+                let name = root
+                    .qualified_name
+                    .rsplit(['.', ':'])
+                    .next()
+                    .unwrap_or_default();
+                if name.len() < 3 {
+                    continue;
+                }
+                let mut remaining = 2_000_000usize;
+                // Scan the defining module before unrelated paths consume the
+                // budget. syntax_documents has already enforced path scope.
+                // Both the normalized store and its BTreeMap index order paths.
+                // Seek into the module without allocating two repository-sized lists.
+                let prefix = root.path.rfind('/').map_or("", |end| &root.path[..=end]);
+                let start = documents.partition_point(|doc| doc.path.as_str() < prefix);
+                let (before, tail) = documents.split_at(start);
+                let (module, after) =
+                    tail.split_at(tail.partition_point(|doc| doc.path.starts_with(prefix)));
+                let direct =
+                    |path: &str| path.strip_prefix(prefix).is_some_and(|p| !p.contains('/'));
+                let ordered = module
+                    .iter()
+                    .filter(|doc| direct(&doc.path))
+                    .chain(module.iter().filter(|doc| !direct(&doc.path)))
+                    .chain(before)
+                    .chain(after);
+                for doc in ordered.copied() {
+                    if remaining == 0 || references.len() == 3 {
+                        truncated = true;
+                        break;
+                    }
+                    if doc.node_id == root.node_id
+                        || test_document(doc)
+                        || doc.qualified_name == root.qualified_name
+                    {
+                        continue;
+                    }
+                    let body = if doc.search_text.is_empty() {
+                        doc.text.as_str()
+                    } else {
+                        doc.search_text.as_str()
+                    };
+                    if body.len() > remaining {
+                        truncated = true;
+                        continue;
+                    }
+                    remaining -= body.len();
+                    if body.match_indices(name).any(|(i, _)| {
+                        let identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+                        !body[..i].ends_with(identifier)
+                            && !body[i + name.len()..].starts_with(identifier)
+                    }) {
+                        references.push(json!({"definition":index,"symbol":doc.qualified_name,"path":doc.path,
+                        "start":doc.span_start,"basis":"identifier_only","confidence":"unverified"}));
+                    }
+                }
+            }
+        }
+        let mut packet = json!({"snapshot":self.snapshot(),"definitions":definitions,"callers":callers,"dependencies":dependencies,
             "tests":tests,"test_hints":hints,"truncated":truncated,"semantic":semantic,
-            "vector_index":self.stored.functions.status()}),
-        )
+            "vector_index":self.stored.functions.status()});
+        if !references.is_empty() {
+            packet["reference_hints"] = json!(references);
+        }
+        Ok(packet)
     }
 }

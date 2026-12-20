@@ -39,6 +39,18 @@ installed binary or successfully probing a separate process does not verify
 the chat's live connection; check status through that chat after restarting
 the MCP client and confirm that its advertised tools include the new arguments.
 
+## Pick the task tool
+
+After status, choose the live tool for the current goal. Start unfamiliar work
+with `prepare_task_context`, plan targets with `prepare_change_plan`, and
+use `prepare_edit_bundle` for verified ranges before editing. Inspect
+`reference_hints` as unverified matches. Find patterns with
+`find_implementation_examples`. For sanitized logs use `diagnose_failure`
+to locate a failure or `prepare_fix` to propose a repair. Review diffs with
+`review_change`, design regression cases with `generate_test_plan`, and preview
+checks with `validate_change`. Execute only authorized checks and report actual
+results. Skip redundant calls. Reconcile uncertain writes before any retry.
+
 ## Gather evidence
 
 Select only the evidence operations needed for the question; the following

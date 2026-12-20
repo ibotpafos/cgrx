@@ -276,8 +276,26 @@ struct UsageEvent {
     tool: String,
     ok: bool,
     latency_us: u64,
+    admission_us: Option<u64>,
+    empty: Option<bool>,
+    partial: Option<bool>,
+    analysis_cache_hit: Option<bool>,
     request_bytes: u64,
     response_bytes: u64,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Observations {
+    yes: u64,
+    observed: u64,
+}
+impl Observations {
+    fn add(&mut self, value: Option<bool>) {
+        if let Some(flag) = value {
+            self.observed += 1;
+            self.yes += u64::from(flag);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -288,6 +306,10 @@ struct UsageBucket {
     cold_calls: u64,
     warm_calls: u64,
     latency_us: Vec<u64>,
+    admission_us: Vec<u64>,
+    empty: Observations,
+    partial: Observations,
+    analysis_cache_hit: Observations,
     request_bytes: Vec<u64>,
     response_bytes: Vec<u64>,
 }
@@ -309,6 +331,10 @@ impl UsageBucket {
             self.warm_calls = self.warm_calls.saturating_add(1);
         }
         self.latency_us.push(event.latency_us);
+        self.admission_us.extend(event.admission_us);
+        self.empty.add(event.empty);
+        self.partial.add(event.partial);
+        self.analysis_cache_hit.add(event.analysis_cache_hit);
         self.request_bytes.push(event.request_bytes);
         self.response_bytes.push(event.response_bytes);
     }
@@ -322,6 +348,9 @@ impl UsageBucket {
             "cold_calls":self.cold_calls,
             "warm_calls":self.warm_calls,
             "latency_us":sample_summary(&self.latency_us),
+            "admission_us":(!self.admission_us.is_empty()).then(||sample_summary(&self.admission_us)),
+            "admission_samples":self.admission_us.len(),
+            "empty":self.empty,"partial":self.partial,"analysis_cache_hit":self.analysis_cache_hit,
             "request_bytes":sample_summary(&self.request_bytes),
             "response_bytes":sample_summary(&self.response_bytes)
         })
@@ -615,7 +644,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
         let cache = event
             .cache
             .as_deref()
-            .filter(|v| ["hit", "miss", "eviction", "none"].contains(v))
+            .filter(|v| ["hit", "miss", "eviction", "none", "reopened"].contains(v))
             .unwrap_or("legacy");
         *cache_counts.entry(cache.to_owned()).or_default() += 1;
         if let Some(code) = &event.error_code

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Multi-repository status retries once after a graph worker disconnects. Usage
+  reports now separate admission delay, partial and empty results, and analysis
+  cache observations. Existing logs remain readable.
+- Task context can suggest unverified source references when callers are missing.
+  Memory search favors records covering all distinct query words. No migration needed.
+
 ## v0.1.0-alpha.29
 
 - Release checks verify that the source tree and packaged CLI omit the

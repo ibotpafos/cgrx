@@ -2404,6 +2404,48 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn feedback_unresolved_calls_are_only_hints() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("fallback-call");
+        fs::write(repo.path().join("calls.rs"), "fn caller(callback: fn()) { callback(); }\nfn dispatch() { let cb = implementation; cb(); }\nfn other() { implementation_extra(); }").unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        let packet = runtime
+            .prepare_task_context("implementation", &proof_scope())
+            .unwrap();
+        assert_eq!(packet["callers"], json!([]));
+        assert_eq!(
+            packet["reference_hints"][0]["symbol"], "dispatch",
+            "{packet}"
+        );
+        assert_eq!(packet["reference_hints"].as_array().unwrap().len(), 1);
+        let mut scope = proof_scope();
+        scope.exclude.push("calls.rs".into());
+        let limited = runtime
+            .prepare_task_context("implementation", &scope)
+            .unwrap();
+        assert!(limited["reference_hints"].is_null());
+        // Earlier paths in another module must not crowd out local references.
+        fs::create_dir(repo.path().join("aaa")).unwrap();
+        fs::write(
+            repo.path().join("aaa/remote.rs"),
+            "fn remote() { let cb = implementation; cb(); }",
+        )
+        .unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        let ranked = runtime
+            .prepare_task_context("implementation", &proof_scope())
+            .unwrap();
+        assert_eq!(ranked["reference_hints"][0]["symbol"], "dispatch");
+        assert_eq!(ranked["reference_hints"][1]["symbol"], "remote");
+        assert!(
+            ranked["reference_hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["confidence"] == "unverified")
+        );
+    }
+
+    #[test]
     fn task_context_reuses_terms_only_for_an_unchanged_graph() {
         let (repo, _state, mut runtime, _) = refresh_fixture("task-index");
         let scope = proof_scope();

@@ -448,6 +448,9 @@ fn batch_routes_only_the_explicit_worktree_and_rejects_bad_envelopes() {
     );
     assert_eq!(data["results"][1]["status"], "created");
     assert_eq!(data["results"][2]["status"], "duplicate");
+    let usage = fs::read_to_string(d.0.join("log")).unwrap();
+    let last: Value = serde_json::from_str(usage.lines().last().unwrap()).unwrap();
+    assert_eq!(last["partial"], true);
     assert_eq!(data["results"][1]["id"], data["results"][2]["id"]);
     assert!(!b.join(".cgrx/memory/agent.mv2").exists());
     let id = &data["results"][1]["id"];
@@ -1354,6 +1357,43 @@ fn isolated_generations_keep_previous_handles_on_failed_switch() {
     );
     assert_eq!(sc["resource_control"]["retained_repos"], 1, "{status}");
     assert_eq!(sc["server"]["pid"], m.child.id(), "{status}");
+    // Fault injection is limited to this fixture's private graph child.
+    let interrupt = |parent: u32| {
+        let children = Command::new("ps")
+            .args(["-axo", "pid=,ppid=,command="])
+            .output()
+            .unwrap();
+        let parent = parent.to_string();
+        let listing = String::from_utf8_lossy(&children.stdout);
+        let pid = listing
+            .lines()
+            .find_map(|line| {
+                let mut cols = line.split_whitespace();
+                let pid = cols.next()?;
+                (cols.next()? == parent
+                    && line.contains("__repo-runtime")
+                    && line.contains(a.to_str().unwrap()))
+                .then_some(pid)
+            })
+            .unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-KILL", pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    interrupt(m.child.id());
+    let recovered = m.tool("status", json!({"repo":a}));
+    assert_eq!(
+        recovered["result"]["structuredContent"]["snapshot"], sc["snapshot"],
+        "{recovered}"
+    );
+    interrupt(m.child.id());
+    let lost=m.tool("memory_record",json!({"repo":a,"fact":"not replayed","source_kind":"tool","source_ref":"fixture","confidence":950}));
+    error(&lost, "cgrx.memory_write_uncertain");
+    assert!(!a.join(".cgrx/memory/agent.mv2").exists());
     let previous = handle(&orient(&mut m, &a));
     error(
         &m.tool("status", json!({"repo":b})),
@@ -1441,6 +1481,8 @@ fn multi_repo_usage_report_accepts_old_and_new_events() {
     let mut new = old.clone();
     new["repo_id"] = json!("a".repeat(64));
     new["cache"] = json!("miss");
+    new["admission_us"] = json!(3);
+    new["partial"] = json!(true);
     new["error_code"] = json!("cgrx.invalid_repository");
     new["ok"] = json!(false);
     new["timestamp_ms"] = json!(2);
@@ -1455,6 +1497,11 @@ fn multi_repo_usage_report_accepts_old_and_new_events() {
     assert_eq!(r["events"], 2);
     assert_eq!(r["routing"]["cache_counts"]["miss"], 1);
     assert_eq!(r["routing"]["cache_counts"]["legacy"], 1);
+    assert_eq!(r["tools"]["status"]["admission_us"]["p95"], 3);
+    assert_eq!(
+        r["tools"]["status"]["partial"],
+        json!({"yes":1,"observed":1})
+    );
     assert_eq!(r["routing"]["error_counts"]["cgrx.invalid_repository"], 1);
     assert_eq!(r["routing"]["repositories"], 1);
 }

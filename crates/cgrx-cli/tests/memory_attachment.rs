@@ -167,6 +167,16 @@ fn check_attachment_failure(multi: bool, blocked: bool) {
         "{graph}"
     );
     let usage = fs::read_to_string(log).unwrap();
+    if multi {
+        let rows: Vec<Value> = usage
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(rows[3]["empty"], false);
+        assert!(rows[3]["admission_us"].is_u64());
+        assert!(rows[3]["partial"].is_boolean());
+        assert!(rows[0]["empty"].is_null());
+    }
     let stderr = String::from_utf8(output.stderr).unwrap();
     for private in [
         "PRIVATE_PATH",
