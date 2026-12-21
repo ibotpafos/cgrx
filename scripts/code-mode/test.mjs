@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -12,7 +12,8 @@ const node = process.execPath
 const server = resolve('server.mjs')
 
 test('multi-root bridge isolates roots, results and workflows', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'cm-multi-'))
+  // macOS may expose TMPDIR through /var or /tmp symlinks.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cm-multi-')))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const repos = ['alpha', 'beta'].map((name) => {
     const root = join(dir, name)
@@ -39,7 +40,7 @@ test('multi-root bridge isolates roots, results and workflows', async (t) => {
   assert.ok((await run({ code })).error)
   assert.ok((await run({ code, repo: dir })).error)
   const a = await run({ code, input: 'alpha', repo: repos[0], keep: true, saveAs: 'lookup' })
-  assert.ok(a.handle)
+  assert.ok(a.handle, a.error)
   assert.equal((await run({ code, input: 'beta', repo: repos[1] })).result, 'beta')
   assert.ok((await run({ repo: repos[1], workflow: 'lookup', input: 'beta' })).error)
   assert.ok((await run({ repo: repos[1], handle: a.handle })).error)
