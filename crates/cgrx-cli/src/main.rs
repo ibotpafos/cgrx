@@ -1,6 +1,7 @@
 mod mcp_backend;
 mod multi_repo;
 mod resources;
+mod rules;
 mod skill;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,11 +34,23 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, or bench"
+            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, ui, or bench"
                 .to_owned(),
         );
     };
     match command {
+        "count-text" if args.len() == 1 => {
+            let tokenizer = Tokenizer::o200k_base().map_err(|error| error.to_string())?;
+            for line in std::io::stdin().lines() {
+                let raw = line.map_err(|e| e.to_string())?;
+                let text: String = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                println!("{}", tokenizer.count(&text));
+            }
+        }
+        #[cfg(unix)]
+        "daemon" if args.len() >= 2 => multi_repo::daemon(&args[1], &args[2..])?,
+        #[cfg(unix)]
+        "connect" if args.len() == 2 => multi_repo::connect(&args[1])?,
         "--version" | "-V" => {
             if args.len() != 1 {
                 return Err("version accepts no arguments".to_owned());
@@ -74,7 +87,36 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "check-gates" => check_gates(&args[1..])?,
         "schema" => schema(&args[1..])?,
         "skill" => skill::run(&args[1..])?,
+        "rules" => rules::run(&args[1..])?,
         "usage-report" => usage_report(&args[1..])?,
+        "ui" => {
+            if !matches!(args.len(), 3 | 5 | 7) || !Path::new(&args[1]).is_absolute() {
+                return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name | --repo /absolute/root [--socket /absolute/socket]]".into());
+            }
+            let mut child = Command::new(&args[1]);
+            child
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    include_str!("../../../scripts/cgrx_ui.py"),
+                ])
+                .args(&args[2..])
+                .env_clear()
+                .env(
+                    "CGRX_UI_BINARY",
+                    env::current_exe().map_err(|e| e.to_string())?,
+                );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                return Err(child.exec().to_string());
+            }
+            #[cfg(not(unix))]
+            if !child.status().map_err(|e| e.to_string())?.success() {
+                return Err("UI server failed".into());
+            }
+        }
         "bench" => bench(&args[1..])?,
         other => return Err(format!("unknown command {other}")),
     }

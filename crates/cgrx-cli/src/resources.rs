@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub idle: Duration,
     pub memory_bytes: u64,

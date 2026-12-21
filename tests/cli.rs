@@ -167,6 +167,261 @@ fn schema_count_is_machine_readable_and_within_reviewed_runtime_tool_budget() {
 }
 
 #[test]
+fn skill_vectors_fail_closed_without_the_local_model() {
+    let output = cli()
+        .env("CGRX_MEMORY_EMBEDDINGS", "off")
+        .args(["skill", "embed", "query"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "unavailable");
+}
+
+#[test]
+fn rules_projection_keeps_unlisted_rules_verbatim_and_rejects_stale_sources() {
+    use sha2::{Digest, Sha256};
+    let temp = TestDirectory::new("rules-projection");
+    let repo = temp.path().canonicalize().unwrap();
+    let source = "# Project\n\nNever deploy without approval.\n\n## Release steps\n\nRead the release receipt.\n\n### Verification\n\nCompare the revision.\n\n## Testing\n\nRun the required tests.\n";
+    let agents = repo.join("AGENTS.md");
+    fs::write(&agents, source).unwrap();
+    let manifest = repo.join("policy.json");
+    fs::write(&manifest, serde_json::json!({"projects":[{
+        "repo":repo,
+        "sha256":format!("{:x}", Sha256::digest(source.as_bytes())),
+        "routes":[{"id":"release","heading":"Release steps","before":"Before a release, load these steps."}]
+    }]}).to_string()).unwrap();
+    let invoke = |args: &[&str]| {
+        cli()
+            .arg("rules")
+            .args(args)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--repo")
+            .arg(&repo)
+            .output()
+            .unwrap()
+    };
+    let startup = invoke(&["startup"]);
+    assert!(
+        startup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&startup.stderr)
+    );
+    let projected: serde_json::Value = serde_json::from_slice(&startup.stdout).unwrap();
+    let text = projected["text"].as_str().unwrap();
+    assert!(text.contains("Never deploy without approval."));
+    assert!(text.contains("## Testing\n\nRun the required tests."));
+    assert!(text.contains("Before a release, load these steps."));
+    assert!(!text.contains("Compare the revision"));
+    let read = invoke(&["read", "--id", "release"]);
+    assert!(read.status.success());
+    let loaded: serde_json::Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(
+        loaded["text"],
+        "## Release steps\n\nRead the release receipt.\n\n### Verification\n\nCompare the revision.\n\n"
+    );
+    assert!(!invoke(&["read", "--id", "missing"]).status.success());
+    let home = TestDirectory::new("rules-home");
+    fs::create_dir(home.path().join(".codex")).unwrap();
+    fs::write(home.path().join(".codex/AGENTS.md"), source).unwrap();
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let mut shared = policy["projects"][0].clone();
+    shared["repo"] = serde_json::json!("@global");
+    policy["projects"].as_array_mut().unwrap().push(shared);
+    fs::write(&manifest, policy.to_string()).unwrap();
+    let global = cli()
+        .env("HOME", home.path())
+        .args([
+            "rules",
+            "read",
+            "--repo",
+            "@global",
+            "--id",
+            "release",
+            "--manifest",
+        ])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(global.status.success());
+    assert_eq!(global.stdout, read.stdout);
+    fs::write(repo.join("AGENTS.override.md"), "override").unwrap();
+    assert!(!invoke(&["startup"]).status.success());
+    fs::remove_file(repo.join("AGENTS.override.md")).unwrap();
+    fs::write(&agents, format!("{source}\nNew mandatory rule.")).unwrap();
+    assert!(!invoke(&["startup"]).status.success());
+    assert!(!invoke(&["read", "--id", "release"]).status.success());
+}
+
+#[test]
+fn skill_catalog_selects_scoped_packages_and_loads_reviewed_text() {
+    let temp = TestDirectory::new("skill-catalog");
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("project");
+    let other = root.join("other");
+    let global = root.join("global");
+    let local = repo.join("skill");
+    for dir in [&local.join("references"), &global, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(global.join("SKILL.md"), "# Global workflow").unwrap();
+    let project_skill = "# Project workflow\n\nRead the project rules.\n\n## Run\n\nUse the test runner.\n\n```md\n## Example heading\n```\n\n## Publish\n\nUse the release procedure.\n";
+    fs::write(local.join("SKILL.md"), project_skill).unwrap();
+    fs::write(local.join("references/setup.md"), "# Setup").unwrap();
+    fs::write(local.join("run.sh"), "exit 1").unwrap();
+    std::os::unix::fs::symlink(global.join("SKILL.md"), local.join("references/link.md")).unwrap();
+    let manifest = root.join("catalog.json");
+    fs::write(&manifest, serde_json::json!({"skills":[
+        {"id":"vitest","description":"Frontend component tests","root":global},
+        {"id":"vitest","description":"Project tests","aliases":["тест предпросмотра"],"root":local,"repo":repo},
+        {"id":"go-testing","description":"Go unit tests","root":global}
+    ]}).to_string()).unwrap();
+
+    let invoke = |repo: &Path, args: &[&str]| {
+        cli()
+            .arg("skill")
+            .args(args)
+            .arg("--catalog")
+            .arg(&manifest)
+            .arg("--repo")
+            .arg(repo)
+            .output()
+            .unwrap()
+    };
+    let decode = |out: std::process::Output| -> serde_json::Value {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let listed = decode(invoke(&repo, &["search", "--query", "тест предпросмотра"]));
+    let found = &listed["matches"][0];
+    assert_eq!(found["id"], "vitest");
+    assert_eq!(found["scope"], "project");
+    assert!(found.get("text").is_none());
+    let version = found["version"].as_str().unwrap();
+    let load = ["load", "--id", "vitest", "--version", version];
+    assert_eq!(decode(invoke(&repo, &load))["text"], project_skill);
+    let selected = decode(invoke(
+        &repo,
+        &[&load[..], &["--sections", "[\"Run\"]"]].concat(),
+    ));
+    assert_eq!(selected["version"], version);
+    assert_eq!(selected["sections"], serde_json::json!(["Run"]));
+    let text = selected["text"].as_str().unwrap();
+    assert!(text.contains("Read the project rules."));
+    assert!(text.contains("Use the test runner."));
+    assert!(text.contains("## Example heading"));
+    assert!(!text.contains("release procedure"));
+    let outline = decode(invoke(&repo, &[&load[..], &["--sections", "[]"]].concat()));
+    assert_eq!(
+        outline["outline"],
+        serde_json::json!(["Project workflow", "Run", "Publish"])
+    );
+    assert!(outline.get("text").is_none());
+    assert!(
+        !invoke(
+            &repo,
+            &[&load[..], &["--sections", "[\"Example heading\"]"]].concat()
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        decode(invoke(
+            &repo,
+            &[&load[..], &["--file", "references/setup.md"]].concat()
+        ))["text"],
+        "# Setup"
+    );
+    for bad in [
+        "run.sh",
+        "references/../SKILL.md",
+        "references/link.md",
+        "/etc/passwd",
+    ] {
+        assert!(
+            !invoke(&repo, &[&load[..], &["--file", bad]].concat())
+                .status
+                .success()
+        );
+    }
+    assert!(!invoke(&other, &load).status.success());
+    assert_eq!(
+        decode(invoke(&other, &["search", "--query", "vitest"]))["matches"][0]["scope"],
+        "global"
+    );
+    assert_eq!(
+        decode(invoke(&repo, &["search", "--query", "unmatched"]))["matches"],
+        serde_json::json!([])
+    );
+    let queries = serde_json::json!([
+        {"key":"local", "repo":repo, "query":"vitest"},
+        {"key":"again", "repo":repo, "query":"тест предпросмотра"},
+        {"key":"global", "repo":other, "query":"vitest"},
+        {"key":"ambiguous", "repo":other, "query":"tests"},
+        {"key":"empty", "repo":other, "query":"unmatched"},
+        {"key":"bad-root", "repo":"relative", "query":"vitest"}
+    ]);
+    let batch = |queries: serde_json::Value| {
+        cli()
+            .args(["skill", "resolve", "--catalog"])
+            .arg(&manifest)
+            .arg("--requests")
+            .arg(queries.to_string())
+            .output()
+            .unwrap()
+    };
+    let resolved = decode(batch(queries.clone()));
+    assert_eq!(resolved["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(resolved["documents"][0]["text"], project_skill);
+    assert_eq!(resolved["documents"][0]["version"], version);
+    assert_eq!(resolved["documents"][1]["text"], "# Global workflow");
+    assert_eq!(resolved["results"][0]["document"], 0);
+    assert_eq!(resolved["results"][1]["document"], 0);
+    assert_eq!(resolved["results"][2]["document"], 1);
+    assert_eq!(resolved["results"][3]["status"], "needs_selection");
+    let candidates = resolved["results"][3]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate["version"].is_string())
+    );
+    assert_eq!(resolved["results"][4]["status"], "no_match");
+    assert_eq!(resolved["results"][5]["status"], "error");
+    assert!(
+        !batch(serde_json::json!([queries[0], queries[0]]))
+            .status
+            .success()
+    );
+    let sliced = decode(batch(serde_json::json!([
+        {"key":"run", "repo":repo, "query":"vitest", "sections":["Run"]},
+        {"key":"same", "repo":repo, "query":"vitest", "sections":["Run"]},
+        {"key":"release", "repo":repo, "query":"vitest", "sections":["Publish"]},
+        {"key":"invalid", "repo":repo, "query":"vitest", "sections":["Example heading"]}
+    ])));
+    assert_eq!(sliced["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sliced["results"][0]["document"],
+        sliced["results"][1]["document"]
+    );
+    assert_eq!(sliced["documents"][0]["text"], selected["text"]);
+    assert_eq!(
+        sliced["documents"][1]["sections"],
+        serde_json::json!(["Publish"])
+    );
+    assert_eq!(sliced["results"][3]["status"], "error");
+    fs::write(local.join("SKILL.md"), "# Updated workflow").unwrap();
+    assert!(!invoke(&repo, &load).status.success());
+}
+
+#[test]
 fn skill_install_creates_user_skill_and_removes_legacy_agent_block() {
     let home = TestDirectory::new("skill-home");
     let codex = home.path().join(".codex");

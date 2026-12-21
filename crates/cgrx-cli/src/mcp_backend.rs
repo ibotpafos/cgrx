@@ -1,5 +1,6 @@
 //! MCP adapter over the local runtime.
 mod validation;
+pub(crate) use validation::isolated_check;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -600,6 +601,21 @@ impl ToolBackend for RuntimeMcpBackend {
             .map_err(runtime_backend_error)
     }
 
+    fn intelligent_context(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
+        self.refresh()?;
+        self.runtime
+            .intelligent_context(task, scope)
+            .map_err(runtime_backend_error)
+    }
+    fn structural_preview(&mut self, ops: Value, scope: &Scope) -> Result<Value, BackendError> {
+        self.refresh()?;
+        let root = self.watch_root.as_deref().ok_or_else(|| {
+            BackendError::new("cgrx.context_unavailable", "local repository required")
+        })?;
+        self.runtime
+            .structural_preview(root, ops, scope)
+            .map_err(runtime_backend_error)
+    }
     fn prepare_task_context(&mut self, task: &str, scope: &Scope) -> Result<Value, BackendError> {
         self.refresh()?;
         self.runtime

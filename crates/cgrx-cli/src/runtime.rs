@@ -15,6 +15,7 @@ mod index_helpers;
 mod javascript_resolution;
 mod memory_snapshot;
 pub use memory_snapshot::MemorySnapshotReader;
+mod intelligence;
 mod observations;
 mod orient_helpers;
 mod papr;
@@ -111,7 +112,7 @@ use serde_json::{Value, json};
 // by 16 for a new policy: PHP/JavaScript offsets must never overlap an older
 // policy family.
 const EXTRACTION_REVISION: u32 =
-    253 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
+    285 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
         2
     } else {
         0
@@ -519,6 +520,7 @@ struct RuntimeGraph {
     // The first overlay rebuild drops persisted and compiler-only proofs.
     native_overlay: bool,
     task_terms: std::sync::OnceLock<task_terms::TaskIndex>,
+    intelligence: std::sync::OnceLock<Arc<intelligence::Cache>>,
     functions: task_vectors::Functions,
 }
 
@@ -528,6 +530,7 @@ impl RuntimeGraph {
             graph,
             native_overlay: false,
             task_terms: Default::default(),
+            intelligence: Default::default(),
             functions: Default::default(),
         }
     }
@@ -545,6 +548,7 @@ impl std::ops::DerefMut for RuntimeGraph {
     fn deref_mut(&mut self) -> &mut StoredIndex {
         // Postings use document positions and cannot survive even a reorder.
         self.task_terms.take();
+        self.intelligence.take();
         self.functions.invalidate();
         Arc::make_mut(&mut self.graph)
     }
@@ -907,6 +911,7 @@ impl Runtime {
 
     /// Replace the managed base after a successful strict refresh, keeping readers attached.
     pub fn install_refreshed(&mut self, mut next: Self) {
+        next.similarity_background.on_demand = self.similarity_background.on_demand;
         self.stored.functions.invalidate();
         next.stored.functions = std::mem::take(&mut self.stored.functions);
         next.publication = self.publication.clone();
@@ -1334,7 +1339,9 @@ impl Runtime {
         }
         // Quality producers use their own bounded pair scan; do not duplicate the
         // interactive runtime's larger similarity background job on every poll.
-        if self.quality_cancel.is_none() {
+        if self.similarity_background.on_demand {
+            self.cancel_pending_similarity();
+        } else if self.quality_cancel.is_none() {
             self.schedule_similarity_index_rebuild();
         }
         self.publication.publish(&self.stored);

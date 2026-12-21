@@ -211,7 +211,7 @@ impl Runtime {
         }
     }
 
-    fn quality_read_view(
+    pub(in crate::runtime) fn quality_read_view(
         state: &Path,
         pin: super::super::GraphSnapshot,
         publication: super::super::GraphPublication,

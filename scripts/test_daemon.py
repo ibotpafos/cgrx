@@ -1,0 +1,301 @@
+"""Unix socket integration. Set CGRX_TEST_BINARY to a freshly built executable."""
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import sys
+import time
+import unittest
+
+
+@unittest.skipUnless(os.name == "posix" and os.getenv("CGRX_TEST_BINARY"), "requires Unix CGRX binary")
+class Daemon(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.sock = str(self.root / "graph.sock")
+        self.exe = os.environ["CGRX_TEST_BINARY"]
+        self.env = dict(os.environ, CGRX_USAGE_LOG=str(self.root / "usage"),
+                        CGRX_MEMORY_EMBEDDINGS="off", CGRX_RESOURCE_DIR=str(self.root / "leases"))
+        self.env.pop("CGRX_TOOLSET", None)
+
+    def start(self, *options):
+        proc = sp.Popen([self.exe, "daemon", self.sock, "--toolset", "full","--response-profile","full", *options],
+                        env=self.env, stdout=sp.PIPE, text=True)
+        self.addCleanup(self.stop, proc)
+        self.assertEqual(proc.stdout.readline().strip(), "ready")
+        return proc
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
+        proc.stdout.close()
+
+    def repo(self, name):
+        p = self.root / name
+        p.mkdir()
+        (p / "main.rs").write_text("fn Same() {}\nfn caller() { Same(); }")
+        for args in (["init","-q"],["add","."],["-c","user.name=Test","-c","user.email=test@example.invalid","commit","-qm","test"]):
+            sp.run(["git",*args],cwd=p,check=True)
+        return p
+
+    def request(self, repo, name="status", **args):
+        req = dict(jsonrpc="2.0", id=1, method="tools/call",
+                   params=dict(name=name, arguments=dict(repo=str(repo), **args)))
+        result = sp.run([self.exe, "connect", self.sock], input=json.dumps(req)+"\n",
+                        stdout=sp.PIPE, text=True, timeout=30, check=True)
+        return json.loads(result.stdout)
+
+    def test_share_and_refresh(self):
+        a,b = self.repo("a"),self.repo("b")
+        owner = self.start()
+        import socket
+        with socket.socket(socket.AF_UNIX) as idle:
+            idle.connect(self.sock)
+            first = self.request(a)["result"]["structuredContent"]
+            self.assertEqual(first["server"]["pid"],owner.pid)
+            self.request(b)
+            again = self.request(a)["result"]["structuredContent"]
+            self.assertEqual(first["snapshot"],again["snapshot"])
+            self.assertEqual([json.loads(l)["cache"] for l in (self.root/"usage").read_text().splitlines()],["miss","miss","hit"])
+            handle = self.request(a,"orient",task="Same",budget=1,mode="PRECISE",
+                scope=dict(include=["main.rs"],exclude=[],relation_kinds=["CALLS"],max_depth=1))["result"]["structuredContent"]["next_handles"][0]
+            self.assertEqual(self.request(a,"expand",handle=handle,budget=800)["error"]["data"]["code"],"cgrx.handle_not_found")
+            (a/"main.rs").write_text("fn Updated() {}")
+            hit = self.request(a,"search_graph",query="Updated")["result"]["structuredContent"]
+            self.assertEqual(hit["matches"][0]["symbol"],"Updated")
+            self.assertNotEqual(first["snapshot"],hit["snapshot"])
+            self.assertEqual(self.request(b,"search_graph",query="Updated")["result"]["structuredContent"]["matches"],[])
+        self.stop(owner)
+        replacement = self.start()
+        self.assertEqual(self.request(a)["result"]["structuredContent"]["server"]["pid"],replacement.pid)
+
+    def test_private_endpoint(self):
+        Path(self.sock).write_text("keep")
+        def refused():
+            self.assertNotEqual(sp.run([self.exe,"daemon",self.sock],timeout=5).returncode,0)
+        refused()
+        self.assertEqual(Path(self.sock).read_text(),"keep")
+        Path(self.sock).unlink()
+        self.root.chmod(0o755)
+        refused()
+        self.root.chmod(0o700)
+        self.start()
+        refused()
+
+    def core(self):
+        req = dict(jsonrpc="2.0", id=2, method="cgrx/core", params={})
+        out = sp.check_output([self.exe, "connect", self.sock],
+                              text=True, input=json.dumps(req)+"\n", timeout=15)
+        return json.loads(out)["result"]
+
+    def test_watch_without_foreground_lookup(self):
+        a = self.repo("a")
+        registry = self.root / "projects.json"
+        registry.write_text(json.dumps([str(a),str(a)+"/."]))
+        self.start("--registry",str(registry))
+        def wait(count):
+            end = time.monotonic()+12
+            while time.monotonic()<end:
+                state = self.core()
+                self.assertEqual(len(state["projects"]),1)
+                project = state["projects"][0]
+                if project["completed"]>=count:
+                    return project
+                time.sleep(.1)
+            self.fail(str(project))
+        start = wait(1)
+        for i in range(10):
+            (a/"main.rs").write_text(f"fn Edited{i}() {{}}")
+        changed = wait(2)
+        self.assertNotEqual(start["snapshot"],changed["snapshot"])
+        self.assertEqual(changed["failed"],0)
+        self.assertEqual(changed["completed"],2)
+        self.assertIn(changed["pressure"], ["normal", "cpu", "memory"])
+        self.assertIn("load_per_cpu",changed)
+        self.assertTrue(changed["resident"])
+        self.assertEqual(changed["watch_errors"],0)
+        self.assertEqual(self.request(a,"search_graph",query="Edited9")["result"]["structuredContent"]["matches"][0]["symbol"],"Edited9")
+        (a/"main.rs").unlink()
+        wait(3)
+        self.assertEqual(self.request(a,"search_graph",query="Edited9")["result"]["structuredContent"]["matches"],[])
+        (a/"main.rs").write_text("fn Immediate() {}")
+        self.assertTrue(self.request(a,"search_graph",query="Immediate")["result"]["structuredContent"]["matches"])
+
+    def test_registered_graphs_are_independent(self):
+        import shutil
+        import concurrent.futures
+        a,b = self.repo("a"), self.repo("b")
+        file = self.root / "projects.json"
+        file.write_text(json.dumps([str(a),str(b)]))
+        wrapper = self.root / "slow-git"
+        wrapper.write_text("""#!/bin/sh
+if [ "$PWD" = "$SLOW_ROOT" ] && [ -f "$PAUSE" ]; then
+    touch "$ENTERED"
+    i=0
+    while test -f "$PAUSE" && test "$i" -lt 100; do sleep .05; i=$((i+1)); done
+fi
+exec "$REAL_GIT" "$@"
+""")
+        wrapper.chmod(0o700)
+        pause = self.root/"pause"
+        entered = self.root/"entered"
+        self.env.update(CGRX_GIT=str(wrapper), REAL_GIT=shutil.which("git"),
+                        SLOW_ROOT=str(a), PAUSE=str(pause), ENTERED=str(entered))
+        self.start("--registry",str(file))
+        deadline=time.monotonic()+15
+        while not all(p["completed"] for p in self.core()["projects"]):
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+        pause.touch()
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            slow=pool.submit(self.request,a)
+            try:
+                while not entered.exists():
+                    self.assertLess(time.monotonic(),deadline)
+                    time.sleep(.02)
+                handshake = json.dumps(dict(jsonrpc="2.0",id=4,method="tools/list"))+"\n"
+                tools = sp.check_output([self.exe,"connect",self.sock],input=handshake,text=True,timeout=2)
+                self.assertIn("tools",json.loads(tools)["result"])
+                self.assertIn("result",pool.submit(self.request,b).result(timeout=2))
+                self.assertFalse(slow.done())
+            finally:
+                pause.unlink()
+            self.assertIn("result",slow.result(timeout=5))
+        (b/"main.rs").write_text("fn Fresh() {}")
+        status=self.request(b)["result"]["structuredContent"]
+        self.assertTrue(status["similarity_index"]["on_demand"])
+        self.assertFalse(status["similarity_index"]["building"])
+        self.assertFalse(status["similarity_index"]["ready"])
+        result=self.request(b,"suggest_refactors",scope="main.rs",language="rust")
+        self.assertIn("result",result)
+        deadline=time.monotonic()+5
+        while not self.request(b)["result"]["structuredContent"]["similarity_index"]["ready"]:
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+
+    def test_parallel_usage_rows(self):
+        import concurrent.futures
+        a,b = self.repo("a"), self.repo("b")
+        registry=self.root/"projects.json"
+        registry.write_text(json.dumps([str(a),str(b)]))
+        self.start("--registry",str(registry))
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            for result in pool.map(self.request,[a,b]*16):
+                self.assertIn("result",result)
+        rows=(self.root/"usage").read_text().splitlines()
+        self.assertEqual(len(rows),32)
+        self.assertTrue(all(json.loads(row)["ok"] for row in rows))
+
+    def test_memory_pressure_delays_but_does_not_skip_foreground(self):
+        a = self.repo("a")
+        registry=self.root/"projects.json"
+        registry.write_text(json.dumps([str(a)]))
+        self.start("--registry",str(registry),"--memory-budget-mib","1")
+        end=time.monotonic()+12
+        while not self.core()["projects"][0]["completed"]:
+            self.assertLess(time.monotonic(),end)
+            time.sleep(.05)
+        (a/"main.rs").write_text("fn UnderPressure() {}")
+        while True:
+            p=self.core()["projects"][0]
+            if p["throttled"]:
+                break
+            self.assertLess(time.monotonic(),end)
+            time.sleep(.05)
+        self.assertEqual(p["pressure"],"memory")
+        r=self.request(a,"search_graph",query="UnderPressure")
+        self.assertEqual(r["result"]["structuredContent"]["matches"][0]["symbol"],"UnderPressure")
+
+    def test_isolated_watches(self):
+        a,b = self.repo("one"),self.repo("two")
+        registry = self.root / "projects.json"
+        registry.write_text(json.dumps([str(a),str(b)]))
+        self.start("--registry",str(registry))
+        def wait(count):
+            end=time.monotonic()+12
+            while time.monotonic()<end:
+                state=self.core()["projects"]
+                if all(p["completed"] for p in state) and state[1]["completed"]>=count:
+                    return state
+                time.sleep(.1)
+            self.fail(str(state))
+        first=wait(1)
+        (a/"target").mkdir()
+        (a/"target"/"ignored.rs").write_text("fn Generated() {}")
+        (b/"next.rs").write_text("fn Added() {}")
+        (b/"next.rs").replace(b/"main.rs")
+        updated=wait(2)
+        self.assertEqual(first[0]["completed"],updated[0]["completed"])
+        self.assertNotEqual(first[1]["snapshot"],updated[1]["snapshot"])
+        self.assertTrue(self.request(b,"search_graph",query="Added")["result"]["structuredContent"]["matches"])
+
+    def test_reject_bad_registry(self):
+        registry = self.root / "projects.json"
+        for invalid in [["relative"],[str(self.root)],["/missing"],{"paths":[]}]:
+            registry.write_text(json.dumps(invalid))
+            self.assertNotEqual(sp.run([self.exe,"daemon",self.sock,"--registry",str(registry)],timeout=5).returncode,0)
+        registry.write_text(json.dumps([str(self.repo("a")), str(self.repo("b"))]))
+        self.assertNotEqual(sp.run([self.exe,"daemon",self.sock,"--max-repos","1",
+                                   "--registry",str(registry)],timeout=5).returncode,0)
+        registry.write_text("[]" + " " * (1024*1024))
+        self.assertNotEqual(sp.run([self.exe,"daemon",self.sock,"--registry",str(registry)],timeout=5).returncode,0)
+
+    def test_budget_then_idle(self):
+        import fcntl
+        a = self.repo("a")
+        registry = self.root / "projects.json"
+        registry.write_text(json.dumps([str(a)]))
+        leases = Path(self.env["CGRX_RESOURCE_DIR"])
+        leases.mkdir()
+        def wait(predicate):
+            end = time.monotonic()+8
+            while time.monotonic()<end:
+                status = self.core()["projects"][0]
+                if predicate(status):
+                    return status
+                time.sleep(.1)
+            self.fail(str(status))
+        with (leases/"active-0.lock").open("w+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.start("--registry",str(registry),"--max-active-requests","1","--idle-seconds","1")
+            self.assertEqual(wait(lambda row:row["deferred"]>0)["completed"],0)
+        wait(lambda row:row["completed"]==1)
+        wait(lambda row:not row["resident"])
+        (a/"main.rs").write_text("fn Newer() {}")
+        self.assertFalse(wait(lambda row:row["events"]>0 and not row["pending"])["resident"])
+        self.assertTrue(self.request(a,"search_graph",query="Newer")["result"]["structuredContent"]["matches"])
+
+    def test_idle_expiry_and_concurrent_clients(self):
+        import concurrent.futures
+        a = self.repo("a")
+        owner = self.start("--idle-seconds", "1")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(self.request, [a]*4))
+        for r in results:
+            self.assertEqual(r["result"]["structuredContent"]["server"]["pid"],owner.pid)
+        time.sleep(1.25)
+        self.request(a)
+        events = [json.loads(l)["cache"] for l in (self.root/"usage").read_text().splitlines()]
+        self.assertEqual(events, ["miss","hit","hit","hit","miss"])
+
+    def test_bundle_reuses_graph_and_keeps_deltas_private(self):
+        a = self.repo("a")
+        self.env.update(CGRX_BUNDLE_PYTHON=sys.executable,
+                        CGRX_BUNDLE_READS="status,search_graph,prepare_task_context")
+        self.start()
+        self.request(a)
+        bundle = self.request(a,"batch",calls=[dict(name="search_graph",arguments=dict(query="Same"))])
+        self.assertIn("Same",str(bundle["result"]))
+        self.assertEqual(json.loads((self.root/"usage").read_text().splitlines()[-1])["cache"],"hit")
+        for _ in range(2):
+            data = self.request(a,"context_delta",items=dict(message="hello"),scope="test")
+            self.assertEqual(data["result"]["structuredContent"]["changes"],dict(message="hello"))
+
+
+if __name__ == "__main__":
+    unittest.main()

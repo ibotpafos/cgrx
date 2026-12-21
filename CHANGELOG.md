@@ -2,6 +2,90 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.31
+
+- Send up to eight targets to `verify_change` in one worktree. A warm
+  verifier can reuse passing checks and retry surviving mutations. Use
+  `scripts/verify_session.py` to retain a private Core in a sandbox.
+
+- Add `verify_change` to the optional quality tools. Preview edge cases,
+  run independent checks and bounded risk-based mutations concurrently,
+  and reuse successful checks in a warm server with `cache_revision`.
+
+- Add optional `find_edge_cases`, `verify_patch_independently` and
+  `mutation_check` tools. Configure independent tests separately from
+  the ordinary quality suite and enable execution explicitly per request.
+
+- Index enabled Codex skills per worktree, rank skills and sections with
+  local E5, and include relevant rule text in prepared context. Opt into
+  global rules with a reviewed manifest and `--repo @global`.
+- Multi-repository MCP clients can request repeat-read deltas with
+  `_meta["cgrx/delta"]`. Existing callers continue to receive full results.
+
+- Add read-only project rule routes through `cgrx rules startup` and
+  `cgrx rules read`. Keep unlisted instructions verbatim and reject stale
+  source digests.
+
+- Load selected Markdown sections or a heading outline from local skills. Keep
+  full-file version checks and share identical section selections in a batch.
+
+- Group skill catalog search and instruction loading in one `skill resolve`
+  call. Reuse shared instructions and return close matches for explicit selection.
+
+- Add an opt-in local skill catalog with scoped search and version-checked
+  Markdown loading. Set up a trusted JSON manifest to use `cgrx skill search`
+  and `cgrx skill load`.
+
+- Parse generic TypeScript tagged templates such as Prisma's typed raw queries.
+  Keep exact imported call sites inside inline arrow callbacks under their
+  named lexical owner.
+
+- Resolve cross-file TypeScript calls to the implementation of an overloaded
+  function. CGRX rebuilds existing graph indexes on first use after upgrading.
+
+- Add an optional local Code Mode bridge for bounded JavaScript, typed MCP
+  discovery and reusable workflows. Configure a separate client entry to opt
+  in. Existing daemon and MCP settings are unchanged.
+  Set `repos` to share a read-only bridge across registered worktrees
+  with separate results and workflows.
+
+- Enable `run_task` with the optional quality tools to evaluate one target,
+  test a candidate on temporary copies and return a patch for review
+  in one request. Verified project memory requires both
+  operator and caller opt-in. No client or worktree is changed automatically.
+
+- Opt in to three full multi-repository tools with `CGRX_QUALITY_TOOLS=1`.
+  Check explicit criteria, compare proposed AST edits against a control
+  and verify a repair candidate. Execution needs trusted per-file checks
+  and an explicit request. No patch is applied automatically.
+
+- Opt in to predictive context and worktree-local relationship history with
+  `prepare_task_context(intelligence=true)`. Preview bounded, hash-checked
+  AST replacements through `prepare_edit_bundle(edits=[...])`. Requests
+  without these fields retain their existing behavior. No migration needed.
+
+- Registered worktrees process requests independently. The daemon now waits
+  for demand before rebuilding the code similarity index after edits and
+  delays background updates under load. Existing registry files still work.
+  The first similarity query after a change can take longer.
+
+- Opt in to a local project registry with `cgrx daemon SOCKET --registry FILE`.
+  CGRX warms registered graphs, coalesces file events and refreshes resident
+  worktrees during idle time. Requests still verify freshness. Without the
+  option, graphs continue to load on demand.
+
+- On Unix, `cgrx daemon` retains refreshed worktree graphs across MCP
+  connections. Use `cgrx connect` or pass `--socket` to `cgrx ui --repo`
+  to opt in. Connection handles and local bundle deltas remain separate.
+
+- Start `cgrx ui` with `--repo /absolute/root` to map sanitized DOM and React
+  evidence to graph candidates with `ui_find_source`. The client supplies the
+  selected element's identifiers. Existing screenshot-only sessions are unchanged.
+
+- Add an optional local `cgrx ui` stdio server for screenshot metadata,
+  changes and baseline checks. Stage the pinned Freefall observation subset in
+  an isolated environment before use. Existing MCP registrations are unchanged.
+
 ## v0.1.0-alpha.30
 
 - Multi-repository status retries once after a graph worker disconnects. Usage

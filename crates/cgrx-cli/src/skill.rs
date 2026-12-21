@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "skill_catalog.rs"]
+mod catalog;
+pub(crate) use catalog::{markdown_headings, read_text};
+
 const SKILL_NAME: &str = "cgrx-code-discovery";
 const SKILL: &str = include_str!("../assets/cgrx-code-discovery/SKILL.md");
 const CHANGE_VERIFICATION: &str =
@@ -16,8 +20,20 @@ const LEGACY_START: &str = "<!-- cgrx-agent:start -->";
 const LEGACY_END: &str = "<!-- cgrx-agent:end -->";
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
+    if let [command, kind] = args
+        && command == "embed"
+        && matches!(kind.as_str(), "query" | "passage")
+    {
+        return catalog::embed(kind == "query");
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("search" | "load" | "resolve")
+    ) {
+        return catalog::run(args);
+    }
     if args != ["install"] {
-        return Err("skill requires: cgrx skill install".to_owned());
+        return Err("skill requires install, search, load, or resolve".to_owned());
     }
     let home = env::var_os("HOME")
         .filter(|value| !value.is_empty())

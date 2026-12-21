@@ -2685,7 +2685,7 @@ mod compact_storage_tests {
         );
         assert_eq!(
             EXTRACTION_REVISION,
-            253 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
+            285 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
                 2
             } else {
                 0

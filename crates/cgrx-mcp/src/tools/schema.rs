@@ -10,7 +10,7 @@ fn memory_record_schema() -> Value {
         "properties": {
             "repo":{"type":"string"}, "fact":{"type":"string","minLength":1,"maxLength":4000},
             "confidence":{"type":"integer","minimum":0,"maximum":1000,"description":"990 means 99%."},
-            "rev":{"type":"string","description":"Git OID. Omit for current."}, "path":{"type":"string","maxLength":1024},
+            "rev":{"type":"string","description":"Git OID or omit."}, "path":{"type":"string","maxLength":1024},
             "symbol":{"type":"string","minLength":1,"maxLength":1024},
             "symbol_ref":{"type":"string","maxLength":128},
             "span":{"type":"object","additionalProperties":false,"required":["start_line","end_line"],
@@ -32,10 +32,10 @@ pub(super) fn model_visible_schema() -> Value {
     let memory_record_schema = memory_record_schema();
     let max_batch = super::memory_validation::MAX_MEMORY_BATCH;
 
-    let test_runs = json!({"type":"array","description":"Test claims; incomplete summaries stay unverified.","items":{
+    let test_runs = json!({"type":"array","description":"Incomplete runs stay unverified.","items":{
         "type":"object","additionalProperties":false,"required":["runner_command"],
         "properties":{
-            "runner_command":{"type":"string","description":"Command already executed."},
+            "runner_command":{"type":"string","description":"Executed command."},
             "revision":{"type":"string"},
             "results":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","status"],"properties":{
                 "path":{"type":"string"},"symbol":{"type":"string"},
@@ -49,18 +49,29 @@ pub(super) fn model_visible_schema() -> Value {
         "budget":{"type":"integer","minimum":512,"maximum":8000,"default":2000},
         "include_memory":{"type":"boolean","default":true}
     }});
+    let mut context_schema = task_schema.clone();
+    context_schema["properties"]["intelligence"] = json!({"type":"boolean","default":false,
+        "description":"Prefetch and persist local graph metadata."});
+    let mut edit_schema = task_schema.clone();
+    edit_schema["properties"]["edits"] = json!({"type":"array","minItems":1,"maxItems":16,
+        "description":"AST preview with intelligence hashes.",
+        "items":{"type":"object","additionalProperties":false,
+          "required":["path","symbol","file_blake3","kind","before","after","count"],
+          "properties":{"path":{"type":"string"},"symbol":{"type":"string"},"file_blake3":{"type":"string"},
+           "kind":{"enum":["identifier","number","string","call_expression"]},
+           "before":{"type":"string"},"after":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":64}}}});
     let failure_schema = json!({"type":"object","additionalProperties":false,"required":["log"],"properties":{
         "log":{"type":"string","minLength":1,"maxLength":65536},
         "budget":task_schema["properties"]["budget"],"include_memory":task_schema["properties"]["include_memory"]
     }});
     let review_schema = json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":50}}});
     let mut tools = json!([
-        {"name":"prepare_task_context","inputSchema":task_schema},
+        {"name":"prepare_task_context","inputSchema":context_schema},
         {"name":"find_implementation_examples","inputSchema":task_schema},
         {"name":"review_change","inputSchema":review_schema},
         {"name":"generate_test_plan","inputSchema":review_schema},
         {"name":"prepare_change_plan","inputSchema":task_schema},
-        {"name":"prepare_edit_bundle","inputSchema":task_schema},
+        {"name":"prepare_edit_bundle","inputSchema":edit_schema},
         {"name":"diagnose_failure","inputSchema":failure_schema},
         {"name":"prepare_fix","inputSchema":failure_schema},
         {"name":"validate_change","inputSchema":{"type":"object","additionalProperties":false,"properties":{"run":{"type":"boolean","default":false},"incremental":{"type":"boolean","default":false}}}},
@@ -109,7 +120,7 @@ pub(super) fn model_visible_schema() -> Value {
                     | "generate_test_plan"
             )
         ) {
-            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Defaults to HEAD."});
+            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Default HEAD."});
         }
         if tool["name"] == "trace_path" {
             tool["inputSchema"]["properties"]["direction"] = json!({"enum":["callers","callees","both","incoming","outgoing"],"description":"incoming=callers; outgoing=callees."});
@@ -126,13 +137,13 @@ pub(super) fn model_visible_schema() -> Value {
                 .remove("default");
             alias["description"] = json!("Alias of budget; supply only one.");
             tool["inputSchema"]["properties"]["token_budget"] = alias;
-            tool["inputSchema"]["properties"]["include_code"] = json!({"type":"boolean","default":false,"description":"Verified code and stale-link hints. Withhold changed source."});
+            tool["inputSchema"]["properties"]["include_code"] = json!({"type":"boolean","default":false,"description":"Verified code or stale hints."});
             tool["inputSchema"]["properties"]["path"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact relative path."});
-            tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact symbol. Add path for duplicates."});
+            tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Exact name; path disambiguates."});
             tool["inputSchema"]["properties"]["updated_since_unix_nanos"] =
-                json!({"type":"integer","minimum":0,"description":"Inclusive update time."});
+                json!({"type":"integer","minimum":0,"description":"Inclusive."});
             tool["inputSchema"]["properties"]["updated_before_unix_nanos"] =
-                json!({"type":"integer","minimum":0,"description":"Exclusive update time."});
+                json!({"type":"integer","minimum":0,"description":"Exclusive."});
         }
         if tool["name"] == "find_usages" {
             let mut scope = bounded_scope.clone();
@@ -162,9 +173,9 @@ pub(super) fn model_visible_schema() -> Value {
         let name = tool["name"].as_str().expect("tool name is static");
         if matches!(name, "status" | "search_graph") {
             let description = if name == "status" {
-                "Omit runtime diagnostics from the compact result."
+                "Omit compact diagnostics."
             } else {
-                "Use path_id indexes into paths when smaller."
+                "Pack repeated paths."
             };
             tool["inputSchema"]["properties"]["brief"] =
                 json!({"type":"boolean","default":false,"description":description});
@@ -196,20 +207,14 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "prepare_fix" => (
             "Prepare fix",
-            "Propose fixes and verification from sanitized logs with source locations.",
+            "Suggest fixes from sanitized file:line errors.",
         ),
-        "generate_test_plan" => (
-            "Plan tests",
-            "Plan regression cases and checks for a diff without execution.",
-        ),
+        "generate_test_plan" => ("Plan tests", "Plan regression checks without execution."),
         "review_change" => (
             "Review change",
-            "Review diff risks, contracts, duplicates, dependencies and test gaps. Candidates only.",
+            "Flag possible contract, dependency, duplicate and test risks.",
         ),
-        "find_implementation_examples" => (
-            "Find examples",
-            "Find reusable code by task or alternatives to an exact symbol.",
-        ),
+        "find_implementation_examples" => ("Find examples", "Find examples by task or symbol."),
         "prepare_edit_bundle" => (
             "Prepare edits",
             "Verified ranges, hashes, imports, callers and tests.",
@@ -219,16 +224,16 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
             "Map sanitized path:line or path(line,column) to code.",
         ),
         "prepare_change_plan" => (
-            "Prepare change plan",
+            "Plan edits",
             "Rank edits, callers and tests. Paths limit code only.",
         ),
         "prepare_task_context" => (
-            "Prepare task context",
+            "Task context",
             "Definitions, callers, dependencies, tests and memory. Paths limit code only.",
         ),
         "validate_change" => (
             "Validate change",
-            "Preview checks. run=true executes with server permissions. incremental=true reuses unchanged successes.",
+            "Preview checks. run executes with server permissions. incremental reuses unchanged successes.",
         ),
         "analyze_change_impact" => (
             "Analyze change impact",
@@ -238,68 +243,47 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
             "Scan change risks",
             "Worktree risks. Verify tests by revision, symbol and hash.",
         ),
-        "check_change_gates" => (
-            "Check change quality gates",
-            "Evaluate findings, blockers and coverage.",
-        ),
+        "check_change_gates" => ("Change gates", "Evaluate findings, blockers and coverage."),
         "check_repository_gates" => (
-            "Check repository quality gates",
-            "Check cycles, coupling, unresolved dependencies and coverage.",
+            "Repository gates",
+            "Cycles, coupling, dependencies and gaps.",
         ),
         "ingest_runtime_evidence" => (
             "Import runtime evidence",
-            "Import bounded OTLP/JSON or CGRX NDJSON from approved local files; no inline traces.",
+            "Import approved local OTLP/JSON or CGRX NDJSON files.",
         ),
         "orient" => (
-            "Orient on a task",
+            "Orient",
             "Task context. Defaults to BOUNDED, CALLS depth 1.",
         ),
         "search_graph" => (
             "Search symbols",
-            "Find name/body tokens (include_body), or AST patterns with match_mode=ast (rust/typescript/python/go). Page via next_offset and expected_snapshot.",
+            "Name/body or match_mode=ast. Page via next_offset and expected_snapshot.",
         ),
-        "get_outline" => (
-            "Outline a file",
-            "Ordered spans and resolved named imports. Limits apply separately.",
-        ),
-        "get_architecture" => ("Map architecture", "Map packages and symbol communities."),
+        "get_outline" => ("Outline a file", "Spans and imports with separate limits."),
+        "get_architecture" => ("Map architecture", "Packages and symbol groups."),
         "trace_path" => ("Trace relations", "Show reachable symbols by hop."),
-        "papr_search_calls" => (
-            "Find calls with local Papr",
-            "Verify static calls in local Papr candidates. Missing results are inconclusive.",
-        ),
+        "papr_search_calls" => ("Papr calls", "Check Papr calls. Absence is inconclusive."),
         "find_usages" => (
             "Find usages",
-            "Proven call chains and usages by symbol plus exact path or symbol_ref.",
+            "Proven call chains via exact path or symbol_ref.",
         ),
-        "get_quality_index_status" => (
-            "Check background quality index",
-            "Inspect quality index freshness.",
-        ),
+        "get_quality_index_status" => ("Quality index", "Inspect quality index freshness."),
         "update_quality_candidate_status" => (
             "Set finding status",
-            "Save user triage with expected_version. Dismissed/fixed need reasons. Edits reopen findings. Use finding_id for inactive findings.",
+            "Versioned triage. Dismissed/fixed need reasons. Edits reopen. Use finding_id for inactive items.",
         ),
         "list_quality_candidates" => (
             "List quality candidates",
-            "Inspect possible duplicates, dead code and redacted literals with usage, impact and gaps.",
+            "Possible duplicates, dead code and redacted literals.",
         ),
-        "get_candidate_details" => (
-            "Inspect a quality candidate",
-            "Inspect evidence for a current list_quality_candidates ID.",
-        ),
-        "suggest_refactors" => (
-            "Suggest refactors",
-            "Find similar functions and shared callees.",
-        ),
+        "get_candidate_details" => ("Finding details", "Evidence for a current finding ID."),
+        "suggest_refactors" => ("Suggest refactors", "Similar code and shared callees."),
         "get_code_snippet" => (
             "Read source",
             "Read 1–16 symbols. Preview apply_patch with source_hash and replacement per item.",
         ),
-        "check_index_coverage" => (
-            "Check coverage",
-            "Check paths or scopes. Inspect source for gaps.",
-        ),
+        "check_index_coverage" => ("Check coverage", "Find gaps to check in source."),
         "check_framework_gates" => (
             "Check framework gates",
             "Evaluate scoped Django/FastAPI/Express gates.",
@@ -312,10 +296,10 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
             "Forget agent memory",
             "Tombstone all versions and search entries, checking expected_version. Append-only storage does not securely erase data. Reconcile cgrx.memory_write_uncertain by its ID and version before retrying.",
         ),
-        "expand" => ("Expand context", "Expand in the same repo and session."),
+        "expand" => ("Expand context", "Same repo and session only."),
         "status" => (
             "Check index status",
-            "Revision, freshness and coverage. Recall useful prior context; save verified outcomes. Memory is worktree-local.",
+            "Revision, freshness and coverage. Worktree-local memory.",
         ),
         "memory_record" => (
             "Record agent memory",
@@ -327,12 +311,9 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "memory_recall" => (
             "Recall agent memory",
-            "Search by query/path/symbol. Empty truncated results are inconclusive. minimum_budget fits first fact. id+include_history reads versions.",
+            "Empty truncated results are inconclusive. minimum_budget fits one fact. id+include_history reads versions.",
         ),
-        "check_security_gates" => (
-            "Check security gates",
-            "Check secrets, Cargo.lock and licenses.",
-        ),
+        "check_security_gates" => ("Check security gates", "Secrets, Cargo.lock and licenses."),
         _ => return None,
     })
 }

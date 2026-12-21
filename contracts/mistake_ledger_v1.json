@@ -2,6 +2,75 @@
   "cases": [
     {
       "caller": {
+        "path": "main.ts",
+        "symbol": "caller"
+      },
+      "cgrx_version": "v0.1.0-alpha.30",
+      "date": "2026-12-21",
+      "extraction_revision": 285,
+      "fixture": "fn-ts-overload-import",
+      "fixture_sha256": {
+        "api.ts": "6e979509b5d7239ad0209cf6d1a8e96e2d136964e7804c5d1b3859f06d9f8fb0",
+        "main.ts": "b081f5d845de7e9bd072d2702e3db1f7feddaa63b0a2f3e731f1c430454972c0"
+      },
+      "id": "fn-ts-overload-import",
+      "kind": "false_negative",
+      "repo_kind": "synthetic",
+      "reported_from": "https://github.com/ibotpafos/cgrx/issues/164",
+      "rule_key": "ts_lexical",
+      "target": {
+        "path": "api.ts",
+        "symbol": "run"
+      }
+    },
+    {
+      "caller": {
+        "path": "main.ts",
+        "symbol": "caller"
+      },
+      "cgrx_version": "v0.1.0-alpha.30",
+      "date": "2026-12-21",
+      "extraction_revision": 285,
+      "fixture": "fn-ts-tag-import",
+      "fixture_sha256": {
+        "api.ts": "258b8b51435e48d95a44df69eef44c96965183ec0e1197cf29b0e6126b39532c",
+        "main.ts": "affe304aacaaaf71c2a9bb60af42ad7d461c2d416c794c944df37b6244aa7f24"
+      },
+      "id": "fn-ts-tag-import",
+      "kind": "false_negative",
+      "repo_kind": "synthetic",
+      "reported_from": "https://github.com/ibotpafos/cgrx/issues/164",
+      "rule_key": "ts_lexical",
+      "target": {
+        "path": "api.ts",
+        "symbol": "run"
+      }
+    },
+    {
+      "caller": {
+        "path": "main.ts",
+        "symbol": "caller"
+      },
+      "cgrx_version": "v0.1.0-alpha.30",
+      "date": "2026-12-21",
+      "extraction_revision": 285,
+      "fixture": "fn-ts-callback-import",
+      "fixture_sha256": {
+        "api.ts": "258b8b51435e48d95a44df69eef44c96965183ec0e1197cf29b0e6126b39532c",
+        "main.ts": "7ed206cc37ac82df4d29fe70e316b739e5cb85fc988489bef7fc420da2f6bb0a"
+      },
+      "id": "fn-ts-callback-import",
+      "kind": "false_negative",
+      "repo_kind": "synthetic",
+      "reported_from": "https://github.com/ibotpafos/cgrx/issues/164",
+      "rule_key": "ts_lexical",
+      "target": {
+        "path": "api.ts",
+        "symbol": "run"
+      }
+    },
+    {
+      "caller": {
         "path": "Service.java",
         "symbol": "ledgerCaller"
       },

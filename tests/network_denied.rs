@@ -28,6 +28,7 @@ fn assert_source_tree_is_offline(directory: &Path, forbidden_apis: &[&str]) {
         } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
             let source = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let source = offline_source(&path, source);
             for api in forbidden_apis {
                 assert!(
                     !source.contains(api),
@@ -37,6 +38,27 @@ fn assert_source_tree_is_offline(directory: &Path, forbidden_apis: &[&str]) {
             }
         }
     }
+}
+
+fn offline_source(path: &Path, source: String) -> String {
+    // UnixStream::shutdown uses the shared direction enum to signal stdin EOF.
+    // All other networking references remain subject to the check.
+    if path.ends_with("cgrx-cli/src/multi_repo/daemon.rs") {
+        source.replace("\nuse std::net::Shutdown;\n", "\n")
+    } else {
+        source
+    }
+}
+
+#[test]
+fn unix_shutdown_import_does_not_exempt_network_access() {
+    let daemon = Path::new("cgrx-cli/src/multi_repo/daemon.rs");
+    let source = "\nuse std::net::Shutdown;\nuse std::net::TcpStream;\n";
+    assert_eq!(
+        offline_source(daemon, source.into()),
+        "\nuse std::net::TcpStream;\n"
+    );
+    assert_eq!(offline_source(Path::new("other.rs"), source.into()), source);
 }
 
 #[test]
