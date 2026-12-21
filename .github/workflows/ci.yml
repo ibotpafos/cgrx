@@ -67,6 +67,11 @@ jobs:
       - name: Validate every MCP tool in full and token-efficient profiles
         run: |
           node scripts/mcp-contract/run.mjs target/release/cgrx
+      - name: Test optional Code Mode bridge
+        working-directory: scripts/code-mode
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - run: python3 scripts/smoke_mcp.py target/release/cgrx
       - name: Intent, regression prediction and isolated repair checks
         run: CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_quality_tools.py

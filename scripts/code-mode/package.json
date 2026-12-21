@@ -1,0 +1,12 @@
+{
+  "name": "cgrx-code-mode",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=24"},
+  "scripts": {"test": "node --test test.mjs"},
+  "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "quickjs-emscripten-core": "0.32.0"
+  }
+}

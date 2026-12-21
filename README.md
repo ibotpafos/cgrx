@@ -13,6 +13,8 @@ explicitly on each request. No embedding service, hosted index or API key.
 [Agent skill](docs/agent-usage.md) · [Local screenshot checks](docs/ui-observation.md) · [Contributing](CONTRIBUTING.md)
 
 For multiple local MCP clients, see [sharing warm graphs](docs/daemon.md).
+To aggregate several reads before returning data to an agent, see
+[optional Code Mode](docs/code-mode.md).
 
 ## Features
 
