@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Enable `run_task` with the optional quality tools to evaluate one target,
+  test a candidate on temporary copies and return a patch for review
+  in one request. Verified project memory requires both
+  operator and caller opt-in. No client or worktree is changed automatically.
+
 - Opt in to three full multi-repository tools with `CGRX_QUALITY_TOOLS=1`.
   Check explicit criteria, compare proposed AST edits against a control
   and verify a repair candidate. Execution needs trusted per-file checks

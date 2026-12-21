@@ -2,6 +2,43 @@
 
 ## Check intent and proposed repairs
 
+### Single-request workflow
+
+Use `run_task` when you know the target and can express the intended outcome
+as source literals plus a trusted behavioral test. The tool uses the quality
+settings below. With no `run` it only previews the plan and source criteria.
+The following example checks a local replacement.
+
+~~~json
+{"repo":"/work/app","path":"src/cart.ts","symbol":"total",
+ "required":["subtotal * 21"],"forbidden":["subtotal * 20"],
+ "change":{"kind":"number","before":"20","after":"21","count":1},"run":true}
+~~~
+
+The server resolves one verified definition, reports test hints and consumer
+counts, checks the current literals and prepares a syntax-checked candidate.
+It executes the control once and checks the candidate separately. If no
+`change` is supplied and the control fails, it can attempt the single-line
+HEAD repair described below. An already passing control with no proposal
+does not trigger a revert. Each request tries at most one candidate.
+
+Inspect `criteria`, `candidate_criteria`, `control`, `candidate`, `status` and
+`partial`. A verified candidate must pass both its criteria and the configured
+check. `regression` means a passing control and a failing candidate.
+`intent_failed` means the candidate misses a literal criterion even though
+its check passed. Failed or inconclusive runs withhold patch ranges.
+Review the candidate, confirm its before hash and apply it separately.
+Graph coverage can remain partial even when a test passes.
+
+To record a verified outcome, the operator must set `CGRX_QUALITY_MEMORY=1`
+and the caller must explicitly request `run:true, remember:true`. Only the
+worktree's memory receives a fact with the target, verdict and tested digest.
+It states that no patch was applied. If `memory.status` is `unconfirmed`,
+reconcile the original write using its ID or the digest before retrying.
+Never enable memory for a read-only task.
+
+### Individual operations
+
 Set `CGRX_QUALITY_TOOLS=1` on a full multi-repo server or daemon, restart
 it and allow the desired tools in the client. Provide an absolute Git
 worktree `repo`, exact relative `path` and indexed `symbol`. Ambiguous,

@@ -27,10 +27,11 @@ class Quality(unittest.TestCase):
         self.change = dict(kind="string",before='"good"',after='"bad"',count=1)
         self.require = dict(required=['"good"'],forbidden=['"bad"'])
 
-    def start(self, enabled=True):
+    def start(self, enabled=True, memory=False):
         self.p = sp.Popen([os.environ["CGRX_TEST_BINARY"],"serve","--multi-repo","--toolset","full"],
             stdin=-1,stdout=-1,text=True,env=os.environ|{"CGRX_MEMORY_EMBEDDINGS":"off",
-                "CGRX_QUALITY_TOOLS":str(int(enabled)),"CGRX_QUALITY_CHECKS":json.dumps(self.cfg)})
+                "CGRX_QUALITY_TOOLS":str(int(enabled)),"CGRX_QUALITY_MEMORY":str(int(memory)),
+                "CGRX_QUALITY_CHECKS":json.dumps(self.cfg)})
         self.addCleanup(self.close,self.p)
 
     def close(self,p):
@@ -77,6 +78,59 @@ class Quality(unittest.TestCase):
         self.assertIn("// unrelated",self.file.read_text())
         self.file.write_text(self.original.replace("export ",""))
         self.assertEqual(self.call("self_healing")["status"],"no_candidate")
+
+    def test_run_task(self):
+        self.start()
+        dry=self.call("run_task",**self.require)
+        self.assertFalse(dry["executed"])
+        self.assertIn("plan",dry)
+        self.assertEqual(dry["status"],"matched")
+        self.call("run_task",run=True,remember=True,error=True,**self.require)
+        self.call("run_task",run=True,error=True)
+        self.call("run_task",apply=True,error=True,**self.require)
+        control=self.call("run_task",run=True,**self.require)
+        self.assertEqual(control["status"],"verified")
+        rejected=self.call("run_task",run=True,change=self.change,**self.require)
+        self.assertEqual(rejected["status"],"regression")
+        self.assertNotIn("replacements",rejected)
+        self.assertFalse(rejected["candidate_criteria"][0])
+        benign=dict(self.change,after='"good" + ""')
+        self.call("run_task",run=True,change=benign,error=True,**self.require)
+        self.file.write_text(self.original.replace("good","bad"))
+        repair=self.call("run_task",run=True,**self.require)
+        self.assertEqual(repair["status"],"verified_candidate")
+        self.assertEqual(repair["control"]["status"],"failed")
+        self.assertEqual(repair["candidate"]["status"],"passed")
+        self.assertEqual(repair["patch"]["after"].strip(),self.original.strip())
+        self.assertFalse(repair["applied"])
+        self.assertIn("bad",self.file.read_text())
+        mismatch=self.call("run_task",run=True,required=["impossible"])
+        self.assertEqual(mismatch["status"],"intent_failed")
+        self.assertNotIn("patch",mismatch)
+
+    def test_task_memory_and_explicit_change(self):
+        self.start(memory=True)
+        self.call("run_task",error=True,remember=True,**self.require)
+        self.file.write_text(self.original.replace("good","bad"))
+        reverse=dict(self.change,before='"bad"',after='"good"')
+        ok=self.call("run_task",run=True,remember=True,change=reverse,**self.require)
+        self.assertEqual(ok["status"],"verified_candidate")
+        self.assertEqual(ok["memory"]["status"],"recorded")
+        self.assertTrue(ok["memory"]["id"])
+        print(json.dumps(dict(id=2,jsonrpc="2.0",method="tools/call",
+            params=dict(name="memory_recall",arguments=dict(repo=str(self.root),
+                id=ok["memory"]["id"],include_code=False)))),file=self.p.stdin,flush=True)
+        recall=json.loads(self.p.stdout.readline())["result"]["structuredContent"]
+        rows=recall.get("results") or [dict(zip(recall["cols"],r)) for r in recall["rows"]]
+        self.assertIn(ok["candidate_blake3"],rows[0]["fact"])
+        self.assertIn("No patch applied",rows[0]["fact"])
+        self.assertNotIn('"bad"',rows[0]["fact"])
+        self.assertEqual(len(ok["replacements"]),1)
+        self.assertIn("bad",self.file.read_text())
+        self.file.write_text(self.original)
+        rejected=self.call("run_task",run=True,remember=True,change=self.change,**self.require)
+        self.assertEqual(rejected["memory"]["status"],"skipped")
+        self.assertNotIn("replacements",rejected)
 
     def test_permissions(self):
         self.start(False)

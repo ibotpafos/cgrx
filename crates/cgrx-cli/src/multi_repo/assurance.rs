@@ -10,7 +10,12 @@ use std::{
     time::Duration,
 };
 
-pub(super) const NAMES: &[&str] = &["verify_intent", "predict_breakage", "self_healing"];
+pub(super) const NAMES: &[&str] = &[
+    "verify_intent",
+    "predict_breakage",
+    "self_healing",
+    "run_task",
+];
 type Result<T> = std::result::Result<T, JsonRpcError>;
 fn invalid(message: &str) -> JsonRpcError {
     error("cgrx.invalid_arguments", message)
@@ -30,12 +35,17 @@ pub(super) fn schemas() -> Vec<Value> {
                 props["required"]=strings.clone();props["forbidden"]=strings.clone();
                 "Check required and forbidden source literals in one definition. Provide at least one."
             }
-            "predict_breakage"|"self_healing"=>{
+            "predict_breakage"|"self_healing"|"run_task"=>{
                 props["change"]=json!({"type":"object","additionalProperties":false,
                     "required":["kind","before","after","count"],"properties":{
                     "kind":{"enum":["string","number","identifier","call_expression"]},
                     "before":{"type":"string"},"after":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":64}}});
-                if *name=="predict_breakage" {
+                if *name=="run_task" {
+                    props["required"]=strings.clone();
+                    props["forbidden"]=strings.clone();
+                    props["remember"]=json!({"type":"boolean","default":false});
+                    "Plan one target, check literal intent and test an AST change or one-line repair. Never apply. Optional verified memory."
+                }else if *name=="predict_breakage" {
                     required.push("change");
                     "Preview an AST change, inspect consumers and optionally compare control and candidate tests."
                 }else{
@@ -58,6 +68,8 @@ struct Input {
     symbol: String,
     #[serde(default)]
     run: bool,
+    #[serde(default)]
+    remember: bool,
     #[serde(default)]
     required: Vec<String>,
     #[serde(default)]
@@ -90,14 +102,16 @@ pub(super) fn validate(name: &str, v: &Value) -> Result<()> {
     }
     let q = parse(v)?;
     let n = q.required.len() + q.forbidden.len();
+    let intent = matches!(name, "verify_intent" | "run_task");
     if !Path::new(&q.repo).is_absolute()
         || !relative(&q.path)
         || q.symbol.trim().is_empty()
         || q.symbol.len() > 256
-        || (name == "verify_intent") != (n > 0)
+        || intent != (n > 0)
+        || (name != "run_task" && v.get("remember").is_some())
+        || (q.remember && (!q.run || std::env::var("CGRX_QUALITY_MEMORY").as_deref() != Ok("1")))
         || n > 16
-        || (name != "verify_intent"
-            && (v.get("required").is_some() || v.get("forbidden").is_some()))
+        || (!intent && (v.get("required").is_some() || v.get("forbidden").is_some()))
         || q.required
             .iter()
             .chain(&q.forbidden)
@@ -237,6 +251,43 @@ fn repair(root: &Path, path: &str, src: &str, range: std::ops::Range<usize>) -> 
     if lines.next().is_some() { None } else { patch }
 }
 
+fn criteria(q: &Input, body: &str) -> Vec<bool> {
+    q.required
+        .iter()
+        .map(|s| body.contains(s))
+        .chain(q.forbidden.iter().map(|s| !body.contains(s)))
+        .collect()
+}
+
+fn evidence(packet: &Value, index: usize) -> Value {
+    let lane = |k: &str| {
+        packet[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["definition"] == index)
+            .map(|r| json!({"path":r["path"],"symbol":r["symbol"]}))
+            .collect::<Vec<_>>()
+    };
+    let consumers = lane("callers");
+    json!({"exposure":if consumers.is_empty(){"unknown"}else{"known_consumers"},
+           "partial":packet["truncated"]==true || consumers.is_empty(),
+           "consumers":consumers,"unverified_references":lane("reference_hints"),
+           "tests":([lane("tests"),lane("test_hints")].concat())})
+}
+
+fn discard_patch(report: &mut Value) {
+    for field in [
+        "patch",
+        "replacements",
+        "candidate_blake3",
+        "basis",
+        "candidate_criteria",
+    ] {
+        report.as_object_mut().unwrap().remove(field);
+    }
+}
+
 impl Router {
     pub(super) fn assess(
         &mut self,
@@ -299,17 +350,22 @@ impl Router {
         let mut report = json!({"path":q.path,"symbol":q.symbol,"file_blake3":hash,"executed":false,"applied":false});
         let mut candidate = None;
         let mut matched = false;
-        if name == "verify_intent" {
-            let outcomes: Vec<_> = q
-                .required
-                .iter()
-                .map(|s| body.contains(s))
-                .chain(q.forbidden.iter().map(|s| !body.contains(s)))
-                .collect();
+        let cycle = name == "run_task";
+        if cycle || name == "verify_intent" {
+            let outcomes = criteria(&q, body);
             matched = outcomes.iter().all(|v| *v);
             report["criteria"] = json!(outcomes);
             report["status"] = json!(if matched { "matched" } else { "failed" });
-        } else if let Some(change) = q.change {
+        }
+        if cycle {
+            let risk = evidence(&packet, *idx);
+            report["partial"] = risk["partial"].clone();
+            report["plan"] = json!({"line":def["line"],"action":if q.change.is_some(){"test_change"}else{"check_or_repair"},
+                "consumers":risk["consumers"].as_array().unwrap().len(),
+                "unverified":risk["unverified_references"].as_array().unwrap().len(),
+                "tests":risk["tests"],"exposure":risk["exposure"]});
+        }
+        if let Some(change) = &q.change {
             let plan = invoke(
                 json!({"edits":[{"path":q.path,"symbol":q.symbol,"file_blake3":hash,
                 "kind":change.kind,"before":change.before,"after":change.after,"count":change.count}]}),
@@ -327,33 +383,23 @@ impl Router {
             if plan["files"][&q.path]["after"] != digest(&next) {
                 return Err(invalid("candidate digest mismatch"));
             }
-            let lane = |k: &str| {
-                packet[k]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|r| r["definition"] == *idx)
-                    .map(|r| json!({"path":r["path"],"symbol":r["symbol"]}))
-                    .collect::<Vec<_>>()
-            };
-            report["consumers"] = json!(lane("callers"));
-            report["unverified_references"] = json!(lane("reference_hints"));
-            report["tests"] = json!([lane("tests"), lane("test_hints")].concat());
-            report["partial"] =
-                json!(packet["truncated"] == true || report["consumers"] == json!([]));
-            report["status"] = json!("review_required");
-            report["exposure"] = json!(if report["consumers"] != json!([]) {
-                "known_consumers"
-            } else {
-                "unknown"
-            });
-            if name == "self_healing" {
+            if !cycle {
+                report
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(evidence(&packet, *idx).as_object().unwrap().clone());
+                report["status"] = json!("review_required");
+            }
+            if cycle || name == "self_healing" {
                 report["basis"] = json!("ast");
                 report["replacements"] = plan["replacements"].clone();
                 report["status"] = json!("proposed");
             }
             candidate = Some(next);
-        } else if let Some(patch) = repair(&root, &q.path, &src, start..end) {
+        } else if name != "verify_intent"
+            && (!cycle || !matched || q.run)
+            && let Some(patch) = repair(&root, &q.path, &src, start..end)
+        {
             let mut next = src.clone();
             next.replace_range(
                 patch["start"].as_u64().unwrap() as usize..patch["end"].as_u64().unwrap() as usize,
@@ -363,13 +409,30 @@ impl Router {
             report["basis"] = json!("single_line_HEAD");
             report["status"] = json!("proposed");
             candidate = Some(next);
-        } else {
+        } else if name == "self_healing" {
             report["status"] = json!("no_candidate");
         }
+        let mut candidate_matches = false;
         if let Some(next) = &candidate {
             report["candidate_blake3"] = json!(digest(next));
+            if cycle {
+                let changed_end = next
+                    .len()
+                    .checked_sub(src.len() - end)
+                    .ok_or_else(|| invalid("invalid candidate range"))?;
+                let outcomes = criteria(
+                    &q,
+                    next.get(start..changed_end)
+                        .ok_or_else(|| invalid("invalid candidate scope"))?,
+                );
+                candidate_matches = outcomes.iter().all(|v| *v);
+                report["candidate_criteria"] = json!(outcomes);
+                if !candidate_matches {
+                    report["status"] = json!("intent_failed");
+                }
+            }
         }
-        if q.run && (candidate.is_some() || name == "verify_intent") {
+        if q.run && (cycle || candidate.is_some() || name == "verify_intent") {
             let check = configured(&root, &q.path)?;
             let mut files = BTreeMap::new();
             for file in &check.files {
@@ -381,17 +444,24 @@ impl Router {
             let control = check_copy(&check, &files)?;
             let mut verdict = match control["status"].as_str() {
                 Some("passed") if matched => "verified",
-                Some("passed" | "failed") if name == "verify_intent" => "failed",
+                Some("passed" | "failed") if cycle || name == "verify_intent" => "failed",
                 _ => "inconclusive",
             };
-            if let Some(next) = candidate {
+            if cycle && q.change.is_none() && control["status"] == "passed" {
+                discard_patch(&mut report);
+            } else if let Some(next) = candidate {
                 let healing = name == "self_healing";
                 let expected = if healing { "failed" } else { "passed" };
-                if control["status"] == expected {
+                if control["status"] == expected || (cycle && control["status"] == "failed") {
                     files.insert(q.path.clone(), next);
                     let probe = check_copy(&check, &files)?;
                     files.insert(q.path.clone(), src);
                     verdict = match (healing, probe["status"].as_str()) {
+                        (_, Some("passed")) if cycle && !candidate_matches => "intent_failed",
+                        (_, Some("passed")) if cycle => "verified_candidate",
+                        (_, Some("failed")) if cycle && control["status"] == "failed" => {
+                            "unverified"
+                        }
                         (true, Some("passed")) => "verified_candidate",
                         (true, _) => "unverified",
                         (false, Some("failed")) => "regression",
@@ -413,6 +483,41 @@ impl Router {
             report["executed"] = json!(true);
             report["control"] = control;
             report["status"] = json!(verdict);
+        }
+        if cycle {
+            let verified = matches!(
+                report["status"].as_str(),
+                Some("verified" | "verified_candidate")
+            );
+            if !verified && (q.run || !candidate_matches) {
+                report.as_object_mut().unwrap().remove("patch");
+                report.as_object_mut().unwrap().remove("replacements");
+            }
+            report["memory"] = if q.remember && verified {
+                let outcome = report["status"].as_str().unwrap();
+                let fingerprint = report["candidate_blake3"].as_str().unwrap_or(&hash);
+                let fact = format!(
+                    "run_task {outcome} for {} at {}. Checked file digest {fingerprint}. No patch applied.",
+                    q.symbol, q.path
+                );
+                let request = JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({"name":"memory_record","arguments":{"repo":root,"fact":fact,"source_kind":"tool",
+                        "source_ref":format!("run_task:{fingerprint}"),"confidence":950}}),
+                };
+                match self.call(request, repo_id, cache, false) {
+                    Ok(r) if r["result"]["structuredContent"].is_object() => {
+                        let data = &r["result"]["structuredContent"];
+                        json!({"status":"recorded","id":data.get("id").unwrap_or(&data["record"]["id"]),"duplicate":data["duplicate"]})
+                    }
+                    Ok(r) => json!({"status":"unconfirmed","error":r["error"]["data"]}),
+                    Err(e) => json!({"status":"unconfirmed","error":e.data}),
+                }
+            } else {
+                json!({"status":"skipped"})
+            };
         }
         let text = report.to_string();
         Ok(
