@@ -186,7 +186,36 @@ class Bundles(unittest.TestCase):
             cwd=self.repo,capture_output=True,text=True,env=os.environ|{"HOME":str(self.root),"TMPDIR":str(self.root)})
         self.assertEqual(json.loads(p.stdout)["transitions"],[["1","success"]])
 
+    def test_compact_git_view(self):
+        for i in range(10):
+            (self.repo/f"repeated directory with spaces {i}.py").write_text("before\n")
+        subprocess.run(["git","add","."],cwd=self.repo,check=True)
+        subprocess.run(["git","-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","files"],cwd=self.repo,check=True)
+        for i in range(10):
+            (self.repo/f"repeated directory with spaces {i}.py").write_text("after\n")
+        (self.repo/"untracked.py").write_text("new")
+        def view(scope, **kw):
+            return self.client.raw_tool("workspace_delta",self.repo,scope=scope,
+                                        compact=True,model_view=True,**kw)["result"]
+        r=view("one")
+        v=r["structuredContent"]
+        lines=r["content"][0]["text"].splitlines()
+        self.assertEqual(lines[0],"check_exit: 0")
+        rows=[json.loads(line) for line in lines if line.startswith("[")]
+        self.assertEqual({p:s for p,s,a,d in rows},v["changes"])
+        self.assertEqual("".join(f"{a}\t{d}\t{p}\n" for p,s,a,d in rows if a is not None),v["stat"])
+        self.assertLess(r["_meta"]["returned_tokens"],r["_meta"]["baseline_tokens"])
+        self.assertEqual(view("one")["structuredContent"]["unchanged"],11)
+        self.assertEqual(view("two")["structuredContent"]["changes"],v["changes"])
+        self.assertEqual(view("one",reset=True)["structuredContent"]["changes"],v["changes"])
+        (self.repo/"example.py").write_text("bad  \n")
+        failed=view("three")
+        self.assertNotEqual(failed["structuredContent"]["check_exit"],0)
+        self.assertIn("trailing whitespace",failed["content"][0]["text"])
+
     def test_skill_prefers_mcp(self):
+        self.assertIn("compact=true, model_view=true",(ROOT/"crates/cgrx-cli/assets/cgrx-code-discovery/SKILL.md").read_text())
         text=(ROOT/"crates/cgrx-cli/assets/cgrx-code-discovery/SKILL.md").read_text()
         for word in ("MCP first", "cgrx-local check", "cgrx-savings", "memory_recall","ranges","compact","reset"):
             self.assertIn(word,text,word)

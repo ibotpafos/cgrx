@@ -25,7 +25,7 @@ Keep single reads direct. Inspect freshness, partial results and individual erro
 - For repeated reads use `context_delta` with ranges such as
   [{"path":"src/main.rs","start":1,"end":60}] (tracked source, 1-based,
   inclusive). Keep the same ranges. Never echo file bodies into items.
-  After edits use `workspace_delta` with compact=true for status, numstat
+  After edits use `workspace_delta` with compact=true, model_view=true for status, numstat
   and diff checks together. Use model_view=true for full digest tables.
   Give either tool a unique chat/task scope for automatic snapshots.
   Review complete responses. Use reset=true after compaction, handoff,

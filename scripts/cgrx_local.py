@@ -416,12 +416,36 @@ def read_ranges(ranges):
     return items
 
 
+def compact_git_view(report):
+    """Keep the original numstat order and distinguish absent stats from zero."""
+    pending = dict(report["changes"])
+    rows = []
+    for line in report.get("stat", "").splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3 or fields[2] not in pending or fields[2].startswith('"'):
+            return None
+        added, deleted, path = fields
+        rows.append([path, pending.pop(path), added, deleted])
+    if not rows:
+        return None
+    rows.extend([path, status, None, None] for path, status in sorted(pending.items()))
+    lines = [f"check_exit: {report['check_exit']}", f"total: {report['total']}",
+             f"unchanged: {report['unchanged']}", f"head: {report['head']}"]
+    if "diagnostics" in report:
+        lines.append("diagnostics: " + encode(report["diagnostics"]))
+    lines.append("changes: [path,status,added,deleted]")
+    lines.extend(map(encode, rows))
+    return "\n".join(lines)
+
+
 def bridge(op):
     # Statically embedded by the multi-repository router. No executable input.
     data = json.load(sys.stdin)
     if op == "workspace_delta":
         report = workspace(data)
-        if data.get("model_view"):
+        if data.get("model_view") and data.get("compact"):
+            report["_git_view"] = compact_git_view(report)
+        elif data.get("model_view"):
             report["metrics"] = {"source_bytes": 2}
             view = workspace_view(report)
             if view.startswith("changes["):

@@ -279,6 +279,7 @@ impl Bundles {
             .ok_or_else(failure)?
             .remove("snapshot");
         let full = report.as_object_mut().unwrap().remove("_full");
+        let git_view = report.as_object_mut().unwrap().remove("_git_view");
         if let Some(s) = snapshot {
             let bytes = s.to_string();
             if bytes.len() <= 512 * 1024 && report.to_string().len() + 80 <= LIMIT {
@@ -305,6 +306,9 @@ impl Bundles {
                 args.to_string()
             }
         };
+        if let Some(Value::String(view)) = git_view {
+            report["_git_view"] = json!(view);
+        }
         Ok((report, baseline))
     }
 }
@@ -341,8 +345,24 @@ impl Router {
             (report, base, 0)
         };
         let toon = data.as_object_mut().unwrap().remove("_toon");
+        let git_view = data.as_object_mut().unwrap().remove("_git_view");
         let mut visible = data.to_string();
         let mut base = baseline;
+        if data.get("reset").is_none()
+            && let Some(Value::String(mut view)) = git_view
+            && visible.len() <= LIMIT
+        {
+            if let Some(handle) = data["handle"].as_str() {
+                view.push_str(&format!("\nhandle: \"{handle}\""));
+            }
+            if view.len() < visible.len()
+                && let Ok(tok) = Tokenizer::o200k_base()
+                && tok.count(&view) < tok.count(&visible)
+            {
+                base = visible;
+                visible = view;
+            }
+        }
         if data.get("reset").is_none()
             && let Some(Value::String(mut table)) = toon
         {
