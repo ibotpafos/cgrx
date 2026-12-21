@@ -23,6 +23,49 @@ daemon. Supervise the foreground process if restart is needed. Stop it with
 Ctrl-C or SIGTERM. A new owner can reclaim a stale socket after acquiring
 the directory lock. Ordinary files and active sockets are refused.
 
+## Preload and watch selected projects
+
+Pass `--registry /absolute/projects.json` to the daemon. The file is a JSON
+array (regular file up to 1 MiB) of absolute local Git worktree roots, for example
+`["/Users/me/code/api", "/Users/me/code/web"]`. Use a trusted file outside
+the watched trees. Edit it and restart the owner to change the selection.
+Canonical duplicates count once. Invalid roots and more distinct projects
+than `--max-repos` prevent startup. The list selects background work only.
+It does not restrict which worktrees a trusted client may request.
+
+~~~sh
+cgrx daemon "$HOME/.cgrx-run/graph.sock" --registry "$HOME/projects.json" --memory-budget-mib 3072 --toolset full
+~~~
+
+`ready` means the transport accepts connections. Initial graph construction
+is queued separately. Inspect the registry without forcing a graph refresh:
+
+~~~sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cgrx/core","params":{}}' | cgrx connect "$HOME/.cgrx-run/graph.sock"
+~~~
+
+The daemon reports the last background snapshot, elapsed milliseconds, queued
+work, event counts, completed refreshes, failures, deferrals and watcher errors.
+Check `resident` and `completed` together. An evicted project keeps historical
+counters. In a compact profile, the revision tag alone cannot prove freshness.
+Verify changes through normal lookups. A resident graph is reported active
+for the first minute after loading or client activity, then warm until eviction.
+
+Native filesystem notifications schedule work after 200 ms of quiet time.
+Continuous bursts have a two-second coalescing window. Runtime caches and
+common dependency and build directories are ignored. Events are hints. The
+owner uses the normal incremental refresh path, including its full rebuild
+fallback, and still checks live inputs on each foreground lookup. After a
+watcher error check the project directly and restart if events stop arriving.
+
+Foreground requests take priority over queued jobs. The owner processes one
+background refresh at a time and waits between updates according to the last
+job duration. Busy resource slots cause deferral. Failures use bounded
+retries. A refresh already running cannot be preempted. Expired or evicted
+projects stay idle until a client requests them. This limits repeated loads
+under pressure. The scheduler does not run tests, change source or call models
+on its own. Existing runtime indexing policies still apply.
+
 ## Operation
 
 - The owner opens a graph on first use and retains up to two canonical

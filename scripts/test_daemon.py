@@ -87,6 +87,102 @@ class Daemon(unittest.TestCase):
         self.start()
         refused()
 
+    def core(self):
+        req = dict(jsonrpc="2.0", id=2, method="cgrx/core", params={})
+        out = sp.check_output([self.exe, "connect", self.sock],
+                              text=True, input=json.dumps(req)+"\n", timeout=15)
+        return json.loads(out)["result"]
+
+    def test_watch_without_foreground_lookup(self):
+        a = self.repo("a")
+        registry = self.root / "projects.json"
+        registry.write_text(json.dumps([str(a),str(a)+"/."]))
+        self.start("--registry",str(registry))
+        def wait(count):
+            end = time.monotonic()+12
+            while time.monotonic()<end:
+                state = self.core()
+                self.assertEqual(len(state["projects"]),1)
+                project = state["projects"][0]
+                if project["completed"]>=count:
+                    return project
+                time.sleep(.1)
+            self.fail(str(project))
+        start = wait(1)
+        for i in range(10):
+            (a/"main.rs").write_text(f"fn Edited{i}() {{}}")
+        changed = wait(2)
+        self.assertNotEqual(start["snapshot"],changed["snapshot"])
+        self.assertEqual(changed["failed"],0)
+        self.assertEqual(changed["completed"],2)
+        self.assertTrue(changed["resident"])
+        self.assertEqual(changed["watch_errors"],0)
+        self.assertEqual(self.request(a,"search_graph",query="Edited9")["result"]["structuredContent"]["matches"][0]["symbol"],"Edited9")
+        (a/"main.rs").unlink()
+        wait(3)
+        self.assertEqual(self.request(a,"search_graph",query="Edited9")["result"]["structuredContent"]["matches"],[])
+        (a/"main.rs").write_text("fn Immediate() {}")
+        self.assertTrue(self.request(a,"search_graph",query="Immediate")["result"]["structuredContent"]["matches"])
+
+    def test_isolated_watches(self):
+        a,b = self.repo("one"),self.repo("two")
+        registry = self.root / "projects.json"
+        registry.write_text(json.dumps([str(a),str(b)]))
+        self.start("--registry",str(registry))
+        def wait(count):
+            end=time.monotonic()+12
+            while time.monotonic()<end:
+                state=self.core()["projects"]
+                if all(p["completed"] for p in state) and state[1]["completed"]>=count:
+                    return state
+                time.sleep(.1)
+            self.fail(str(state))
+        first=wait(1)
+        (a/"target").mkdir()
+        (a/"target"/"ignored.rs").write_text("fn Generated() {}")
+        (b/"next.rs").write_text("fn Added() {}")
+        (b/"next.rs").replace(b/"main.rs")
+        updated=wait(2)
+        self.assertEqual(first[0]["completed"],updated[0]["completed"])
+        self.assertNotEqual(first[1]["snapshot"],updated[1]["snapshot"])
+        self.assertTrue(self.request(b,"search_graph",query="Added")["result"]["structuredContent"]["matches"])
+
+    def test_reject_bad_registry(self):
+        registry = self.root / "projects.json"
+        for invalid in [["relative"],[str(self.root)],["/missing"],{"paths":[]}]:
+            registry.write_text(json.dumps(invalid))
+            self.assertNotEqual(sp.run([self.exe,"daemon",self.sock,"--registry",str(registry)],timeout=5).returncode,0)
+        registry.write_text(json.dumps([str(self.repo("a")), str(self.repo("b"))]))
+        self.assertNotEqual(sp.run([self.exe,"daemon",self.sock,"--max-repos","1",
+                                   "--registry",str(registry)],timeout=5).returncode,0)
+        registry.write_text("[]" + " " * (1024*1024))
+        self.assertNotEqual(sp.run([self.exe,"daemon",self.sock,"--registry",str(registry)],timeout=5).returncode,0)
+
+    def test_budget_then_idle(self):
+        import fcntl
+        a = self.repo("a")
+        registry = self.root / "projects.json"
+        registry.write_text(json.dumps([str(a)]))
+        leases = Path(self.env["CGRX_RESOURCE_DIR"])
+        leases.mkdir()
+        def wait(predicate):
+            end = time.monotonic()+8
+            while time.monotonic()<end:
+                status = self.core()["projects"][0]
+                if predicate(status):
+                    return status
+                time.sleep(.1)
+            self.fail(str(status))
+        with (leases/"active-0.lock").open("w+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.start("--registry",str(registry),"--max-active-requests","1","--idle-seconds","1")
+            self.assertEqual(wait(lambda row:row["deferred"]>0)["completed"],0)
+        wait(lambda row:row["completed"]==1)
+        wait(lambda row:not row["resident"])
+        (a/"main.rs").write_text("fn Newer() {}")
+        self.assertFalse(wait(lambda row:row["events"]>0 and not row["pending"])["resident"])
+        self.assertTrue(self.request(a,"search_graph",query="Newer")["result"]["structuredContent"]["matches"])
+
     def test_idle_expiry_and_concurrent_clients(self):
         import concurrent.futures
         a = self.repo("a")

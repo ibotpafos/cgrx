@@ -68,6 +68,8 @@ jobs:
         run: |
           node scripts/mcp-contract/run.mjs target/release/cgrx
       - run: python3 scripts/smoke_mcp.py target/release/cgrx
+      - name: Shared daemon registry, watchers and background refresh
+        run: CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_daemon.py
       - name: Native MCP resource lifecycle and 24-session regression
         run: CGRX_TEST_BINARY=target/release/cgrx python3 -m unittest discover -s scripts -p test_mcp_resources.py
       - run: python3 scripts/smoke_scopes.py target/release/cgrx

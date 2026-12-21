@@ -9,6 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+mod core;
 
 fn private(path: &Path) -> io::Result<()> {
     unsafe extern "C" {
@@ -53,7 +54,13 @@ struct Request {
     reply: mpsc::SyncSender<String>,
 }
 
-fn handle(mut stream: UnixStream, client: u64, tx: mpsc::SyncSender<Request>) -> io::Result<()> {
+enum Event {
+    Frame(Request),
+    Wake,
+    Stopped,
+}
+
+fn handle(mut stream: UnixStream, client: u64, tx: mpsc::SyncSender<Event>) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let reader = BufReader::new(stream.try_clone()?);
     read_frames(reader, |frame| {
@@ -66,11 +73,11 @@ fn handle(mut stream: UnixStream, client: u64, tx: mpsc::SyncSender<Request>) ->
             Ok(line) => {
                 let (reply, rx) = mpsc::sync_channel(1);
                 if tx
-                    .send(Request {
+                    .send(Event::Frame(Request {
                         client,
                         line,
                         reply,
-                    })
+                    }))
                     .is_err()
                 {
                     return false;
@@ -103,9 +110,11 @@ fn bind(path: &Path) -> io::Result<(UnixListener, File)> {
 }
 
 pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
-    let mut router = configured(args, true)?;
+    let (registry, options) = core::arguments(args)?;
+    let mut router = configured(&options, true)?;
+    let (tx, rx) = mpsc::sync_channel::<Event>(8);
+    let mut core = core::Core::new(registry, &router, &tx)?;
     let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
-    let (tx, rx) = mpsc::sync_channel::<Request>(8);
     std::thread::spawn(move || {
         let slots = Arc::new(());
         for (id, stream) in (1..=u64::MAX).zip(listener.incoming()) {
@@ -122,24 +131,35 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
                 let _ = handle(stream, id, send);
             });
         }
+        let _ = tx.send(Event::Stopped);
     });
     println!("ready");
     io::stdout().flush().map_err(|e| e.to_string())?;
     loop {
         router.reap_idle();
-        let event = match idle_wait(&router) {
+        let wait = idle_wait(&router).into_iter().chain(core.wait()).min();
+        let event = match wait {
             Some(wait) => rx.recv_timeout(wait),
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         match event {
-            Ok(request) => {
+            Ok(Event::Wake) => continue,
+            Ok(Event::Frame(request)) => {
                 router.client = request.client;
-                let response = router.dispatch(&request.line);
+                let response = core
+                    .inspect(&request.line, &router)
+                    .unwrap_or_else(|| router.dispatch(&request.line));
                 router.complete_response();
                 let _ = request.reply.send(response);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => maintain(&mut router),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if idle_wait(&router).is_some_and(|t| t.is_zero()) {
+                    maintain(&mut router);
+                } else {
+                    core.run_one(&mut router);
+                }
+            }
+            Ok(Event::Stopped) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("daemon listener stopped".into());
             }
         }

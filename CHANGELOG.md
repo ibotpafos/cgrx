@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Opt in to a local project registry with `cgrx daemon SOCKET --registry FILE`.
+  CGRX warms registered graphs, coalesces file events and refreshes resident
+  worktrees during idle time. Requests still verify freshness. Without the
+  option, graphs continue to load on demand.
+
 - On Unix, `cgrx daemon` retains refreshed worktree graphs across MCP
   connections. Use `cgrx connect` or pass `--socket` to `cgrx ui --repo`
   to opt in. Connection handles and local bundle deltas remain separate.
