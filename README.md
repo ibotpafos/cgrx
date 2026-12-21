@@ -12,6 +12,8 @@ explicitly on each request. No embedding service, hosted index or API key.
 [Releases](https://github.com/ibotpafos/cgrx/releases) ·
 [Agent skill](docs/agent-usage.md) · [Local screenshot checks](docs/ui-observation.md) · [Contributing](CONTRIBUTING.md)
 
+For multiple local MCP clients, see [sharing warm graphs](docs/daemon.md).
+
 ## Features
 
 - Symbol and structural-pattern search, exact source definitions and bounded caller/callee traces.

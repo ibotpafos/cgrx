@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On Unix, `cgrx daemon` retains refreshed worktree graphs across MCP
+  connections. Use `cgrx connect` or pass `--socket` to `cgrx ui --repo`
+  to opt in. Connection handles and local bundle deltas remain separate.
+
 - Start `cgrx ui` with `--repo /absolute/root` to map sanitized DOM and React
   evidence to graph candidates with `ui_find_source`. The client supplies the
   selected element's identifiers. Existing screenshot-only sessions are unchanged.

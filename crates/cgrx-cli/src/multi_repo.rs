@@ -1,4 +1,7 @@
 //! One MCP namespace with explicit, isolated local-worktree routing.
+mod bundles;
+#[cfg(unix)]
+mod daemon;
 mod worker;
 use super::{managed_state_path, open_managed_runtime};
 use crate::mcp_backend::RuntimeMcpBackend;
@@ -9,6 +12,8 @@ use cgrx_mcp::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResponseProfile, SHARED_MEMORY_REPO, Server,
     Toolset, model_visible_schema_json, resolve_response_profile, resolve_toolset,
 };
+#[cfg(unix)]
+pub(super) use daemon::{connect, daemon};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -52,6 +57,7 @@ impl EntryBackend {
 }
 
 struct Entry {
+    client: u64,
     backend: EntryBackend,
     repo_id: String,
     incarnation: String,
@@ -60,6 +66,8 @@ struct Entry {
 }
 
 struct Router {
+    bundles: bundles::Bundles,
+    client: u64,
     transport: Server,
     entries: BTreeMap<PathBuf, Entry>,
     recall_reader: Option<(PathBuf, worker::Worker, Instant)>,
@@ -75,8 +83,17 @@ struct Router {
 }
 
 pub(super) fn serve(args: &[String]) -> Result<(), String> {
-    let mut max_repos = 1;
+    let mut router = configured(args, false)?;
+    serve_stdio(&mut router)
+}
+
+fn configured(args: &[String], shared: bool) -> Result<Router, String> {
+    let mut max_repos = if shared { 2 } else { 1 };
     let mut limits = Limits::default();
+    if shared {
+        limits.idle = Duration::from_secs(3600);
+        limits.memory_bytes = 2 * 1024 * 1024 * 1024;
+    }
     let mut response_profile_arg = None;
     let mut toolset_arg = None;
     let mut i = 0;
@@ -158,27 +175,45 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
     router.limits = limits;
     cgrx_store::configure_memory_model_worker(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    Ok(router)
+}
+
+fn idle_wait(router: &Router) -> Option<Duration> {
+    let mut timeout = router
+        .entries
+        .values()
+        .map(|entry| {
+            let idle = router.limits.idle.saturating_sub(entry.last_used.elapsed());
+            if let EntryBackend::Local(server) = &entry.backend {
+                idle.min(server.maintenance_wait().unwrap_or(idle))
+            } else {
+                idle
+            }
+        })
+        .min();
+    if let Some((_, _, last_used)) = &router.recall_reader {
+        let recall_timeout = router.limits.idle.saturating_sub(last_used.elapsed());
+        timeout = Some(timeout.map_or(recall_timeout, |current| current.min(recall_timeout)));
+    }
+    timeout
+}
+
+fn maintain(router: &mut Router) {
+    router.reap_idle();
+    for entry in router.entries.values_mut() {
+        if let EntryBackend::Local(server) = &mut entry.backend {
+            server.maintain();
+        }
+    }
+    router.reclaim_over_budget();
+}
+
+fn serve_stdio(router: &mut Router) -> Result<(), String> {
     let receive = read_stdio_frames();
     let mut stdout = io::stdout().lock();
     loop {
         router.reap_idle();
-        let mut timeout = router
-            .entries
-            .values()
-            .map(|entry| {
-                let idle = router.limits.idle.saturating_sub(entry.last_used.elapsed());
-                if let EntryBackend::Local(server) = &entry.backend {
-                    idle.min(server.maintenance_wait().unwrap_or(idle))
-                } else {
-                    idle
-                }
-            })
-            .min();
-        if let Some((_, _, last_used)) = &router.recall_reader {
-            let recall_timeout = router.limits.idle.saturating_sub(last_used.elapsed());
-            timeout = Some(timeout.map_or(recall_timeout, |current| current.min(recall_timeout)));
-        }
-        let line = match recv_stdio_frame(&receive, timeout) {
+        let line = match recv_stdio_frame(&receive, idle_wait(router)) {
             Ok(Ok(line)) => line,
             Ok(Err(error)) => {
                 // One junk frame must not kill the session: answer a parse
@@ -193,13 +228,7 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
                 continue;
             }
             Err(RecvTimeoutError::Timeout) => {
-                router.reap_idle();
-                for entry in router.entries.values_mut() {
-                    if let EntryBackend::Local(server) = &mut entry.backend {
-                        server.maintain();
-                    }
-                }
-                router.reclaim_over_budget();
+                maintain(router);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -222,37 +251,40 @@ pub(super) fn read_stdio_frames() -> mpsc::Receiver<Result<String, String>> {
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let stdin = io::stdin();
-        let mut input = stdin.lock();
-        loop {
-            let mut line = Vec::new();
-            let result = (&mut input)
-                .take(16 * 1024 * 1024 + 1)
-                .read_until(b'\n', &mut line);
-            let mut terminal = false;
-            let frame = match result {
-                Ok(0) => return,
-                Ok(_) if line.len() > 16 * 1024 * 1024 && !line.ends_with(b"\n") => {
-                    // The take() limit stopped mid-line: drain the remainder
-                    // so the next read resyncs at a frame boundary, then
-                    // report the oversize frame without ending the session.
-                    if input.skip_until(b'\n').is_err() {
-                        return;
-                    }
-                    Err("MCP frame exceeds 16MiB".to_owned())
-                }
-                Ok(_) if line.len() > 16 * 1024 * 1024 => Err("MCP frame exceeds 16MiB".to_owned()),
-                Ok(_) => String::from_utf8(line).map_err(|_| "MCP frame must be UTF-8".to_owned()),
-                Err(error) => {
-                    terminal = true;
-                    Err(error.to_string())
-                }
-            };
-            if send.send(frame).is_err() || terminal {
-                return;
-            }
-        }
+        read_frames(stdin.lock(), |frame| send.send(frame).is_ok());
     });
     receive
+}
+
+fn read_frames(mut input: impl BufRead, mut accept: impl FnMut(Result<String, String>) -> bool) {
+    loop {
+        let mut line = Vec::new();
+        let result = (&mut input)
+            .take(16 * 1024 * 1024 + 1)
+            .read_until(b'\n', &mut line);
+        let mut terminal = false;
+        let frame = match result {
+            Ok(0) => return,
+            Ok(_) if line.len() > 16 * 1024 * 1024 && !line.ends_with(b"\n") => {
+                // The take() limit stopped mid-line: drain the remainder
+                // so the next read resyncs at a frame boundary, then
+                // report the oversize frame without ending the session.
+                if input.skip_until(b'\n').is_err() {
+                    return;
+                }
+                Err("MCP frame exceeds 16MiB".to_owned())
+            }
+            Ok(_) if line.len() > 16 * 1024 * 1024 => Err("MCP frame exceeds 16MiB".to_owned()),
+            Ok(_) => String::from_utf8(line).map_err(|_| "MCP frame must be UTF-8".to_owned()),
+            Err(error) => {
+                terminal = true;
+                Err(error.to_string())
+            }
+        };
+        if !accept(frame) || terminal {
+            return;
+        }
+    }
 }
 
 pub(super) fn recv_stdio_frame(
@@ -268,6 +300,8 @@ pub(super) fn recv_stdio_frame(
 impl Router {
     fn new(max_repos: usize, response_profile: ResponseProfile, toolset: Toolset) -> Self {
         Self {
+            bundles: bundles::Bundles::configured(toolset),
+            client: 0,
             transport: Server::new(RepoSnapshot {
                 repo_revision: String::new(),
                 working_tree_digest: Hash32([0; 32]),
@@ -415,6 +449,7 @@ impl Router {
                 .filter(|tool| self.transport.allows_tool(tool["name"].as_str().unwrap()))
                 .cloned()
                 .collect();
+            schema.extend(self.bundles.schemas.iter().cloned());
             for tool in &mut schema {
                 if tool["inputSchema"]["properties"].get("repo").is_none() {
                     tool["inputSchema"]["properties"]["repo"] = json!({"type":"string","description":"Absolute local Git worktree root. Required on every call."});
@@ -444,7 +479,10 @@ impl Router {
         let id = request.id.clone().unwrap();
         // Reject invalid memory input without loading a graph, queuing behind
         // inference work, or starting any repository mutation.
-        let validation = if !is_public_tool(&name) || !self.transport.allows_tool(&name) {
+        let bundle = self.bundles.contains(&name);
+        let validation = if bundle {
+            self.bundles.validate(&name, &request.params["arguments"])
+        } else if !is_public_tool(&name) || !self.transport.allows_tool(&name) {
             Err(error("cgrx.tool_not_found", "unknown or disabled tool"))
         } else {
             cgrx_mcp::validate_memory_arguments(&name, &request.params["arguments"])
@@ -480,7 +518,9 @@ impl Router {
                     error
                 })
                 .and_then(|_| {
-                    if request.params["arguments"]["repo"] == SHARED_MEMORY_REPO {
+                    if bundle {
+                        self.bundle(request, &mut repo_id, &mut cache)
+                    } else if request.params["arguments"]["repo"] == SHARED_MEMORY_REPO {
                         serde_json::from_str(&self.transport.dispatch_line(line))
                             .map_err(|_| error("cgrx.internal", "invalid shared memory response"))
                     } else {
@@ -651,6 +691,7 @@ impl Router {
             self.entries.insert(
                 root.clone(),
                 Entry {
+                    client: self.client,
                     backend,
                     repo_id: identity,
                     incarnation: format!("{}-{}", self.nonce, self.clock),
@@ -662,6 +703,7 @@ impl Router {
             *cache = "hit";
         }
         let entry = self.entries.get_mut(&root).expect("entry loaded");
+        entry.client = self.client;
         entry.accessed = self.clock;
         if name == "expand" {
             let handle = args
@@ -794,8 +836,15 @@ fn refresh_payload_tokens(value: &mut Value) {
 }
 
 impl Entry {
+    fn session(&self) -> String {
+        if self.client == 0 {
+            self.incarnation.clone()
+        } else {
+            format!("{}-{}", self.incarnation, self.client)
+        }
+    }
     fn wrap_handle(&self, inner: &str) -> String {
-        format!("cgrxm1:{}", json!([self.repo_id, self.incarnation, inner]))
+        format!("cgrxm1:{}", json!([self.repo_id, self.session(), inner]))
     }
     fn unwrap_handle(&self, public: &str) -> Result<String, JsonRpcError> {
         let fail = || {
@@ -807,7 +856,7 @@ impl Entry {
         let envelope: [String; 3] =
             serde_json::from_str(public.strip_prefix("cgrxm1:").ok_or_else(fail)?)
                 .map_err(|_| fail())?;
-        if envelope[0] != self.repo_id || envelope[1] != self.incarnation {
+        if envelope[0] != self.repo_id || envelope[1] != self.session() {
             return Err(fail());
         }
         Ok(envelope[2].clone())
@@ -949,7 +998,10 @@ fn record_usage(
     });
     let event = json!({
         "event":"tool_call", "timestamp_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
-        "client":client,"session":session,"tool":if is_public_tool(name) {name} else {"unknown"},
+        "client":client,"session":session,"tool":if is_public_tool(name) || bundles::NAMES.contains(&name) {name} else {"unknown"},
+        "baseline_tokens":response["result"]["_meta"]["baseline_tokens"].as_u64(),
+        "returned_tokens":response["result"]["_meta"]["returned_tokens"].as_u64(),
+        "local_reads":response["result"]["_meta"]["local_reads"].as_u64(),
         "ok":ok,"latency_us":started.elapsed().as_micros(),"admission_us":admission_us,
         "partial":partial,"empty":empty,"analysis_cache_hit":data["analysis_cache_hit"].as_bool(),
         "request_bytes":request_bytes,"response_bytes":response_bytes,

@@ -95,9 +95,10 @@ def ui_verify(before: str, after: str) -> dict[str, Any]:
 @asynccontextmanager
 async def graph_session(_server):
     # Bind the checkout and executable at startup, never from browser data.
-    params = StdioServerParameters(command=os.environ["CGRX_UI_BINARY"],
-        args=["serve", "--multi-repo", "--toolset", "full", "--response-profile", "full",
-              "--max-repos", "1", "--memory-budget-mib", "928"])
+    args = (["connect", sys.argv[5]] if len(sys.argv) == 6 else
+            ["serve", "--multi-repo", "--toolset", "full", "--response-profile", "full",
+             "--max-repos", "1", "--memory-budget-mib", "928"])
+    params = StdioServerParameters(command=os.environ["CGRX_UI_BINARY"], args=args)
     async with stdio_client(params) as streams, ClientSession(*streams) as graph:
         await graph.initialize()
         yield graph
@@ -137,6 +138,14 @@ async def ui_find_source(ctx: Context, origin: str, component: str = "", marker:
     if reply.isError or not reply.structuredContent:
         raise ValueError("CGRX graph lookup failed")
     result = reply.structuredContent
+    if "matches" not in result:
+        rows = [dict(zip(result["cols"], row, strict=True)) for row in result["rows"]]
+        for row in rows:
+            if "path_id" in row:
+                row["path"] = result["paths"][row["path_id"]]
+            row["span"] = {"start": row["start"]}
+        result.update(matches=rows, truncated=result.get("more", False),
+                      coverage_gap_count=result.get("gaps"))
     matches = []
     for row in result["matches"]:
         file, symbol = row["path"], row["symbol"]
@@ -173,7 +182,9 @@ if __name__ == "__main__":
     if not root.is_absolute():
         sys.exit("Use an absolute snapshot directory")
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-    mapped = len(sys.argv) == 4 and sys.argv[2] == "--repo"
+    mapped = len(sys.argv) in (4, 6) and sys.argv[2] == "--repo"
+    if len(sys.argv) == 6 and (sys.argv[4] != "--socket" or not Path(sys.argv[5]).is_absolute()):
+        sys.exit("Expected --socket and an absolute Unix socket path")
     if mapped:
         repo = Path(sys.argv[3])
         if not repo.is_absolute() or not (repo / ".git").exists():

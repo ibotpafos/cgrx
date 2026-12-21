@@ -38,6 +38,18 @@ fn run(args: Vec<String>) -> Result<(), String> {
         );
     };
     match command {
+        "count-text" if args.len() == 1 => {
+            let tokenizer = Tokenizer::o200k_base().map_err(|error| error.to_string())?;
+            for line in std::io::stdin().lines() {
+                let raw = line.map_err(|e| e.to_string())?;
+                let text: String = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                println!("{}", tokenizer.count(&text));
+            }
+        }
+        #[cfg(unix)]
+        "daemon" if args.len() >= 2 => multi_repo::daemon(&args[1], &args[2..])?,
+        #[cfg(unix)]
+        "connect" if args.len() == 2 => multi_repo::connect(&args[1])?,
         "--version" | "-V" => {
             if args.len() != 1 {
                 return Err("version accepts no arguments".to_owned());
@@ -76,8 +88,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "skill" => skill::run(&args[1..])?,
         "usage-report" => usage_report(&args[1..])?,
         "ui" => {
-            if !matches!(args.len(), 3 | 5) || !Path::new(&args[1]).is_absolute() {
-                return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name | --repo /absolute/root]".into());
+            if !matches!(args.len(), 3 | 5 | 7) || !Path::new(&args[1]).is_absolute() {
+                return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name | --repo /absolute/root [--socket /absolute/socket]]".into());
             }
             let mut child = Command::new(&args[1]);
             child

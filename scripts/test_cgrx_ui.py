@@ -43,6 +43,28 @@ class UI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await find(origin="dom", marker="notice-box"))["status"], "candidate")
                 self.assertEqual((await find(origin="dom"))["status"], "unresolved")
 
+    async def test_shared_compact_graph(self):
+        from test_daemon import Daemon
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        fixture = Daemon()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        repo = fixture.repo("component")
+        (repo / "Notice.tsx").write_text("export function NoticeCard(){return null}")
+        fixture.env["CGRX_RESPONSE_PROFILE"] = "token-efficient"
+        fixture.start()
+        fixture.request(repo)
+        cmd = StdioServerParameters(command=fixture.exe, args=["ui",sys.executable,
+            str(fixture.root),"--repo",str(repo),"--socket",fixture.sock])
+        async with stdio_client(cmd) as streams, ClientSession(*streams) as client:
+            await client.initialize()
+            reply = await client.call_tool("ui_find_source",dict(component="NoticeCard",origin="react"))
+            self.assertFalse(reply.isError, str(reply.content)[:150])
+            self.assertEqual(reply.structuredContent["matches"][0]["path"],"Notice.tsx")
+        import json
+        self.assertEqual(json.loads((fixture.root/"usage").read_text().splitlines()[-1])["cache"],"hit")
+
     async def test_stdio(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client

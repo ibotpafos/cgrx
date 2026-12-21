@@ -63,7 +63,11 @@ no pixels. The full Freefall application is outside this setup.
 
 ## Find the source of a selected element
 
-Start the same local server with `--repo /absolute/git/root` after the frames
+To reuse [a shared graph](daemon.md), append `--socket /absolute/private/graph.sock`
+after `--repo /absolute/git/root`. This replaces the private graph process.
+Use a daemon with search enabled. Both compact and full replies are supported.
+
+Otherwise start the same local server with `--repo /absolute/git/root` after the frames
 directory. This enables `ui_find_source` for one trusted checkout and starts
 a graph process for the lifetime of the UI session. It retains one worktree
 with a soft post-request memory budget of 928 MiB. Initial indexing can be

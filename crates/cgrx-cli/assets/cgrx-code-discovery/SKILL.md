@@ -10,6 +10,42 @@ and repository rules take precedence over this workflow. Select CGRX only when
 graph relationships, impact analysis, or prior project context help the task.
 Routine commands and self-contained edits do not require CGRX or project memory.
 
+## Local bundles
+
+MCP first. Use native tools with the canonical repo when listed and authorized.
+Keep single reads direct. Inspect freshness, partial results and individual errors.
+
+- Start discovery with `search_bundle` (includes brief status). Auto selects
+  search for a symbol and adds task context for a phrase. Set mode to
+  `bundle` for broader context or `search` for a narrow lookup.
+- Group up to eight independent same-repo reads in `batch` with
+  `{"calls":[{"name":"get_outline","arguments":{"path":"src/main.rs"}}]}`.
+  Includes status and supports scoped `memory_recall`. Keep exact checkpoint
+  recovery separate. No writes, nested batches or repo overrides.
+- For repeated reads use `context_delta` with ranges such as
+  [{"path":"src/main.rs","start":1,"end":60}] (tracked source, 1-based,
+  inclusive). Keep the same ranges. Never echo file bodies into items.
+  After edits use `workspace_delta` with compact=true for status, numstat
+  and diff checks together. Use model_view=true for full digest tables.
+  Give either tool a unique chat/task scope for automatic snapshots.
+  Review complete responses. Use reset=true after compaction, handoff,
+  truncation or a missed response. Without scope, omit previous for full
+  results. Verify changed hunks, final diff and untracked files from source.
+  Auto search widens paginated hits and adds context for missing symbols.
+  Inspect remaining pages or gaps directly. Avoid duplicate status reads.
+- Run verbose tests locally via `cgrx-local check -- <command> [args...]`.
+  This also detects local CI jobs/checks JSON. Inspect retained logs for
+  failures or gaps. Keep the original exit code and required CI gates.
+  Use `test_summary`, `ci_summary` and `job_summary` on available sanitized
+  inputs. Keep one watcher. Never infer passing gates from incomplete data.
+- If MCP is unavailable, use authorized `cgrx-local OP` with JSON stdin
+  (`workspace_delta --model-view` for display, JSON for snapshots) or normal
+  tools. Respect denials. Use `cgrx-savings` for requested audits only.
+
+When using an explicitly configured daemon, keep each connection's handles
+and delta history separate. Reconnect with a new status and reset deltas.
+If a connection drops during a write, verify durable state before retrying.
+
 ## Bind every request
 
 Resolve the absolute canonical Git worktree root with
@@ -19,7 +55,8 @@ Never pass a subdirectory or another repository's root.
 For explicitly shared local memory, use `repo: "@shared"` on memory tools
 when their schema advertises it. This scope needs no Git root or `status`.
 
-Start with `status(repo, paths_or_scope=[relevant_path])`. Confirm the revision,
+Use the initial status from a bundle when it covers the scope. Otherwise
+start with `status(repo, paths_or_scope=[relevant_path])`. Confirm the revision,
 graph generation, freshness, changed paths, and coverage state. Repeat after
 switching repositories or after source changes when later evidence depends on
 the refreshed graph.
