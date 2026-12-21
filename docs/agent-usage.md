@@ -1,5 +1,66 @@
 # Agent skill
 
+## Predictive context and structural edits
+
+For multi-step work in a managed worktree, pass `intelligence: true` to
+`prepare_task_context`. The usual status and scope rules apply. Inspect
+`definitions`, `file_blake3`, callers, dependencies and test evidence.
+An exact lookup can populate up to twelve in-memory packets. A background
+worker prepares up to two likely next symbols from graph neighbors and
+nearby definitions, ranked with prior visits. Repeat the call with a predicted
+symbol as the task and the same scope. The `context_cache` field reports
+`miss`, `predicted` or `hit`. Prediction is best effort. Graph changes release
+the packet cache. The normal freshness check runs before cache access.
+
+Project Brain keeps up to 64 definition records under the graph state directory
+in `.cgrx/project-brain-v1.json`. These contain names, paths, scope and file
+hashes, test paths, related names and visit counts. No task text or source
+bodies are stored there. Keep this metadata private. The `brain.symbols`
+list is keyed by definition position. Changed file hashes, tests or links
+reset the matching record. Missing or busy storage leaves graph results
+available. `include_memory: false` disables the separate decision recall.
+Omit `intelligence` to avoid recording graph metadata. Small token budgets
+can omit the brain summary or predictions. Always inspect truncation.
+For these two opt-in requests, the token-efficient multi-repo profile keeps
+the canonical repository path, short revision and generation (`at`), working
+tree digest and per-file hashes. It omits empty optional lists. Use the
+full profile if you need the full revision and routing ID.
+
+To preview an edit, send a task and an `edits` array to `prepare_edit_bundle`.
+Use an exact current path, symbol and file digest from the definition.
+For example, to replace both occurrences of a local identifier in one function:
+
+~~~json
+{
+  "task": "Rename the local variable",
+  "edits": [{
+    "path": "src/cart.ts",
+    "symbol": "total",
+    "file_blake3": "<current 64-digit hex digest>",
+    "kind": "identifier",
+    "before": "subtotal",
+    "after": "itemTotal",
+    "count": 2
+  }]
+}
+~~~
+
+Up to 16 operations and 64 exact syntax nodes are allowed across files.
+Supported node names are `identifier`, `string`, `number` and `call_expression`
+where the file's grammar uses that name. Include delimiters for strings.
+The engine parses verified files, selects whole nodes inside unique definitions,
+checks overlap and expected counts, and parses the proposed result again.
+Stale inputs or an insufficient output budget reject the whole batch.
+The result includes before and after BLAKE3 hashes and descending, half-open
+UTF-8 byte ranges for each file. No source is written.
+
+Review the ranges, recheck the before hashes, apply authorized changes with
+the client's editor and verify the resulting hashes and tests. Syntax matching
+cannot establish binding identity, detect every shadowed variable, update
+callers automatically or prove type safety. Use language tooling for those checks.
+Run `CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_intelligence.py`
+to check the stdio workflow.
+
 When planning an edit, start with `prepare_change_plan`. For a known target
 use `prepare_edit_bundle`. In task context, `reference_hints` are bounded
 identifier matches in scoped indexed source, including possible comments and

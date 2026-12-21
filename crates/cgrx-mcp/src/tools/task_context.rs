@@ -16,6 +16,8 @@ pub(super) struct Arguments {
     paths: Vec<String>,
     budget: Option<u32>,
     include_memory: Option<bool>,
+    intelligence: Option<bool>,
+    edits: Option<Value>,
 }
 
 fn invalid(message: impl Into<String>) -> JsonRpcError {
@@ -69,6 +71,8 @@ impl Server {
                 paths: vec![],
                 budget: args.budget,
                 include_memory: args.include_memory,
+                intelligence: None,
+                edits: None,
             },
             name,
         )
@@ -113,6 +117,19 @@ impl Server {
             .backend
             .as_mut()
             .ok_or_else(|| invalid("repository graph required"))?;
+        if args.intelligence.is_some() && name != "prepare_task_context" {
+            return Err(invalid("intelligence requires prepare_task_context"));
+        }
+        if let Some(ops) = args.edits {
+            if name != "prepare_edit_bundle" {
+                return Err(invalid("edits require prepare_edit_bundle"));
+            }
+            let mut value = backend
+                .structural_preview(ops, &scope)
+                .map_err(backend_error)?;
+            bound_task_context(&mut value, args.budget)?;
+            return Ok(value);
+        }
         let enabled = args.include_memory.unwrap_or(true);
         let store = self.memory.as_ref().filter(|_| enabled);
         let (graph, memory) = std::thread::scope(|s| {
@@ -125,6 +142,9 @@ impl Server {
                 "prepare_fix" => backend.prepare_fix(task, &scope),
                 "find_implementation_examples" => backend.implementation_examples(task, &scope),
                 "prepare_change_plan" => backend.prepare_change_plan(task, &scope),
+                "prepare_task_context" if args.intelligence == Some(true) => {
+                    backend.intelligent_context(task, &scope)
+                }
                 "prepare_task_context" => backend.prepare_task_context(task, &scope),
                 _ => backend.edit_evidence(task, &scope, diagnose),
             };
@@ -168,7 +188,18 @@ pub fn bound_task_context(value: &mut Value, requested: Option<u32>) -> Result<(
     if fits(value) {
         return Ok(());
     }
+    if value.get("replacements").is_some() {
+        return Err(invalid("complete edit batch exceeds budget"));
+    }
     value["truncated"] = json!(true);
+    for key in ["brain", "predictions"] {
+        if let Some(obj) = value.as_object_mut()
+            && obj.remove(key).is_some()
+            && fits(value)
+        {
+            return Ok(());
+        }
+    }
     if let Some(obj) = value.as_object_mut()
         && obj.remove("reference_hints").is_some()
         && fits(value)

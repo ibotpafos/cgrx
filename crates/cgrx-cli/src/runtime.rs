@@ -15,6 +15,7 @@ mod index_helpers;
 mod javascript_resolution;
 mod memory_snapshot;
 pub use memory_snapshot::MemorySnapshotReader;
+mod intelligence;
 mod observations;
 mod orient_helpers;
 mod papr;
@@ -519,6 +520,7 @@ struct RuntimeGraph {
     // The first overlay rebuild drops persisted and compiler-only proofs.
     native_overlay: bool,
     task_terms: std::sync::OnceLock<task_terms::TaskIndex>,
+    intelligence: std::sync::OnceLock<Arc<intelligence::Cache>>,
     functions: task_vectors::Functions,
 }
 
@@ -528,6 +530,7 @@ impl RuntimeGraph {
             graph,
             native_overlay: false,
             task_terms: Default::default(),
+            intelligence: Default::default(),
             functions: Default::default(),
         }
     }
@@ -545,6 +548,7 @@ impl std::ops::DerefMut for RuntimeGraph {
     fn deref_mut(&mut self) -> &mut StoredIndex {
         // Postings use document positions and cannot survive even a reorder.
         self.task_terms.take();
+        self.intelligence.take();
         self.functions.invalidate();
         Arc::make_mut(&mut self.graph)
     }

@@ -1,4 +1,5 @@
 //! Bounded, read-only structural discovery with the same parsers as the index.
+mod preview;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

@@ -772,6 +772,29 @@ impl Router {
                 .as_u64()
                 .and_then(|b| u32::try_from(b).ok());
             cgrx_mcp::bound_task_context(packet, budget)?;
+            if self.response_profile == ResponseProfile::TokenEfficient
+                && (packet.get("context_cache").is_some() || packet.get("replacements").is_some())
+            {
+                // Keep the worktree digest even for a short revision tag. The same
+                // graph generation can serve several different uncommitted edits.
+                let revision = packet["snapshot"]["repo_revision"]
+                    .as_str()
+                    .unwrap_or_default();
+                let tag = format!(
+                    "{}@{}",
+                    revision.chars().take(12).collect::<String>(),
+                    packet["snapshot"]["graph_generation"]
+                );
+                packet["at"] = json!(tag);
+                packet["working_tree_digest"] = packet["snapshot"]["working_tree_digest"].take();
+                if let Some(fields) = packet.as_object_mut() {
+                    fields.remove("snapshot");
+                    fields.remove("repo_id");
+                    fields.retain(|name, v| {
+                        name == "definitions" || !v.as_array().is_some_and(Vec::is_empty)
+                    });
+                }
+            }
             let text = packet.to_string();
             if let Some(item) = result["content"]
                 .as_array_mut()

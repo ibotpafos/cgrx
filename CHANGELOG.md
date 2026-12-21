@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Opt in to predictive context and worktree-local relationship history with
+  `prepare_task_context(intelligence=true)`. Preview bounded, hash-checked
+  AST replacements through `prepare_edit_bundle(edits=[...])`. Requests
+  without these fields retain their existing behavior. No migration needed.
+
 - Registered worktrees process requests independently. The daemon now waits
   for demand before rebuilding the code similarity index after edits and
   delays background updates under load. Existing registry files still work.

@@ -148,6 +148,26 @@ pub trait ToolBackend: Send + Sync {
             "repository graph required",
         ))
     }
+    fn intelligent_context(
+        &mut self,
+        _task: &str,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "managed graph required",
+        ))
+    }
+    fn structural_preview(
+        &mut self,
+        _ops: Value,
+        _scope: &cgrx_core::Scope,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(
+            "cgrx.context_unavailable",
+            "managed graph required",
+        ))
+    }
     fn prepare_task_context(
         &mut self,
         _task: &str,
