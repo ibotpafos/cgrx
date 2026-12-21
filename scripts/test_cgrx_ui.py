@@ -8,6 +8,41 @@ from pathlib import Path
 
 @unittest.skipUnless(os.getenv("CGRX_UI_TEST"), "requires optional Freefall environment")
 class UI(unittest.IsolatedAsyncioTestCase):
+    async def test_source(self):
+        import subprocess
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True)
+            git("init", "-q")
+            for name in ("left.tsx", "right.tsx"):
+                (root / name).write_text('export function NoticeCard(){return <aside className="notice-box"/>}')
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test")
+            cmd = StdioServerParameters(command=os.environ["CGRX_TEST_BINARY"],
+                args=["ui", sys.executable, folder, "--repo", str(root)])
+            async with stdio_client(cmd) as streams, ClientSession(*streams) as client:
+                await client.initialize()
+                async def find(**args):
+                    r = await client.call_tool("ui_find_source", args)
+                    self.assertFalse(r.isError, str(r.content)[:180])
+                    return r.structuredContent
+                query = dict(component="NoticeCard", origin="react")
+                self.assertEqual((await find(**query))["status"], "ambiguous")
+                self.assertEqual((await find(**query, path="right.tsx"))["matches"][0]["path"], "right.tsx")
+                self.assertEqual((await find(**query, path="missing.tsx"))["status"], "unresolved")
+                self.assertTrue((await client.call_tool("ui_find_source", dict(query, path="../outside.tsx"))).isError)
+                (root / "left.tsx").write_text("export function Changed(){return null}")
+                one = await find(**query)
+                self.assertEqual(one["status"], "candidate")
+                self.assertEqual(one["matches"][0]["line"], 1)
+                self.assertEqual(one["matches"][0]["path"], "right.tsx")
+                self.assertEqual((await find(origin="dom", marker="notice-box"))["status"], "candidate")
+                self.assertEqual((await find(origin="dom"))["status"], "unresolved")
+
     async def test_stdio(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client

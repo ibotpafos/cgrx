@@ -6,11 +6,14 @@ import os
 import re
 import stat
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from freefall_observation import freefall_gate, freefall_observe
-from mcp.server.fastmcp import FastMCP
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp import FastMCP, Context
 from PIL import Image, ImageChops
 
 MAX_BYTES = 16 << 20
@@ -89,6 +92,74 @@ def ui_verify(before: str, after: str) -> dict[str, Any]:
     return dict(passed=not diff["changed"], **diff)
 
 
+@asynccontextmanager
+async def graph_session(_server):
+    # Bind the checkout and executable at startup, never from browser data.
+    params = StdioServerParameters(command=os.environ["CGRX_UI_BINARY"],
+        args=["serve", "--multi-repo", "--toolset", "full", "--response-profile", "full",
+              "--max-repos", "1", "--memory-budget-mib", "928"])
+    async with stdio_client(params) as streams, ClientSession(*streams) as graph:
+        await graph.initialize()
+        yield graph
+
+
+def source_line(relative, offset, name):
+    """Best-effort line for a graph-owned byte offset. Never follow links outside."""
+    file = (repo / relative).resolve()
+    if not file.is_relative_to(repo) or not 0 <= offset <= 4_000_000:
+        return None
+    try:
+        with file.open("rb") as stream:
+            data = stream.read(offset + len(name.encode()))
+    except OSError:
+        return None
+    if data[offset:] == name.encode():
+        return 1 + data.count(b"\n", 0, offset)
+    return None
+
+
+async def ui_find_source(ctx: Context, origin: str, component: str = "", marker: str = "",
+                         path: str = "") -> dict[str, Any]:
+    """Locate graph candidates from ui_element.js. Optional path is an exact repo-relative filter."""
+    if origin not in ("dom", "react") or (component and marker):
+        raise ValueError("Expected DOM or React evidence")
+    if component and not re.fullmatch(r"[A-Z][A-Za-z0-9_$]{1,95}", component):
+        raise ValueError("Invalid component")
+    if marker and (origin != "dom" or not re.fullmatch("[a-z][a-z-]{2,62}", marker)):
+        raise ValueError("Invalid DOM marker")
+    if path and (len(path) > 512 or Path(path).is_absolute() or ".." in Path(path).parts):
+        raise ValueError("Invalid path filter")
+    if not component and not marker:
+        return dict(status="unresolved", matches=[], reason="no_identifiers")
+    graph = ctx.request_context.lifespan_context
+    reply = await graph.call_tool("search_graph", dict(repo=str(repo), query=component or marker,
+                                  limit=50, include_body=bool(marker)))
+    if reply.isError or not reply.structuredContent:
+        raise ValueError("CGRX graph lookup failed")
+    result = reply.structuredContent
+    matches = []
+    for row in result["matches"]:
+        file, symbol = row["path"], row["symbol"]
+        if path and file != path:
+            continue
+        if component and symbol.split("::")[-1].split(".")[-1] != component:
+            continue
+        if not file.endswith((".tsx", ".jsx", ".ts", ".js", ".mjs")):
+            continue
+        if marker and row["matched_by"] != "body":
+            continue
+        offset = row["span"]["start"]
+        matches.append(dict(path=file, symbol=symbol, start=offset,
+                            line=source_line(file, offset, symbol), symbol_ref=row.get("symbol_ref")))
+        if len(matches) > 5:
+            break
+    more = result["page"]["has_more"] or result["truncated"] or len(matches) > 5
+    status = "ambiguous" if len(matches) > 1 else "candidate" if matches else "unresolved"
+    return dict(status="partial" if more else status, evidence=origin if component else "body",
+                matches=matches[:5], truncated=more, snapshot=result["page"]["snapshot_id"],
+                coverage_gaps=result.get("coverage_gap_count"))
+
+
 class Snapshot:
     async def call(self, operation):
         if operation != "observe":
@@ -102,10 +173,18 @@ if __name__ == "__main__":
     if not root.is_absolute():
         sys.exit("Use an absolute snapshot directory")
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-    server = FastMCP("cgrx-ui", log_level="ERROR")
+    mapped = len(sys.argv) == 4 and sys.argv[2] == "--repo"
+    if mapped:
+        repo = Path(sys.argv[3])
+        if not repo.is_absolute() or not (repo / ".git").exists():
+            sys.exit("Use an absolute Git worktree root")
+        repo = repo.resolve(strict=True)
+    server = FastMCP("cgrx-ui", log_level="ERROR", lifespan=graph_session if mapped else None)
     if len(sys.argv) == 4 and sys.argv[2] == "--freefall-frame":
         freefall_observe.register(server, Snapshot())
-    elif len(sys.argv) == 2:
+    elif len(sys.argv) == 2 or mapped:
+        if mapped:
+            server.tool()(ui_find_source)
         for tool in (ui_observe, ui_delta, ui_compare, ui_verify):
             server.tool()(tool)
     else:

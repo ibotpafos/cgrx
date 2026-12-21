@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Start `cgrx ui` with `--repo /absolute/root` to map sanitized DOM and React
+  evidence to graph candidates with `ui_find_source`. The client supplies the
+  selected element's identifiers. Existing screenshot-only sessions are unchanged.
+
 - Add an optional local `cgrx ui` stdio server for screenshot metadata,
   changes and baseline checks. Stage the pinned Freefall observation subset in
   an isolated environment before use. Existing MCP registrations are unchanged.

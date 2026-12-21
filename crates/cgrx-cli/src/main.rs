@@ -77,7 +77,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "usage-report" => usage_report(&args[1..])?,
         "ui" => {
             if !matches!(args.len(), 3 | 5) || !Path::new(&args[1]).is_absolute() {
-                return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name]".into());
+                return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name | --repo /absolute/root]".into());
             }
             let mut child = Command::new(&args[1]);
             child
@@ -88,7 +88,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     include_str!("../../../scripts/cgrx_ui.py"),
                 ])
                 .args(&args[2..])
-                .env_clear();
+                .env_clear()
+                .env(
+                    "CGRX_UI_BINARY",
+                    env::current_exe().map_err(|e| e.to_string())?,
+                );
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;

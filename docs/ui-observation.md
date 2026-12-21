@@ -60,3 +60,39 @@ For a separate compatibility test, append `--freefall-frame current.png`.
 This mode exposes only `freefall_observe` and sends a JPEG of the specified
 file to the client. Keep it local and use synthetic data. Default mode sends
 no pixels. The full Freefall application is outside this setup.
+
+## Find the source of a selected element
+
+Start the same local server with `--repo /absolute/git/root` after the frames
+directory. This enables `ui_find_source` for one trusted checkout and starts
+a graph process for the lifetime of the UI session. It retains one worktree
+with a soft post-request memory budget of 928 MiB. Initial indexing can be
+slow. The graph may update its managed index. Raw JPEG mode is separate.
+
+Use the collector from a trusted local Playwright test. In this example
+`client` is the MCP client connected to that UI process.
+
+~~~js
+const collect = require("./scripts/ui_element.js");
+const evidence = await page.getByRole("button", { name: "Save" }).evaluate(collect);
+const reply = await client.callTool({ name: "ui_find_source", arguments: evidence });
+if (reply.isError) throw new Error("Graph lookup failed");
+console.log(reply.structuredContent);
+~~~
+
+The collector checks up to 12 DOM ancestors. It prefers a local
+`data-cgrx-component` name or a named React owner and can fall back to a
+static `data-testid` or `data-slot` marker. Use only non-sensitive identifiers.
+It omits text, inputs, props and HTML. React fiber keys are private and names
+can disappear in production builds. Wrapper components can be closer to the
+element than the code that rendered them. A screenshot alone carries no DOM.
+
+Check the source before editing. A `candidate` is a match in the refreshed
+graph, not proof of runtime identity. Marker searches are lexical body hints.
+The response includes up to five candidates, byte offsets and one-based lines
+when the symbol at the offset matches the current file. Missing lines are
+unknown. For `ambiguous` results, inspect the imports and rerun with an
+independently verified repo-relative `path`. It filters only the first 50
+graph hits. Treat `partial` as incomplete and `unresolved` as insufficient
+evidence. Do not select a file by position. Test the collector with
+`node --test scripts/test_ui_element.cjs`.
