@@ -596,7 +596,7 @@ impl Server {
             "latency_us": latency_us,
             "response_bytes": response_bytes,
         });
-        let _ = writeln!(file, "{event}");
+        let _ = file.write_all(format!("{event}\n").as_bytes());
     }
 
     fn record_usage(
@@ -646,7 +646,7 @@ impl Server {
             "repo_revision":repo_revision,
             "graph_generation":graph_generation
         });
-        let _ = writeln!(file, "{event}");
+        let _ = file.write_all(format!("{event}\n").as_bytes());
     }
 
     fn dispatch(&mut self, request: JsonRpcRequest) -> Option<JsonRpcResponse> {

@@ -1,12 +1,12 @@
-//! One graph owner, bounded socket readers, sequential MCP dispatch.
-use super::{configured, idle_wait, maintain, read_frames};
+//! One process, ordered dispatch within each registered worktree.
+use super::{Router, configured, idle_wait, maintain, read_frames};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 mod core;
@@ -60,7 +60,71 @@ enum Event {
     Stopped,
 }
 
-fn handle(mut stream: UnixStream, client: u64, tx: mpsc::SyncSender<Event>) -> io::Result<()> {
+struct Routes {
+    projects: Vec<(Option<PathBuf>, mpsc::SyncSender<Event>)>,
+    handshake: std::sync::Mutex<Router>,
+}
+impl Routes {
+    fn call(&self, client: u64, line: String) -> Option<String> {
+        let ask = |index: usize, line: String| {
+            let (reply, rx) = mpsc::sync_channel(1);
+            self.projects[index]
+                .1
+                .send(Event::Frame(Request {
+                    client,
+                    line,
+                    reply,
+                }))
+                .ok()?;
+            rx.recv().ok()
+        };
+        let Ok(request) = serde_json::from_str::<cgrx_mcp::JsonRpcRequest>(&line) else {
+            return ask(0, line);
+        };
+        // A new stdio client must not wait for an unrelated repository to
+        // finish loading before it can discover the server's tools.
+        if matches!(
+            request.method.as_str(),
+            "ping" | "initialize" | "tools/list" | "notifications/initialized"
+        ) {
+            return Some(self.handshake.lock().ok()?.dispatch(&line));
+        }
+        if self.projects.len() == 1 {
+            return ask(0, line);
+        }
+        if request.method == "cgrx/core" && request.jsonrpc == "2.0" && request.id.is_some() {
+            let mut merged =
+                serde_json::from_str::<serde_json::Value>(&ask(0, line.clone())?).ok()?;
+            for index in 1..self.projects.len() {
+                let mut part =
+                    serde_json::from_str::<serde_json::Value>(&ask(index, line.clone())?).ok()?;
+                let result = &mut merged["result"];
+                result["projects"]
+                    .as_array_mut()?
+                    .append(part["result"]["projects"].as_array_mut()?);
+                result["reclaimed"] =
+                    json!(result["reclaimed"].as_u64()? + part["result"]["reclaimed"].as_u64()?);
+            }
+            return Some(merged.to_string());
+        }
+        let index = request
+            .params
+            .pointer("/arguments/repo")
+            .and_then(|r| r.as_str())
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| {
+                self.projects
+                    .iter()
+                    .position(|(root, _)| root.as_ref() == Some(&p))
+            })
+            .unwrap_or(0);
+        ask(index, line)
+    }
+}
+
+fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let reader = BufReader::new(stream.try_clone()?);
     read_frames(reader, |frame| {
@@ -71,18 +135,7 @@ fn handle(mut stream: UnixStream, client: u64, tx: mpsc::SyncSender<Event>) -> i
             }
             Ok(line) if line.trim().is_empty() => return true,
             Ok(line) => {
-                let (reply, rx) = mpsc::sync_channel(1);
-                if tx
-                    .send(Event::Frame(Request {
-                        client,
-                        line,
-                        reply,
-                    }))
-                    .is_err()
-                {
-                    return false;
-                }
-                let Ok(answer) = rx.recv() else {
+                let Some(answer) = routes.call(client, line) else {
                     return false;
                 };
                 answer
@@ -111,10 +164,38 @@ fn bind(path: &Path) -> io::Result<(UnixListener, File)> {
 
 pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     let (registry, options) = core::arguments(args)?;
-    let mut router = configured(&options, true)?;
-    let (tx, rx) = mpsc::sync_channel::<Event>(8);
-    let mut core = core::Core::new(registry, &router, &tx)?;
+    let template = configured(&options, true)?;
+    let roots = core::Core::roots(registry, &template)?;
+    let mut projects = Vec::new();
+    let mut owners = Vec::new();
+    for i in 0..roots.len().max(1) {
+        let root = roots.get(i).cloned();
+        let capacity = if i == 0 {
+            template.max_repos - roots.len().saturating_sub(1)
+        } else {
+            1
+        };
+        let mut router = Router::new(capacity, template.response_profile, template.toolset);
+        router.limits = template.limits;
+        router.registered = root.is_some();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let core = core::Core::new(root.clone(), tx.clone())?;
+        projects.push((root, tx));
+        owners.push((router, core, rx));
+    }
     let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
+    let routes = Arc::new(Routes {
+        projects,
+        handshake: std::sync::Mutex::new(template),
+    });
+    for (router, core, rx) in owners.drain(1..) {
+        std::thread::Builder::new()
+            .name("cgrx-project".into())
+            .spawn(move || {
+                let _ = run(router, core, rx);
+            })
+            .map_err(|e| e.to_string())?;
+    }
     std::thread::spawn(move || {
         let slots = Arc::new(());
         for (id, stream) in (1..=u64::MAX).zip(listener.incoming()) {
@@ -125,16 +206,23 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
                 continue;
             }
             let slot = slots.clone();
-            let send = tx.clone();
+            let send = routes.clone();
             std::thread::spawn(move || {
                 let _guard = slot;
                 let _ = handle(stream, id, send);
             });
         }
-        let _ = tx.send(Event::Stopped);
+        for (_, tx) in &routes.projects {
+            let _ = tx.send(Event::Stopped);
+        }
     });
     println!("ready");
     io::stdout().flush().map_err(|e| e.to_string())?;
+    let (router, core, rx) = owners.pop().unwrap();
+    run(router, core, rx)
+}
+
+fn run(mut router: Router, mut core: core::Core, rx: mpsc::Receiver<Event>) -> Result<(), String> {
     loop {
         router.reap_idle();
         let wait = idle_wait(&router).into_iter().chain(core.wait()).min();

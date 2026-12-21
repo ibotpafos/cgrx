@@ -11,6 +11,76 @@ use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(2);
+// Reserve admission for interactive work. Never wait here with a graph locked.
+static BACKGROUND: Mutex<()> = Mutex::new(());
+
+fn load_per_cpu() -> Option<f64> {
+    unsafe extern "C" {
+        fn getloadavg(values: *mut f64, count: i32) -> i32;
+    }
+    let mut value = 0.0;
+    // SAFETY: the OS writes at most one double into the supplied buffer.
+    let count = unsafe { getloadavg(&mut value, 1) };
+    let cpus = std::thread::available_parallelism().ok()?.get();
+    (count == 1 && value.is_finite() && value >= 0.0).then_some(value / cpus as f64)
+}
+
+#[cfg(target_os = "macos")]
+fn low_memory() -> bool {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            old: *mut i32,
+            len: *mut usize,
+            new: *const u8,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut level = 0;
+    let mut size = std::mem::size_of::<i32>();
+    // SAFETY: read-only query into an integer buffer with its exact size.
+    let rc = unsafe {
+        sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            &mut level,
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    rc == 0 && level > 1
+}
+
+#[cfg(target_os = "linux")]
+fn low_memory() -> bool {
+    let Ok(data) = std::fs::read_to_string("/proc/meminfo") else {
+        return false;
+    };
+    let kb = |key: &str| {
+        data.lines()
+            .find_map(|s| s.strip_prefix(key))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    matches!((kb("MemAvailable:"),kb("MemTotal:")),(Some(free),Some(total)) if free<total/10)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn low_memory() -> bool {
+    false
+}
+
+fn policy(load: Option<f64>, memory: bool) -> (&'static str, Duration) {
+    if memory {
+        ("memory", Duration::from_millis(1200))
+    } else if load.is_some_and(|n| n >= 1.0) {
+        ("cpu", Duration::from_millis(450))
+    } else {
+        ("normal", QUIET)
+    }
+}
 
 pub(super) fn arguments(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
     let mut options = args.to_vec();
@@ -42,6 +112,9 @@ struct Project {
     completed: u64,
     failed: u64,
     deferred: u64,
+    load: Option<f64>,
+    pressure: &'static str,
+    throttled: u64,
     elapsed_ms: u128,
     snapshot: Value,
     retries: u32,
@@ -106,6 +179,9 @@ impl Project {
             completed: 0,
             failed: 0,
             deferred: 0,
+            load: None,
+            pressure: "normal",
+            throttled: 0,
             elapsed_ms: 0,
             snapshot: Value::Null,
             retries: 0,
@@ -127,6 +203,19 @@ impl Project {
             if s.due.is_none_or(|t| t.max(self.allowed) > now) {
                 return;
             }
+            self.load = load_per_cpu();
+            let near_limit = router
+                .footprint()
+                .is_some_and(|n| n >= router.limits.memory_bytes / 10 * 9);
+            let (pressure, delay) = policy(self.load, near_limit || low_memory());
+            self.pressure = pressure;
+            if let Some(first) = s.first
+                && now < first + delay
+            {
+                self.allowed = first + delay;
+                self.throttled += 1;
+                return;
+            }
             s.first = None;
             s.due = None;
         }
@@ -135,6 +224,12 @@ impl Project {
             self.deferred += 1;
             return;
         }
+        let Ok(_background) = BACKGROUND.try_lock() else {
+            self.deferred += 1;
+            self.allowed = now + QUIET;
+            self.signal.lock().unwrap().due = Some(self.allowed);
+            return;
+        };
         let limits = resources::Limits {
             wait: Duration::ZERO,
             ..router.limits
@@ -194,13 +289,12 @@ impl Project {
 
 pub(super) struct Core(Vec<Project>);
 impl Core {
-    pub(super) fn new(
+    pub(super) fn roots(
         registry: Option<PathBuf>,
         router: &Router,
-        tx: &mpsc::SyncSender<Event>,
-    ) -> Result<Self, String> {
+    ) -> Result<Vec<PathBuf>, String> {
         let Some(file) = registry else {
-            return Ok(Self(Vec::new()));
+            return Ok(Vec::new());
         };
         if !router.transport.allows_tool("status") {
             return Err("watching requires status".into());
@@ -211,22 +305,30 @@ impl Core {
         }
         let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
         let roots: Vec<PathBuf> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let mut projects: Vec<Project> = Vec::new();
+        let mut projects = Vec::new();
         for path in roots {
             if !path.is_absolute() {
                 return Err("project paths must be absolute".into());
             }
             let root = path.canonicalize().map_err(|e| e.to_string())?;
-            if projects.iter().any(|p| p.root == root) {
+            if projects.contains(&root) {
                 continue;
             }
             if projects.len() >= router.max_repos {
                 return Err("registry exceeds --max-repos".into());
             }
             validate_root(&root).map_err(|_| "expected a Git worktree root")?;
-            projects.push(Project::new(root, tx.clone())?);
+            projects.push(root);
         }
-        Ok(Self(projects))
+        Ok(projects)
+    }
+    pub(super) fn new(root: Option<PathBuf>, tx: mpsc::SyncSender<Event>) -> Result<Self, String> {
+        Ok(Self(
+            root.map(|r| Project::new(r, tx))
+                .transpose()?
+                .into_iter()
+                .collect(),
+        ))
     }
     pub(super) fn wait(&self) -> Option<Duration> {
         self.0
@@ -266,6 +368,7 @@ impl Core {
             rows.push(json!({
                 "root":project.root, "mode":mode, "resident":entry.is_some(),
                 "pending":signal.due.is_some(), "events":signal.events, "watch_errors":signal.errors,
+                "pressure":project.pressure, "load_per_cpu":project.load,"throttled":project.throttled,
                 "completed":project.completed, "failed":project.failed, "deferred":project.deferred,
                 "elapsed_ms":project.elapsed_ms, "snapshot":project.snapshot
             }));
@@ -276,4 +379,18 @@ impl Core {
             .to_string(),
         )
     }
+}
+
+#[test]
+fn pressure_is_bounded_and_memory_has_priority() {
+    assert_eq!(policy(None, false), ("normal", QUIET));
+    assert_eq!(policy(Some(0.9), false), ("normal", QUIET));
+    assert_eq!(
+        policy(Some(1.0), false),
+        ("cpu", Duration::from_millis(450))
+    );
+    assert_eq!(
+        policy(Some(2.0), true),
+        ("memory", Duration::from_millis(1200))
+    );
 }

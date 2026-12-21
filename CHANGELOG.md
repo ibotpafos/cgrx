@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Registered worktrees process requests independently. The daemon now waits
+  for demand before rebuilding the code similarity index after edits and
+  delays background updates under load. Existing registry files still work.
+  The first similarity query after a change can take longer.
+
 - Opt in to a local project registry with `cgrx daemon SOCKET --registry FILE`.
   CGRX warms registered graphs, coalesces file events and refreshes resident
   worktrees during idle time. Requests still verify freshness. Without the

@@ -160,6 +160,7 @@ struct SimilarityBackgroundShared {
 }
 
 pub(super) struct SimilarityBackground {
+    pub(super) on_demand: bool,
     shared: Arc<SimilarityBackgroundShared>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -167,6 +168,7 @@ pub(super) struct SimilarityBackground {
 impl SimilarityBackground {
     pub(super) fn ready(snapshot: RepoSnapshot, index: SimilarityIndex) -> Self {
         Self {
+            on_demand: false,
             worker: Mutex::new(None),
             shared: Arc::new(SimilarityBackgroundShared {
                 epoch: AtomicU64::new(0),
@@ -215,6 +217,9 @@ impl SimilarityBackground {
             SimilarityIndex::default().status_json(false)
         };
         status["background"] = true.into();
+        if self.on_demand {
+            status["on_demand"] = true.into();
+        }
         status["building"] = (current && state.building).into();
         status["spawn_failed"] = (current && state.spawn_failed).into();
         status
@@ -1150,6 +1155,21 @@ fn scan_candidates_direct<'a>(
 }
 
 impl Runtime {
+    pub fn defer_similarity(&mut self) {
+        self.similarity_background.on_demand = true;
+    }
+
+    fn request_similarity(&self) {
+        if self.similarity_background.on_demand {
+            let state = self.similarity_background.read_state();
+            if state.snapshot == *self.snapshot() && (state.index.is_some() || state.building) {
+                return;
+            }
+            drop(state);
+            self.schedule_similarity_index_rebuild();
+        }
+    }
+
     pub fn cancel_pending_similarity(&mut self) {
         self.similarity_background.cancel_pending();
     }
@@ -1172,6 +1192,7 @@ impl Runtime {
         scope: &Scope,
         limit: usize,
     ) -> Value {
+        self.request_similarity();
         let Some(index) = self.similarity_background.ready_index(self.snapshot()) else {
             return self.direct_similarity_lookup(root, scope, limit);
         };
@@ -1454,6 +1475,9 @@ impl Runtime {
                 .entry(arc.source)
                 .or_default()
                 .insert((arc.kind, arc.target));
+        }
+        if max_documents == 0 && max_pairs == 0 {
+            self.request_similarity();
         }
         let background_index = (max_documents == 0 && max_pairs == 0)
             .then(|| self.similarity_background.ready_index(self.snapshot()))

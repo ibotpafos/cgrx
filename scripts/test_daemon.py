@@ -115,6 +115,8 @@ class Daemon(unittest.TestCase):
         self.assertNotEqual(start["snapshot"],changed["snapshot"])
         self.assertEqual(changed["failed"],0)
         self.assertEqual(changed["completed"],2)
+        self.assertIn(changed["pressure"], ["normal", "cpu", "memory"])
+        self.assertIn("load_per_cpu",changed)
         self.assertTrue(changed["resident"])
         self.assertEqual(changed["watch_errors"],0)
         self.assertEqual(self.request(a,"search_graph",query="Edited9")["result"]["structuredContent"]["matches"][0]["symbol"],"Edited9")
@@ -123,6 +125,91 @@ class Daemon(unittest.TestCase):
         self.assertEqual(self.request(a,"search_graph",query="Edited9")["result"]["structuredContent"]["matches"],[])
         (a/"main.rs").write_text("fn Immediate() {}")
         self.assertTrue(self.request(a,"search_graph",query="Immediate")["result"]["structuredContent"]["matches"])
+
+    def test_registered_graphs_are_independent(self):
+        import shutil
+        import concurrent.futures
+        a,b = self.repo("a"), self.repo("b")
+        file = self.root / "projects.json"
+        file.write_text(json.dumps([str(a),str(b)]))
+        wrapper = self.root / "slow-git"
+        wrapper.write_text("""#!/bin/sh
+if [ "$PWD" = "$SLOW_ROOT" ] && [ -f "$PAUSE" ]; then
+    touch "$ENTERED"
+    i=0
+    while test -f "$PAUSE" && test "$i" -lt 100; do sleep .05; i=$((i+1)); done
+fi
+exec "$REAL_GIT" "$@"
+""")
+        wrapper.chmod(0o700)
+        pause = self.root/"pause"
+        entered = self.root/"entered"
+        self.env.update(CGRX_GIT=str(wrapper), REAL_GIT=shutil.which("git"),
+                        SLOW_ROOT=str(a), PAUSE=str(pause), ENTERED=str(entered))
+        self.start("--registry",str(file))
+        deadline=time.monotonic()+15
+        while not all(p["completed"] for p in self.core()["projects"]):
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+        pause.touch()
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            slow=pool.submit(self.request,a)
+            try:
+                while not entered.exists():
+                    self.assertLess(time.monotonic(),deadline)
+                    time.sleep(.02)
+                handshake = json.dumps(dict(jsonrpc="2.0",id=4,method="tools/list"))+"\n"
+                tools = sp.check_output([self.exe,"connect",self.sock],input=handshake,text=True,timeout=2)
+                self.assertIn("tools",json.loads(tools)["result"])
+                self.assertIn("result",pool.submit(self.request,b).result(timeout=2))
+                self.assertFalse(slow.done())
+            finally:
+                pause.unlink()
+            self.assertIn("result",slow.result(timeout=5))
+        (b/"main.rs").write_text("fn Fresh() {}")
+        status=self.request(b)["result"]["structuredContent"]
+        self.assertTrue(status["similarity_index"]["on_demand"])
+        self.assertFalse(status["similarity_index"]["building"])
+        self.assertFalse(status["similarity_index"]["ready"])
+        result=self.request(b,"suggest_refactors",scope="main.rs",language="rust")
+        self.assertIn("result",result)
+        deadline=time.monotonic()+5
+        while not self.request(b)["result"]["structuredContent"]["similarity_index"]["ready"]:
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+
+    def test_parallel_usage_rows(self):
+        import concurrent.futures
+        a,b = self.repo("a"), self.repo("b")
+        registry=self.root/"projects.json"
+        registry.write_text(json.dumps([str(a),str(b)]))
+        self.start("--registry",str(registry))
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            for result in pool.map(self.request,[a,b]*16):
+                self.assertIn("result",result)
+        rows=(self.root/"usage").read_text().splitlines()
+        self.assertEqual(len(rows),32)
+        self.assertTrue(all(json.loads(row)["ok"] for row in rows))
+
+    def test_memory_pressure_delays_but_does_not_skip_foreground(self):
+        a = self.repo("a")
+        registry=self.root/"projects.json"
+        registry.write_text(json.dumps([str(a)]))
+        self.start("--registry",str(registry),"--memory-budget-mib","1")
+        end=time.monotonic()+12
+        while not self.core()["projects"][0]["completed"]:
+            self.assertLess(time.monotonic(),end)
+            time.sleep(.05)
+        (a/"main.rs").write_text("fn UnderPressure() {}")
+        while True:
+            p=self.core()["projects"][0]
+            if p["throttled"]:
+                break
+            self.assertLess(time.monotonic(),end)
+            time.sleep(.05)
+        self.assertEqual(p["pressure"],"memory")
+        r=self.request(a,"search_graph",query="UnderPressure")
+        self.assertEqual(r["result"]["structuredContent"]["matches"][0]["symbol"],"UnderPressure")
 
     def test_isolated_watches(self):
         a,b = self.repo("one"),self.repo("two")

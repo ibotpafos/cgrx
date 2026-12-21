@@ -907,6 +907,7 @@ impl Runtime {
 
     /// Replace the managed base after a successful strict refresh, keeping readers attached.
     pub fn install_refreshed(&mut self, mut next: Self) {
+        next.similarity_background.on_demand = self.similarity_background.on_demand;
         self.stored.functions.invalidate();
         next.stored.functions = std::mem::take(&mut self.stored.functions);
         next.publication = self.publication.clone();
@@ -1334,7 +1335,9 @@ impl Runtime {
         }
         // Quality producers use their own bounded pair scan; do not duplicate the
         // interactive runtime's larger similarity background job on every poll.
-        if self.quality_cancel.is_none() {
+        if self.similarity_background.on_demand {
+            self.cancel_pending_similarity();
+        } else if self.quality_cancel.is_none() {
             self.schedule_similarity_index_rebuild();
         }
         self.publication.publish(&self.stored);

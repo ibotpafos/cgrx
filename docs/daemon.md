@@ -47,7 +47,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cgrx/core","params":{}}' | cgrx
 The daemon reports the last background snapshot, elapsed milliseconds, queued
 work, event counts, completed refreshes, failures, deferrals and watcher errors.
 Check `resident` and `completed` together. An evicted project keeps historical
-counters. In a compact profile, the revision tag alone cannot prove freshness.
+counters. With multiple registered worktrees, the registry report gathers
+each owner's state in turn and may wait for a busy worktree. The report is
+not atomic across projects. In a compact profile, the revision tag alone cannot prove freshness.
 Verify changes through normal lookups. A resident graph is reported active
 for the first minute after loading or client activity, then warm until eviction.
 
@@ -58,13 +60,30 @@ owner uses the normal incremental refresh path, including its full rebuild
 fallback, and still checks live inputs on each foreground lookup. After a
 watcher error check the project directly and restart if events stop arriving.
 
-Foreground requests take priority over queued jobs. The owner processes one
-background refresh at a time and waits between updates according to the last
+Foreground requests take priority over queued jobs. One background refresh
+at a time runs across all registered worktrees. Each worktree waits between updates according to the last
 job duration. Busy resource slots cause deferral. Failures use bounded
 retries. A refresh already running cannot be preempted. Expired or evicted
 projects stay idle until a client requests them. This limits repeated loads
 under pressure. The scheduler does not run tests, change source or call models
 on its own. Existing runtime indexing policies still apply.
+
+### Adaptive scheduling
+
+The registry report shows the most recently sampled `load_per_cpu`, the
+selected `pressure` level and a cumulative `throttled` count. Load is the
+one-minute OS load average divided by available logical CPUs, not CPU usage
+in percent. At a ratio of one or more the minimum delay from the start of
+a burst increases to 450 ms. At 90% of the process budget, under a macOS
+memory warning or with less than 10% available Linux memory, it increases
+to 1200 ms. Memory takes precedence. Unavailable signals are ignored.
+Foreground freshness checks still run during the delay.
+
+For registry owners the optional similarity index is rebuilt on demand after
+edits. Similarity and unrestricted refactor queries trigger the build and
+can scan directly until the new index is ready. A previously built index
+is used only for the matching snapshot. Ordinary graph refreshes, the
+standalone server and explicit quality checks retain their normal guarantees.
 
 ## Operation
 
@@ -74,7 +93,13 @@ on its own. Existing runtime indexing policies still apply.
   Index updates, normal freshness checks and pressure eviction still apply.
   After eviction the next call pays cold loading cost again.
 - Up to 16 connections can stay open. Each can have one request in progress.
-  The owner serializes graph access. A slow operation can delay other clients.
+  Use separate connections for parallel work. Each registered worktree has
+  one queue and one owner thread inside the daemon. A slow operation can
+  delay requests for that worktree. Other projects can proceed subject
+  to shared admission and memory limits. Protocol discovery is independent.
+  Unregistered paths use the first queue, which also owns any extra cache
+  slots. With no spare slots, an unregistered path can evict the graph in
+  that queue. Status retention counters refer to the serving queue.
   Disconnecting does not cancel an already submitted operation.
 - Pass absolute worktree roots on project calls. Verify `status.server.pid`
   is the owner's PID across clients. Check refreshed definitions after edits.

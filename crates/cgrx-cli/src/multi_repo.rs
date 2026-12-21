@@ -66,6 +66,7 @@ struct Entry {
 }
 
 struct Router {
+    registered: bool,
     bundles: bundles::Bundles,
     client: u64,
     transport: Server,
@@ -300,6 +301,7 @@ pub(super) fn recv_stdio_frame(
 impl Router {
     fn new(max_repos: usize, response_profile: ResponseProfile, toolset: Toolset) -> Self {
         Self {
+            registered: false,
             bundles: bundles::Bundles::configured(toolset),
             client: 0,
             transport: Server::new(RepoSnapshot {
@@ -647,35 +649,40 @@ impl Router {
             }
             self.recall_reader = None;
             *cache = "miss";
-            let backend =
-                if self.max_repos == 1 && worker::preferred(&state, self.limits.memory_bytes) {
-                    worker::Worker::start(&root, &state, self.toolset, self.response_profile)
-                        .map(EntryBackend::Worker)
-                } else {
-                    open_managed_runtime(&root, &state).map(|runtime| {
-                        let mut server = Server::with_backend(RuntimeMcpBackend::managed(
-                            runtime,
-                            root.clone(),
-                            state,
-                        ))
-                        .with_response_profile(self.response_profile)
-                        .with_toolset(self.toolset);
-                        server.attach_memory_store(&root);
-                        EntryBackend::Local(Box::new(server))
-                    })
-                }
-                .map_err(|detail| {
-                    if detail.starts_with("store_busy:") {
-                        return error(
-                            "cgrx.store_busy",
-                            "another process is publishing this index; retry after it finishes",
-                        );
+            let backend = if !self.registered
+                && self.max_repos == 1
+                && worker::preferred(&state, self.limits.memory_bytes)
+            {
+                worker::Worker::start(&root, &state, self.toolset, self.response_profile)
+                    .map(EntryBackend::Worker)
+            } else {
+                open_managed_runtime(&root, &state).map(|mut runtime| {
+                    if self.registered {
+                        runtime.defer_similarity();
                     }
-                    error(
-                        "cgrx.repository_unavailable",
-                        "repository indexing failed; check Git HEAD and source readability",
-                    )
-                })?;
+                    let mut server = Server::with_backend(RuntimeMcpBackend::managed(
+                        runtime,
+                        root.clone(),
+                        state,
+                    ))
+                    .with_response_profile(self.response_profile)
+                    .with_toolset(self.toolset);
+                    server.attach_memory_store(&root);
+                    EntryBackend::Local(Box::new(server))
+                })
+            }
+            .map_err(|detail| {
+                if detail.starts_with("store_busy:") {
+                    return error(
+                        "cgrx.store_busy",
+                        "another process is publishing this index; retry after it finishes",
+                    );
+                }
+                error(
+                    "cgrx.repository_unavailable",
+                    "repository indexing failed; check Git HEAD and source readability",
+                )
+            })?;
             if self.entries.len() >= self.max_repos {
                 let oldest = self
                     .entries
@@ -1008,5 +1015,12 @@ fn record_usage(
         "repo_revision":snapshot["repo_revision"].as_str().unwrap_or(""),"graph_generation":snapshot["graph_generation"].as_u64().unwrap_or(0),
         "repo_id":repo_id,"cache":cache,"error_code":response["error"]["data"]["code"].as_str()
     });
-    let _ = writeln!(file, "{event}");
+    // Serialize before appending. Formatting a JSON Value directly can issue
+    // many writes, which interleave when two worktree owners finish together.
+    let line = format!("{event}\n");
+    static LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = file.write_all(line.as_bytes());
 }
