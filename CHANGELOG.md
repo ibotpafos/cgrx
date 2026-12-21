@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.31
+
+- Send up to eight targets to `verify_change` in one worktree. A warm
+  verifier can reuse passing checks and retry surviving mutations. Use
+  `scripts/verify_session.py` to retain a private Core in a sandbox.
+
+- Add `verify_change` to the optional quality tools. Preview edge cases,
+  run independent checks and bounded risk-based mutations concurrently,
+  and reuse successful checks in a warm server with `cache_revision`.
+
+- Add optional `find_edge_cases`, `verify_patch_independently` and
+  `mutation_check` tools. Configure independent tests separately from
+  the ordinary quality suite and enable execution explicitly per request.
+
+- Index enabled Codex skills per worktree, rank skills and sections with
+  local E5, and include relevant rule text in prepared context. Opt into
+  global rules with a reviewed manifest and `--repo @global`.
+- Multi-repository MCP clients can request repeat-read deltas with
+  `_meta["cgrx/delta"]`. Existing callers continue to receive full results.
+
+- Add read-only project rule routes through `cgrx rules startup` and
+  `cgrx rules read`. Keep unlisted instructions verbatim and reject stale
+  source digests.
+
+- Load selected Markdown sections or a heading outline from local skills. Keep
+  full-file version checks and share identical section selections in a batch.
+
+- Group skill catalog search and instruction loading in one `skill resolve`
+  call. Reuse shared instructions and return close matches for explicit selection.
+
+- Add an opt-in local skill catalog with scoped search and version-checked
+  Markdown loading. Set up a trusted JSON manifest to use `cgrx skill search`
+  and `cgrx skill load`.
+
+- Parse generic TypeScript tagged templates such as Prisma's typed raw queries.
+  Keep exact imported call sites inside inline arrow callbacks under their
+  named lexical owner.
+
+- Resolve cross-file TypeScript calls to the implementation of an overloaded
+  function. CGRX rebuilds existing graph indexes on first use after upgrading.
+
 - Add an optional local Code Mode bridge for bounded JavaScript, typed MCP
   discovery and reusable workflows. Configure a separate client entry to opt
   in. Existing daemon and MCP settings are unchanged.
