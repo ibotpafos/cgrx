@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Opt in to three full multi-repository tools with `CGRX_QUALITY_TOOLS=1`.
+  Check explicit criteria, compare proposed AST edits against a control
+  and verify a repair candidate. Execution needs trusted per-file checks
+  and an explicit request. No patch is applied automatically.
+
 - Opt in to predictive context and worktree-local relationship history with
   `prepare_task_context(intelligence=true)`. Preview bounded, hash-checked
   AST replacements through `prepare_edit_bundle(edits=[...])`. Requests

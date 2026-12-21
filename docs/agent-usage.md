@@ -1,5 +1,59 @@
 # Agent skill
 
+## Check intent and proposed repairs
+
+Set `CGRX_QUALITY_TOOLS=1` on a full multi-repo server or daemon, restart
+it and allow the desired tools in the client. Provide an absolute Git
+worktree `repo`, exact relative `path` and indexed `symbol`. Ambiguous,
+partial or stale target definitions are rejected. The default is preview.
+
+- `verify_intent` checks up to 16 literal `required` and `forbidden` strings
+  in the definition. The boolean criteria list follows required then
+  forbidden order. `matched` means the textual checks passed. Comments can
+  also match. `verified` also requires the configured check to pass.
+  Translate the task into explicit assertions and tests first.
+- `predict_breakage` takes one `change` with `kind`, `before`, `after` and
+  `count` as in structural edits. Review graph consumers, unverified references,
+  potential tests and coverage flags. An empty list cannot establish safety.
+  With execution enabled, a passing control followed by a failing candidate
+  reports `regression`. A failing control reports `baseline_failed`.
+  `checks_passed` covers only the configured checks.
+- `self_healing` tests an optional AST `change`. If omitted, it proposes
+  restoring a single changed line in the selected definition from HEAD.
+  Other changes in that file can prevent the automatic proposal. Require
+  `verified_candidate` for evidence of a failing control and a passing fix.
+  Inspect whether the fix preserves intended behavior before applying it.
+  A revert may undo a desired change. The client must recheck the file
+  digest and apply a reviewed patch separately. Byte ranges are half-open.
+
+For example, to check a proposed replacement before editing:
+
+~~~json
+{"repo":"/work/app","path":"src/cart.ts","symbol":"total",
+ "change":{"kind":"number","before":"20","after":"21","count":1},"run":true}
+~~~
+
+### Trusted checks
+
+Set `CGRX_QUALITY_CHECKS` to a JSON object keyed by canonical root and
+target file. Each check lists its complete input set and a fixed argument
+vector starting with an absolute executable. For example:
+
+~~~json
+{"/work/app":{"src/cart.ts":{"files":["src/cart.ts","tests/cart.test.mjs"],
+ "argv":["/usr/local/bin/node","--test","tests/cart.test.mjs"],"timeout_seconds":30}}}
+~~~
+
+Only `run:true` executes a check. Stage up to 32 regular UTF-8 files of at
+most 2 MiB each, including the target. Each run uses a new private temporary
+directory, cleared environment and a 1–120 second timeout per command.
+The test runner must run on these copied files and exit nonzero on failures.
+Timeout or input drift cannot verify a repair. Command output is withheld.
+This isolates file copies, not OS permissions. Trusted programs and project
+tests still run with the server user's filesystem and network access. Enable
+only for trusted projects and clients. Never supply secrets or rely on this
+as a sandbox for untrusted code.
+
 ## Predictive context and structural edits
 
 For multi-step work in a managed worktree, pass `intelligence: true` to

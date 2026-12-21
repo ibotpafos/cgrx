@@ -1,5 +1,6 @@
 //! MCP adapter over the local runtime.
 mod validation;
+pub(crate) use validation::isolated_check;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;

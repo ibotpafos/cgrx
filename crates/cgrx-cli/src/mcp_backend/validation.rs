@@ -341,9 +341,29 @@ pub(super) fn validate(
 }
 
 fn execute(cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Value> {
+    execute_check(cwd, argv, timeout, false)
+}
+
+pub(crate) fn isolated_check(cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Value> {
+    execute_check(cwd, argv, timeout, true)
+}
+
+fn execute_check(
+    cwd: &Path,
+    argv: &[String],
+    timeout: Duration,
+    isolated: bool,
+) -> io::Result<Value> {
     let start = Instant::now();
     let mut log = tempfile::tempfile()?;
     let mut command = Command::new(&argv[0]);
+    if isolated {
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", cwd)
+            .env("TMPDIR", cwd);
+    }
     command
         .current_dir(cwd)
         .args(&argv[1..])
@@ -360,6 +380,9 @@ fn execute(cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Value> 
     let mut child = command.spawn()?;
     let (status, code) = loop {
         if let Some(exit) = child.try_wait()? {
+            if isolated && exit.code().is_none() {
+                break ("interrupted", None);
+            }
             break (
                 if exit.success() { "passed" } else { "failed" },
                 exit.code(),
@@ -382,7 +405,7 @@ fn execute(cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Value> 
     };
     let mut result =
         json!({"status":status,"exit_code":code,"elapsed_ms":start.elapsed().as_millis()});
-    if status != "passed" {
+    if status != "passed" && !isolated {
         log.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
         log.take(16384).read_to_end(&mut bytes)?;

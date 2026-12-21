@@ -1,4 +1,5 @@
 //! One MCP namespace with explicit, isolated local-worktree routing.
+mod assurance;
 mod bundles;
 #[cfg(unix)]
 mod daemon;
@@ -452,6 +453,9 @@ impl Router {
                 .cloned()
                 .collect();
             schema.extend(self.bundles.schemas.iter().cloned());
+            if assurance::enabled(self.toolset) {
+                schema.extend(assurance::schemas());
+            }
             for tool in &mut schema {
                 if tool["inputSchema"]["properties"].get("repo").is_none() {
                     tool["inputSchema"]["properties"]["repo"] = json!({"type":"string","description":"Absolute local Git worktree root. Required on every call."});
@@ -482,7 +486,10 @@ impl Router {
         // Reject invalid memory input without loading a graph, queuing behind
         // inference work, or starting any repository mutation.
         let bundle = self.bundles.contains(&name);
-        let validation = if bundle {
+        let quality = assurance::enabled(self.toolset) && assurance::NAMES.contains(&name.as_str());
+        let validation = if quality {
+            assurance::validate(&name, &request.params["arguments"])
+        } else if bundle {
             self.bundles.validate(&name, &request.params["arguments"])
         } else if !is_public_tool(&name) || !self.transport.allows_tool(&name) {
             Err(error("cgrx.tool_not_found", "unknown or disabled tool"))
@@ -520,7 +527,9 @@ impl Router {
                     error
                 })
                 .and_then(|_| {
-                    if bundle {
+                    if quality {
+                        self.assess(request, &mut repo_id, &mut cache)
+                    } else if bundle {
                         self.bundle(request, &mut repo_id, &mut cache)
                     } else if request.params["arguments"]["repo"] == SHARED_MEMORY_REPO {
                         serde_json::from_str(&self.transport.dispatch_line(line))
@@ -1028,7 +1037,7 @@ fn record_usage(
     });
     let event = json!({
         "event":"tool_call", "timestamp_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
-        "client":client,"session":session,"tool":if is_public_tool(name) || bundles::NAMES.contains(&name) {name} else {"unknown"},
+        "client":client,"session":session,"tool":if is_public_tool(name) || bundles::NAMES.contains(&name) || assurance::NAMES.contains(&name) {name} else {"unknown"},
         "baseline_tokens":response["result"]["_meta"]["baseline_tokens"].as_u64(),
         "returned_tokens":response["result"]["_meta"]["returned_tokens"].as_u64(),
         "local_reads":response["result"]["_meta"]["local_reads"].as_u64(),
