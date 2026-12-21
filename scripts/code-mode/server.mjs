@@ -18,15 +18,35 @@ import { API } from './api.mjs'
 
 process.umask(0o077)
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'))
-if (!isAbsolute(config.repo) || !isAbsolute(config.binary) || !isAbsolute(config.store))
+const multi = 'repos' in config
+const roots = multi ? config.repos : [config.repo]
+if (
+  !Array.isArray(roots) ||
+  !roots.length ||
+  roots.length > 32 ||
+  !roots.every(isAbsolute) ||
+  !isAbsolute(config.binary) ||
+  !isAbsolute(config.store)
+)
   throw Error('Use absolute paths')
-config.repo = realpathSync(config.repo)
+if (
+  multi &&
+  ('repo' in config ||
+    config.effects?.length ||
+    Object.keys(config.external ?? {}).length ||
+    config.reads.some((name) => ['memory_recall', 'validate_change', 'run_task'].includes(name)))
+)
+  throw Error('Multi-root mode only supports CGRX reads')
+if (!multi) config.repo = realpathSync(config.repo)
 const digest = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex')
 const dir = join(config.store, digest(config))
-mkdirSync(dir, { recursive: true, mode: 0o700 })
-const info = lstatSync(dir)
-if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
-  throw Error('Private store required')
+function privateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const info = lstatSync(dir)
+  if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
+    throw Error('Private store required')
+}
+privateDir(dir)
 const approval = (hash) => join(dir, hash + '.once')
 if (process.argv[3] === '--approve') {
   const hash = process.argv[4]
@@ -57,7 +77,7 @@ function tool(name, description, properties, required = []) {
     inputSchema: { type: 'object', properties, required, additionalProperties: false },
   }
 }
-function workflow(name) {
+function workflow(name, dir) {
   if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(name)) throw Error('invalid_workflow')
   return join(dir, name + '.js')
 }
@@ -96,6 +116,14 @@ async function serve() {
       },
     ),
   ]
+  if (multi)
+    for (const item of tools) {
+      item.inputSchema.properties.repo = {
+        type: 'string',
+        description: 'Exact registered absolute worktree root',
+      }
+      item.inputSchema.required.push('repo')
+    }
   const counter = spawn(config.binary, ['count-text'], { stdio: ['pipe', 'pipe', 'ignore'], env: {} })
   counter.stdin.on('error', () => counter.kill())
   const lines = createInterface({ input: counter.stdout })[Symbol.asyncIterator]()
@@ -107,8 +135,9 @@ async function serve() {
   }
   let worker,
     busy = false
-  const pages = new Map()
-  const seen = new Set()
+  const sessions = new Map()
+  // Dispatch is serialized by the busy guard below.
+  let pages, seen
   function retain(text) {
     const handle = randomUUID()
     pages.set(handle, text)
@@ -141,7 +170,7 @@ async function serve() {
     throw Error('budget_too_small')
   }
 
-  function run(code, input, signal) {
+  function run(code, input, signal, repo) {
     if (!worker?.connected) {
       const file = join(import.meta.dirname, 'worker.mjs')
       worker = fork(file, [], {
@@ -151,6 +180,7 @@ async function serve() {
         execArgv: [
           '--permission',
           '--allow-fs-read=' + file,
+          '--allow-fs-read=' + join(import.meta.dirname, 'emscripten-module.wasm'),
           '--allow-fs-read=' + join(import.meta.dirname, 'node_modules'),
           '--max-old-space-size=96',
         ],
@@ -214,7 +244,7 @@ async function serve() {
           for (const req of message.requests) {
             if (done) return
             calls++
-            const data = await api.call(req, authorize, stop)
+            const data = await api.call(req, authorize, stop, repo)
             if (done) return
             total += Buffer.byteLength(raw(data))
             if (total > 2 * 1024 * 1024) throw Error('intermediate_limit')
@@ -258,10 +288,17 @@ async function serve() {
     })
   }
   async function dispatch(name, a, signal) {
+    const repo = multi ? a.repo : config.repo
+    if (!multi && 'repo' in a) throw Error('invalid_repo')
+    if (multi && (!roots.includes(repo) || realpathSync(repo) !== repo)) throw Error('invalid_repo')
+    const folder = multi ? join(dir, digest(repo)) : dir
+    if (multi) privateDir(folder)
+    if (!sessions.has(repo)) sessions.set(repo, { pages: new Map(), seen: new Set() })
+    ;({ pages, seen } = sessions.get(repo))
     if (name === 'search') {
       if (typeof a.query !== 'string' || a.query.length > 256) throw Error('invalid_query')
       const matches = api.search(a.query)
-      const workflows = readdirSync(dir)
+      const workflows = readdirSync(folder)
         .filter((n) => n.endsWith('.js') && n.includes(a.query))
         .map((n) => n.slice(0, -3))
       return page(
@@ -289,7 +326,7 @@ async function serve() {
     }
     let code = a.code
     if ('workflow' in a) {
-      const f = workflow(a.workflow)
+      const f = workflow(a.workflow, folder)
       const stat = lstatSync(f)
       if (!stat.isFile() || stat.size > 16384) throw Error('invalid_workflow')
       code = readFileSync(f, 'utf8')
@@ -301,8 +338,9 @@ async function serve() {
       Buffer.byteLength(raw(a.input ?? null)) > 32768
     )
       throw Error('invalid_program')
-    const save = 'saveAs' in a ? workflow(a.saveAs) : null
-    if (save && (!a.code || readdirSync(dir).includes(a.saveAs + '.js'))) throw Error('workflow_exists')
+    const save = 'saveAs' in a ? workflow(a.saveAs, folder) : null
+    if (save && (!a.code || readdirSync(folder).includes(a.saveAs + '.js')))
+      throw Error('workflow_exists')
     let input = a.input ?? null,
       inherited = false
     if ('from' in a) {
@@ -313,7 +351,7 @@ async function serve() {
       inherited = prior.partial
     }
     if ('keep' in a && typeof a.keep !== 'boolean') throw Error('invalid_keep')
-    const response = await run(code, input, signal)
+    const response = await run(code, input, signal, repo)
     response.partial ||= inherited
     if (!response.error && !response.effects && a.code && !save) {
       const hash = digest(code)

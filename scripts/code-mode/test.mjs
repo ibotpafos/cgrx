@@ -11,6 +11,42 @@ const bin = resolve(process.env.CGRX_TEST_BINARY || '../../target/release/cgrx')
 const node = process.execPath
 const server = resolve('server.mjs')
 
+test('multi-root bridge isolates roots, results and workflows', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cm-multi-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const repos = ['alpha', 'beta'].map((name) => {
+    const root = join(dir, name)
+    mkdirSync(root)
+    const git = (...args) => execFileSync('git', args, { cwd: root })
+    git('init', '-q')
+    writeFileSync(join(root, 'file.ts'), 'export function ' + name + '(){return 1}')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
+    return root
+  })
+  const cfg = join(dir, 'config.json')
+  writeFileSync(
+    cfg,
+    JSON.stringify({ repos, binary: bin, store: join(dir, 'state'), reads: ['search_graph'] }),
+  )
+  const c = new Client({ name: 'test', version: '1' })
+  await c.connect(new StdioClientTransport({ command: node, args: [server, cfg] }))
+  t.after(() => c.close())
+  async function run(args) {
+    return JSON.parse((await c.callTool({ name: 'execute', arguments: args })).content[0].text)
+  }
+  const code = 'return (await api.cgrx.search_graph({query:input})).matches[0].symbol'
+  assert.ok((await run({ code })).error)
+  assert.ok((await run({ code, repo: dir })).error)
+  const a = await run({ code, input: 'alpha', repo: repos[0], keep: true, saveAs: 'lookup' })
+  assert.ok(a.handle)
+  assert.equal((await run({ code, input: 'beta', repo: repos[1] })).result, 'beta')
+  assert.ok((await run({ repo: repos[1], workflow: 'lookup', input: 'beta' })).error)
+  assert.ok((await run({ repo: repos[1], handle: a.handle })).error)
+  assert.ok((await run({ repo: repos[1], from: a.handle, code: 'return input' })).error)
+  assert.equal((await run({ repo: repos[0], from: a.handle, code: 'return input' })).result, 'alpha')
+})
+
 test('Code Mode stdio, discovery, isolation, limits, workflow and approval', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cm-test-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

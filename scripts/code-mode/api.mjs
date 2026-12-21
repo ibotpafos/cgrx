@@ -78,7 +78,7 @@ export class API {
       [
         'cgrx',
         {
-          command: binary,
+          command: socket && cfg.connector ? cfg.connector : binary,
           args: socket
             ? ['connect', socket]
             : ['serve', '--multi-repo', '--toolset', 'full', '--response-profile', 'full'],
@@ -156,7 +156,7 @@ export class API {
       '\n}\ndeclare const api: CodeAPI;\ndeclare const input: unknown;\n'
     )
   }
-  async call({ ns, name, args }, authorize, signal) {
+  async call({ ns, name, args }, authorize, signal, repo = this.repo) {
     const spec = this.methods.get(ns + '.' + name)
     if (!spec || !id(ns) || !id(name) || !args || typeof args !== 'object' || Array.isArray(args))
       throw Error('denied')
@@ -181,7 +181,7 @@ export class API {
         if (args.include_memory) throw Error('denied')
         args.include_memory = false
       }
-      args.repo = this.repo
+      args.repo = repo
     }
     signal.throwIfAborted()
     if (spec.effect) authorize(spec.method, args)

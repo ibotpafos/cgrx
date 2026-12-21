@@ -33,6 +33,17 @@ The following example connects to the [shared daemon](daemon.md).
 Set the client command to an absolute Node executable, with arguments
 `/absolute/checkout/scripts/code-mode/server.mjs /absolute/config.json`.
 Omit `socket` to launch a private full-profile CGRX stdio process.
+With a socket, optional `connector` selects an absolute launcher for
+`connect <socket>`. Keep `binary` pointed at CGRX for token counting.
+
+For several worktrees replace `repo` with `"repos": ["/work/app", "/work/lib"]`
+(1–32 canonical absolute paths). Supply one exact top-level `repo` on
+every call, including search and describe. Never pass it inside JavaScript.
+This keeps handles and saved workflows separate. Multi-root mode excludes
+external connectors, effects, memory recall, validation and task execution.
+For an unregistered checkout use ordinary MCP with its own root. Verify
+registration with `search` using `{"repo":"/work/app","query":"status"}`.
+
 Choose the profile before writing a workflow. Compact graph replies can
 contain `cols`, `rows` and a path table instead of `matches`.
 

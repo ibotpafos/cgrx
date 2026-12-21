@@ -5,6 +5,8 @@
 - Add an optional local Code Mode bridge for bounded JavaScript, typed MCP
   discovery and reusable workflows. Configure a separate client entry to opt
   in. Existing daemon and MCP settings are unchanged.
+  Set `repos` to share a read-only bridge across registered worktrees
+  with separate results and workflows.
 
 - Enable `run_task` with the optional quality tools to evaluate one target,
   test a candidate on temporary copies and return a patch for review
