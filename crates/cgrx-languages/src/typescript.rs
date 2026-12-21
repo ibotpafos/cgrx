@@ -8,11 +8,70 @@ use crate::pack::{
     evidence_span, has_ancestor, normalize_extraction, symbol, text, unresolved, visit, walk_with,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 pub(crate) static TYPESCRIPT: TypeScript = TypeScript;
 
 pub(crate) struct TypeScript;
+
+fn parse_typescript(parser: &mut Parser, source: &[u8]) -> Option<Tree> {
+    let tree = parser.parse(source, None)?;
+    if !tree.root_node().has_error() {
+        return Some(tree);
+    }
+
+    // The grammar recovers tag<T>`...` as an instantiation with a missing
+    // non-null assertion. Type arguments are erased at runtime. Blank only
+    // these proven ranges for a second parse while preserving byte offsets.
+    let mut ranges = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        if node.is_error() {
+            return Some(tree);
+        }
+        if node.is_missing() {
+            let Some(types) = tagged_template_type_arguments(node) else {
+                return Some(tree);
+            };
+            ranges.push(types.byte_range());
+            continue;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor).filter(|child| child.has_error()));
+    }
+    if ranges.is_empty() {
+        return Some(tree);
+    }
+    let mut normalized = source.to_vec();
+    for range in ranges {
+        for byte in &mut normalized[range] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    parser
+        .parse(normalized, None)
+        .filter(|reparsed| !reparsed.root_node().has_error())
+        .or(Some(tree))
+}
+
+fn tagged_template_type_arguments(missing: Node<'_>) -> Option<Node<'_>> {
+    let assertion = missing.parent()?;
+    let call = assertion.parent()?;
+    let tag = assertion.named_child(0)?;
+    let types = tag.child_by_field_name("type_arguments")?;
+    let template = call.child_by_field_name("arguments")?;
+    (missing.kind() == "!"
+        && assertion.kind() == "non_null_expression"
+        && tag.kind() == "instantiation_expression"
+        && !tag.has_error()
+        && types.end_byte() == missing.start_byte()
+        && call.kind() == "call_expression"
+        && call.child_by_field_name("function") == Some(assertion)
+        && template.kind() == "template_string")
+        .then_some(types)
+}
 
 impl LanguagePack for TypeScript {
     fn id(&self) -> &'static str {
@@ -43,9 +102,7 @@ impl LanguagePack for TypeScript {
         parser
             .set_language(&self.language_for_path(path))
             .map_err(|_| ExtractError::ParserLanguage)?;
-        let tree = parser
-            .parse(source, None)
-            .ok_or(ExtractError::ParseFailed)?;
+        let tree = parse_typescript(&mut parser, source).ok_or(ExtractError::ParseFailed)?;
         let context = LexicalContext::new(tree.root_node(), source);
         let reference_imports = type_reference_imports(tree.root_node(), source);
         let classes = class_declaration_spans(tree.root_node(), source);
@@ -396,6 +453,7 @@ struct LexicalScope {
     parent: Option<usize>,
     function: usize,
     owner: Option<Span>,
+    import_owner: Option<Span>,
     bindings: BTreeMap<String, Binding>,
 }
 struct CallScope {
@@ -686,12 +744,30 @@ impl LexicalContext {
             } else {
                 self.scopes[scope].owner
             };
+            // Group an exact imported call in an inline arrow by its enclosing
+            // named function. Its own scope still decides shadowing and writes.
+            let import_owner = if !self.import_proof || class_boundary {
+                None
+            } else if !function_boundary(node)
+                || (node.kind() == "arrow_function"
+                    && node.parent().is_some_and(|args| {
+                        args.kind() == "arguments"
+                            && args
+                                .parent()
+                                .is_some_and(|call| call.kind() == "call_expression")
+                    }))
+            {
+                owner.or(self.scopes[scope].import_owner)
+            } else {
+                owner
+            };
             let parent = scope;
             scope = self.scopes.len();
             self.scopes.push(LexicalScope {
                 parent: Some(parent),
                 function,
                 owner,
+                import_owner,
                 bindings: BTreeMap::new(),
             });
         }

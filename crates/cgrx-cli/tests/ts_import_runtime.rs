@@ -779,6 +779,54 @@ fn local_module_references_do_not_require_module_resolution_or_merge_global_name
 }
 
 #[test]
+fn generic_tagged_template_and_inline_arrow_keep_exact_import_edges() {
+    let source = r#"
+        import { run } from './api';
+        async function caller() {
+            const rows = await prisma.$queryRaw<Row[]>`select ${1}`;
+            run("direct");
+            return rows.map(row => run("callback"));
+        }
+    "#;
+    let f = Fixture::new(&[
+        ("main.ts", source),
+        (
+            "api.ts",
+            "export function run(value: string) { return value; }",
+        ),
+    ]);
+    let result = f
+        .runtime
+        .find_usages(
+            "run",
+            Some("api.ts"),
+            &Scope {
+                include: vec![],
+                exclude: vec![],
+                relation_kinds: vec![RelationKind::Calls],
+                max_depth: 1,
+            },
+            1,
+            10,
+        )
+        .unwrap();
+    assert_eq!(result["total"], 2, "{result}");
+    for (usage, expression) in result["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["run(\"direct\")", "run(\"callback\")"])
+    {
+        let start = source.find(expression).unwrap();
+        assert_eq!(usage["source"]["symbol"], "caller");
+        assert_eq!(usage["site"]["path"], "main.ts");
+        assert_eq!(usage["site"]["span"]["start"], start);
+        assert_eq!(usage["site"]["span"]["end"], start + expression.len());
+        assert_eq!(usage["resolver"], "SYNTAX_EXACT");
+    }
+}
+
+#[test]
 fn typescript_constructor_resolves_exact_class() {
     let f = Fixture::new(&[
         (

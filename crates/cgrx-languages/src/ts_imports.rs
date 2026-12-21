@@ -89,7 +89,8 @@ pub enum ImportClassification {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassifiedImportSite {
     pub call: [usize; 2],
-    /// Enclosing callable name span; None for top-level/anonymous contexts.
+    /// Named enclosing callable. Inline arrow call sites are grouped by their
+    /// named lexical owner when the import binding can be proven.
     pub caller: Option<[usize; 2]>,
     pub classification: ImportClassification,
 }
@@ -365,7 +366,7 @@ fn parse_tree(path: &str, source: &[u8]) -> Option<tree_sitter::Tree> {
         tree_sitter_typescript::LANGUAGE_TYPESCRIPT
     };
     parser.set_language(&language.into()).ok()?;
-    parser.parse(source, None)
+    super::parse_typescript(&mut parser, source)
 }
 
 /// File-level edges for isolated TS tests. Symbol facts alone omit side
@@ -436,7 +437,39 @@ impl TsFileFacts {
             ..Self::default()
         };
         let mut cursor = root.walk();
-        for item in root.named_children(&mut cursor) {
+        let items: Vec<_> = root.named_children(&mut cursor).collect();
+        // An adjacent overload signature describes the same runtime binding
+        // as its implementation. Standalone signatures remain blockers.
+        let mut implementation = None;
+        let mut overload_signatures = BTreeSet::new();
+        for &item in items.iter().rev() {
+            if item.kind() == "comment" {
+                continue;
+            }
+            let exported = item.kind() == "export_statement";
+            let declaration = if exported {
+                (!token(item, "default") && !token(item, "type"))
+                    .then(|| item.child_by_field_name("declaration"))
+                    .flatten()
+            } else {
+                Some(item)
+            };
+            let identity = declaration.and_then(|decl| {
+                let name = decl.child_by_field_name("name")?;
+                Some((name.utf8_text(source).ok()?, exported))
+            });
+            match declaration.map(|decl| decl.kind()) {
+                Some("function_signature") if identity.is_some() && identity == implementation => {
+                    overload_signatures.insert(item.start_byte());
+                }
+                Some("function_declaration") => implementation = identity,
+                _ => implementation = None,
+            }
+        }
+        for item in items {
+            if overload_signatures.contains(&item.start_byte()) {
+                continue;
+            }
             if item.kind() == "import_statement" {
                 let module = item
                     .child_by_field_name("source")
@@ -646,7 +679,7 @@ impl TsFileFacts {
             let imports: Vec<_> = facts.imports.iter().filter(|i| i.local == local).collect();
             let site = context.calls.get(&node.id());
             let caller = site
-                .and_then(|site| context.scopes[site.scope].owner)
+                .and_then(|site| context.scopes[site.scope].import_owner)
                 .map(|caller| [caller.start, caller.end]);
             let mut binding = SiteBinding::Rejected;
             if facts.valid

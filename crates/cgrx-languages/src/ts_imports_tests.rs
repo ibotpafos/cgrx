@@ -34,6 +34,65 @@ fn named_alias_uses_exact_export_not_same_name_decoy() {
     assert_eq!(result.dependencies, ["main.ts", "api.ts"]);
 }
 #[test]
+fn exported_overload_calls_resolve_to_the_implementation() {
+    let source = "export function run(): string;
+        // The second signature accepts a nullable value.
+        export function run(value: string | null): string | null;
+        export function run(value?: string | null) { return value === undefined ? '' : value; }";
+    let caller = "import { run } from './api'; function caller() { run(); }";
+    let result = target(&[("main.ts", caller), ("api.ts", source)]).unwrap();
+    let start = source.rfind("run(").unwrap();
+    assert_eq!(result.path, "api.ts");
+    assert_eq!(result.target, [start, start + 3]);
+
+    for rejected in [
+        "export function run(value: string): string;",
+        "export function run(value: string): string; const other = 1; export function run() {}",
+        "export function run(value: string): string; function run() {}",
+        "export function run(value: string): string; export function run() {} export function run() {}",
+    ] {
+        assert!(
+            target(&[("main.ts", caller), ("api.ts", rejected)]).is_none(),
+            "{rejected}"
+        );
+    }
+}
+#[test]
+fn generic_tagged_template_preserves_imported_calls_and_callback_owners() {
+    let main = r#"
+        import { run } from './api';
+        function helper() { run(); }
+        async function caller() {
+            const rows = await prisma.$queryRaw<Row[]> `select ${1}`;
+            run();
+            return rows.flatMap(row => {
+                if (row.a) return [run(), run()];
+                return [run(), () => run()];
+            }).map(row => run());
+        }
+        function shadowed(rows: unknown[]) {
+            return rows.map(run => run());
+        }
+    "#;
+    let map = files(&[("main.ts", main), ("api.ts", "export function run() {}")]);
+    let facts = &map["main.ts"];
+    assert!(facts.valid, "{facts:?}");
+    let calls = &facts.calls;
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    for (index, call) in calls.iter().enumerate() {
+        let owner = if index == 0 { "helper" } else { "caller" };
+        assert_eq!(&main[call.caller[0]..call.caller[1]], owner);
+        assert_eq!(&main[call.call[0]..call.call[1]], "run()");
+        assert!(resolve_call(&map, "main.ts", call.call[0]).is_some());
+    }
+
+    let broken = format!("{main}\nconst broken = ;");
+    let facts = TsFileFacts::parse("main.ts", broken.as_bytes());
+    assert!(!facts.valid);
+    assert!(facts.calls.is_empty());
+}
+
+#[test]
 fn index_module_and_named_reexport_chain() {
     let result = target(&[
         (

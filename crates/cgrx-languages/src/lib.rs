@@ -40,6 +40,50 @@ pub use rust::RustFileFacts;
 pub use typescript::ts_declarations;
 pub use typescript::ts_imports;
 
+/// Comparison operators in actual expressions, excluding comments and strings.
+pub fn comparison_sites(
+    path: &RepoPath,
+    source: &str,
+    range: std::ops::Range<usize>,
+) -> Option<Vec<(usize, usize, &'static str)>> {
+    let pack = pack_for_path(path)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&pack.language_for_path(path)).ok()?;
+    let tree = parser.parse(source, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let mut sites = Vec::new();
+    pack::visit(tree.root_node(), &mut |node| {
+        if node.start_byte() < range.start
+            || node.end_byte() > range.end
+            || !matches!(
+                node.kind(),
+                "binary_expression" | "binary_operator" | "comparison_operator"
+            )
+        {
+            return;
+        }
+        let mut cursor = node.walk();
+        for token in node.children(&mut cursor) {
+            let replacement = match token.kind() {
+                "==" => "!=",
+                "!=" => "==",
+                "===" => "!==",
+                "!==" => "===",
+                "<" => "<=",
+                ">" => ">=",
+                "<=" => "<",
+                ">=" => ">",
+                _ => continue,
+            };
+            sites.push((token.start_byte(), token.end_byte(), replacement));
+        }
+    });
+    sites.sort_unstable();
+    Some(sites)
+}
+
 #[cfg(test)]
 mod experimental_tests {
     use super::*;

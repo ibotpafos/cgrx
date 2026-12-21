@@ -289,7 +289,7 @@ fn legacy_false_proven_containment_fails_static_open_and_managed_cli_reindexes()
     let fresh = GenerationReader::open_current(&fixture.state).unwrap();
     let mut legacy = stored(&fresh);
     let old_policy = effective_legacy_revision();
-    assert_eq!(legacy["extraction_revision"], old_policy + 128);
+    assert_eq!(legacy["extraction_revision"], old_policy + 160);
     let alpha = symbol(&legacy, "alpha").clone();
     let beta = symbol(&legacy, "beta").clone();
     legacy["arcs"] = json!([{
@@ -356,7 +356,7 @@ fn legacy_false_proven_containment_fails_static_open_and_managed_cli_reindexes()
         );
         let current = GenerationReader::open_current(&managed).unwrap();
         assert_eq!(current.snapshot(), fresh.snapshot());
-        assert_eq!(stored(&current)["extraction_revision"], old_policy + 128);
+        assert_eq!(stored(&current)["extraction_revision"], old_policy + 160);
         let runtime = Runtime::open(&managed).unwrap();
         assert_eq!(trace(&runtime, "alpha")["total"], 0);
         assert_no_proof(&runtime, "alpha", "beta");
