@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an optional local `cgrx ui` stdio server for screenshot metadata,
+  changes and baseline checks. Stage the pinned Freefall observation subset in
+  an isolated environment before use. Existing MCP registrations are unchanged.
+
 ## v0.1.0-alpha.30
 
 - Multi-repository status retries once after a graph worker disconnects. Usage

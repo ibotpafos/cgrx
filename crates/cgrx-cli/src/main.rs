@@ -33,7 +33,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, or bench"
+            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, ui, or bench"
                 .to_owned(),
         );
     };
@@ -75,6 +75,30 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "schema" => schema(&args[1..])?,
         "skill" => skill::run(&args[1..])?,
         "usage-report" => usage_report(&args[1..])?,
+        "ui" => {
+            if !matches!(args.len(), 3 | 5) || !Path::new(&args[1]).is_absolute() {
+                return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name]".into());
+            }
+            let mut child = Command::new(&args[1]);
+            child
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    include_str!("../../../scripts/cgrx_ui.py"),
+                ])
+                .args(&args[2..])
+                .env_clear();
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                return Err(child.exec().to_string());
+            }
+            #[cfg(not(unix))]
+            if !child.status().map_err(|e| e.to_string())?.success() {
+                return Err("UI server failed".into());
+            }
+        }
         "bench" => bench(&args[1..])?,
         other => return Err(format!("unknown command {other}")),
     }

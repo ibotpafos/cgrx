@@ -10,7 +10,7 @@ explicitly on each request. No embedding service, hosted index or API key.
 
 [Русская инструкция](docs/installation.md) ·
 [Releases](https://github.com/ibotpafos/cgrx/releases) ·
-[Agent skill](docs/agent-usage.md) · [Contributing](CONTRIBUTING.md)
+[Agent skill](docs/agent-usage.md) · [Local screenshot checks](docs/ui-observation.md) · [Contributing](CONTRIBUTING.md)
 
 ## Features
 
