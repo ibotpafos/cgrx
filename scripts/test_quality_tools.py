@@ -27,11 +27,12 @@ class Quality(unittest.TestCase):
         self.change = dict(kind="string",before='"good"',after='"bad"',count=1)
         self.require = dict(required=['"good"'],forbidden=['"bad"'])
 
-    def start(self, enabled=True, memory=False):
+    def start(self, enabled=True, memory=False, independent=None):
         self.p = sp.Popen([os.environ["CGRX_TEST_BINARY"],"serve","--multi-repo","--toolset","full"],
             stdin=-1,stdout=-1,text=True,env=os.environ|{"CGRX_MEMORY_EMBEDDINGS":"off",
                 "CGRX_QUALITY_TOOLS":str(int(enabled)),"CGRX_QUALITY_MEMORY":str(int(memory)),
-                "CGRX_QUALITY_CHECKS":json.dumps(self.cfg)})
+                "CGRX_QUALITY_CHECKS":json.dumps(self.cfg),
+                "CGRX_INDEPENDENT_CHECKS":json.dumps(independent or {})})
         self.addCleanup(self.close,self.p)
 
     def close(self,p):
@@ -49,6 +50,124 @@ class Quality(unittest.TestCase):
             return
         self.assertNotIn("error",r)
         return r["result"]["structuredContent"]
+
+    def test_edge_cases_independent_and_mutations(self):
+        source = 'export function transform(s: string) { return Number(s) >= 1 && s !== "0"; }\n'
+        self.file.write_text(source)
+        (self.root/"test.py").write_text(
+            'from pathlib import Path\nassert ">=" in Path("example.ts").read_text()\n')
+        (self.root/"oracle.py").write_text(
+            'from pathlib import Path\nassert "Number(s)" in Path("example.ts").read_text()\n')
+        oracle = {str(self.root):{"example.ts":{"files":["example.ts"],
+                  "argv":[sys.executable,"-I",str(self.root/"oracle.py")]}}}
+        self.start(independent=oracle)
+        cases = self.call("find_edge_cases")
+        self.assertIn("numeric_coercion", [c["kind"] for c in cases["cases"]])
+        self.call("find_edge_cases", run=True, error=True)
+        self.call("mutation_check", change=self.change, error=True)
+        self.assertFalse(self.call("verify_patch_independently")["executed"])
+        self.assertEqual(self.call("verify_patch_independently",run=True)["status"], "verified")
+        preview = self.call("mutation_check")
+        self.assertFalse(preview["executed"])
+        self.assertEqual(len(preview["mutants"]), 2)
+        tested = self.call("mutation_check", run=True)
+        self.assertEqual(tested["status"], "survivors")
+        self.assertEqual([m["status"] for m in tested["mutants"]], ["killed","survived"])
+        self.assertEqual(self.file.read_text(), source)
+        (self.root/"test.py").write_text("raise SystemExit(2)")
+        self.assertEqual(self.call("mutation_check",run=True)["status"], "inconclusive")
+
+    def test_independent_configuration_is_required(self):
+        self.start()
+        self.call("verify_patch_independently",run=True,error=True)
+        self.call("verify_change",run=True,error=True)
+
+    def test_verify_change_is_compact_adaptive_and_scoped(self):
+        self.file.write_text('export function transform(n: number) { return Number(n) >= 1 && n !== 2 }\n')
+        test = self.root / "test.py"
+        test.write_text('from pathlib import Path\nassert ">=" in Path("example.ts").read_text()\n')
+        oracle = self.root / "independent.py"
+        oracle.write_text('from pathlib import Path\nassert "Number(n)" in Path("example.ts").read_text()\n')
+        self.cfg[str(self.root)]["example.ts"]["cache_revision"] = "tests-1"
+        self.start(independent={str(self.root):{"example.ts":{"files":["example.ts"],
+            "argv":[sys.executable,"-I",str(oracle)],"cache_revision":"oracle-1"}}})
+        preview = self.call("verify_change")
+        self.assertFalse(preview["executed"])
+        self.assertIn("numeric_coercion", [case["kind"] for case in preview["cases"]])
+        self.assertEqual(preview["depth"], 4)
+        self.call("verify_change",change=self.change,error=True)
+        report = self.call("verify_change",run=True)
+        self.assertEqual(report["status"],"survivors")
+        self.assertEqual(report["independent"],"verified")
+        self.assertEqual(report["killed"],1)
+        self.assertEqual(len(report["issues"]),1)
+        self.assertNotIn("mutants",report)
+        self.assertNotIn("cases",report)
+        repeat = self.call("verify_change",run=True)
+        self.assertEqual(repeat["status"],"survivors")
+        self.assertEqual(repeat["reused_mutants"],1)
+        self.assertEqual(repeat["tested_mutants"],1)
+        test.write_text('from pathlib import Path\ns=Path("example.ts").read_text()\nassert ">=" in s and "!==" in s\n')
+        fixed = self.call("verify_change",run=True)
+        self.assertEqual(fixed["status"],"verified")
+        self.assertEqual(fixed["reused_mutants"],0)
+        self.assertEqual(fixed["cached"],["independent"])
+        again = self.call("verify_change",run=True)
+        self.assertEqual(again["cached"],["independent","mutation"])
+        self.assertFalse(again["executed"])
+        oracle.write_text("raise SystemExit(2)")
+        stale = self.call("verify_change",run=True)
+        self.assertEqual(stale["status"],"inconclusive")
+        self.assertEqual(stale["cached"],["mutation"])
+        self.file.write_text("export function transform(n: number) { return n < 1 }\n")
+        self.assertEqual(self.call("verify_change")["depth"],1)
+        self.assertEqual(self.call("verify_change",run=True)["cached"],[])
+
+    def test_batch_verification(self):
+        self.start()
+        targets = [{"path":"example.ts","symbol":"transform"},
+                   {"path":"other.ts","symbol":"other"}]
+        (self.root/"other.ts").write_text("export function other(n:number){return n>1}")
+        def batch(rows, **extra):
+            req = dict(id=1,jsonrpc="2.0",method="tools/call",
+                       params=dict(name="verify_change",arguments=dict(
+                           repo=str(self.root),targets=rows,**extra)))
+            print(json.dumps(req),file=self.p.stdin,flush=True)
+            return json.loads(self.p.stdout.readline())
+        report=batch(targets)["result"]["structuredContent"]
+        self.assertEqual([r["symbol"] for r in report["results"]], ["transform","other"])
+        self.assertEqual(report["status"],"preview")
+        targets[1]["symbol"]="missing"
+        failed=batch(targets)["result"]["structuredContent"]
+        self.assertEqual(failed["status"],"incomplete")
+        self.assertEqual(failed["results"][0]["status"],"preview")
+        self.assertEqual(failed["results"][1]["status"],"error")
+        for rows in ([], targets*5, targets[:1]*2, [{"path":"../bad","symbol":"bad"}]):
+            self.assertIn("error",batch(rows))
+        self.assertIn("error",batch(targets,symbol="bad"))
+        self.assertIn("error",batch(targets,targets_override=True))
+
+    def test_quality_verdicts_and_truncation(self):
+        oracle = {str(self.root):{"example.ts":{"files":["example.ts"],
+                  "argv":[sys.executable,"-I",str(self.root/"test.py")]}}}
+        self.start(independent=oracle)
+        name = "verify_patch_independently"
+        self.assertEqual(self.call(name,run=True)["status"], "no_change")
+        self.assertEqual(self.call("mutation_check")["status"], "no_mutants")
+        self.file.write_text('export function transform() { return "good" } // >= and !=\n')
+        self.assertEqual(self.call("mutation_check")["status"], "no_mutants")
+        self.assertEqual(self.call(name,run=True)["status"], "not_reproduced")
+        self.file.write_text('export function transform(n: number) { return n<1 || n>2 || n===3 || n!==4 || n>=5 }\n')
+        self.assertEqual(self.call(name,run=True)["status"], "regression")
+        report = self.call("mutation_check",run=True)
+        self.assertEqual(report["status"], "baseline_failed")
+        self.assertTrue(report["truncated"])
+        self.assertEqual(len(report["mutants"]), 4)
+        self.assertTrue(all("check" not in row for row in report["mutants"]))
+        (self.root/"test.py").write_text("raise SystemExit(1)")
+        self.assertEqual(self.call(name,run=True)["status"], "still_failing")
+        (self.root/"test.py").write_text("raise SystemExit(2)")
+        self.assertEqual(self.call(name,run=True)["status"], "inconclusive")
 
     def test_control_regression_and_repair(self):
         self.start()

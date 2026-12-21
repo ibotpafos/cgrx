@@ -1,6 +1,7 @@
 mod mcp_backend;
 mod multi_repo;
 mod resources;
+mod rules;
 mod skill;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +87,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "check-gates" => check_gates(&args[1..])?,
         "schema" => schema(&args[1..])?,
         "skill" => skill::run(&args[1..])?,
+        "rules" => rules::run(&args[1..])?,
         "usage-report" => usage_report(&args[1..])?,
         "ui" => {
             if !matches!(args.len(), 3 | 5 | 7) || !Path::new(&args[1]).is_absolute() {

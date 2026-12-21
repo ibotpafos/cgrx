@@ -2,6 +2,7 @@
 use super::{JsonRpcError, JsonRpcRequest, Router, Toolset, error};
 use serde::Deserialize;
 use serde_json::{Value, json};
+mod verification;
 use std::{
     collections::BTreeMap,
     fs,
@@ -11,6 +12,10 @@ use std::{
 };
 
 pub(super) const NAMES: &[&str] = &[
+    "verify_change",
+    "find_edge_cases",
+    "verify_patch_independently",
+    "mutation_check",
     "verify_intent",
     "predict_breakage",
     "self_healing",
@@ -31,6 +36,19 @@ pub(super) fn schemas() -> Vec<Value> {
             "run":{"type":"boolean","default":false,"description":"Execute trusted checks on temporary copies."}});
         let mut required=vec!["path","symbol"];
         let description=match *name{
+            "verify_change"=>{
+                required.clear();
+                props["targets"]=json!({"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,
+                    "items":{"type":"object","additionalProperties":false,"required":["path","symbol"],
+                    "properties":{"path":{"type":"string"},"symbol":{"type":"string"}}}});
+                "Preview or verify one path/symbol or up to eight targets in one worktree. Repeat the same request to retry unresolved checks and refresh changed inputs."
+            },
+            "find_edge_cases"=> {
+                props.as_object_mut().unwrap().remove("run");
+                "Suggest boundary cases from a verified definition, with source locations."
+            }
+            "verify_patch_independently"=>"Compare HEAD and current sources using a separately configured independent test runner.",
+            "mutation_check"=>"Preview or test up to four independent comparison mutations on temporary copies.",
             "verify_intent"=>{
                 props["required"]=strings.clone();props["forbidden"]=strings.clone();
                 "Check required and forbidden source literals in one definition. Provide at least one."
@@ -54,8 +72,11 @@ pub(super) fn schemas() -> Vec<Value> {
             }
             _=>unreachable!(),
         };
-        json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,
-            "properties":props,"required":required},"outputSchema":{"type":"object"},
+        let mut schema=json!({"type":"object","additionalProperties":false,"properties":props,"required":required});
+        if *name=="verify_change" {
+            schema["oneOf"]=json!([{"required":["path","symbol"]},{"required":["targets"],"not":{"anyOf":[{"required":["path"]},{"required":["symbol"]}]}}]);
+        }
+        json!({"name":name,"description":description,"inputSchema":schema,"outputSchema":{"type":"object"},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}})
     }).collect()
 }
@@ -85,6 +106,40 @@ struct Change {
     count: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    repo: String,
+    #[serde(default)]
+    run: bool,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    path: String,
+    symbol: String,
+}
+
+fn batch(v: &Value) -> Result<Batch> {
+    let batch: Batch =
+        serde_json::from_value(v.clone()).map_err(|_| invalid("invalid verification batch"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    if !Path::new(&batch.repo).is_absolute()
+        || !(1..=8).contains(&batch.targets.len())
+        || batch.targets.iter().any(|target| {
+            !relative(&target.path)
+                || target.symbol.trim().is_empty()
+                || target.symbol.len() > 256
+                || !seen.insert((&target.path, &target.symbol))
+        })
+    {
+        return Err(invalid("expected 1..8 unique targets within one worktree"));
+    }
+    Ok(batch)
+}
+
 fn relative(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 1024
@@ -99,6 +154,9 @@ fn parse(v: &Value) -> Result<Input> {
 pub(super) fn validate(name: &str, v: &Value) -> Result<()> {
     if v.to_string().len() > 32768 {
         return Err(invalid("quality input too large"));
+    }
+    if name == "verify_change" && v.get("targets").is_some() {
+        return batch(v).map(|_| ());
     }
     let q = parse(v)?;
     let n = q.required.len() + q.forbidden.len();
@@ -117,7 +175,9 @@ pub(super) fn validate(name: &str, v: &Value) -> Result<()> {
             .chain(&q.forbidden)
             .any(|s| s.trim().is_empty() || s.len() > 256)
         || (name == "predict_breakage" && q.change.is_none())
-        || (name == "verify_intent" && v.get("change").is_some())
+        || (!matches!(name, "run_task" | "predict_breakage" | "self_healing")
+            && v.get("change").is_some())
+        || (name == "find_edge_cases" && v.get("run").is_some())
     {
         return Err(invalid(
             "provide an absolute root, exact target and tool-specific criteria",
@@ -132,6 +192,9 @@ struct Check {
     files: Vec<String>,
     argv: Vec<String>,
     timeout_seconds: Option<u64>,
+    cache_revision: Option<String>,
+    #[serde(default)]
+    cache_dependencies: Vec<String>,
 }
 
 fn read(root: &Path, file: &str) -> Result<String> {
@@ -147,9 +210,12 @@ fn read(root: &Path, file: &str) -> Result<String> {
     fs::read_to_string(path).map_err(|_| invalid("cannot read check input"))
 }
 fn configured(root: &Path, file: &str) -> Result<Check> {
-    let bad =
-        || invalid("run requires trusted CGRX_QUALITY_CHECKS for this exact worktree and file");
-    let config = std::env::var("CGRX_QUALITY_CHECKS").map_err(|_| bad())?;
+    configured_from(root, file, "CGRX_QUALITY_CHECKS")
+}
+
+fn configured_from(root: &Path, file: &str, variable: &str) -> Result<Check> {
+    let bad = || invalid("run requires a trusted check for this exact worktree and file");
+    let config = std::env::var(variable).map_err(|_| bad())?;
     let mut checks: BTreeMap<String, BTreeMap<String, Check>> =
         serde_json::from_str(&config).map_err(|_| bad())?;
     let check = checks
@@ -157,6 +223,15 @@ fn configured(root: &Path, file: &str) -> Result<Check> {
         .and_then(|m| m.remove(file))
         .ok_or_else(bad)?;
     if check.files.len() > 32
+        || check.cache_dependencies.len() > 32
+        || check
+            .cache_dependencies
+            .iter()
+            .any(|path| !Path::new(path).is_absolute())
+        || check
+            .cache_revision
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 256)
         || !check.files.iter().any(|f| f == file)
         || !check
             .argv
@@ -296,6 +371,44 @@ impl Router {
         cache: &mut &'static str,
     ) -> Result<Value> {
         let name = req.params["name"].as_str().unwrap();
+        if name == "verify_change" && req.params["arguments"].get("targets").is_some() {
+            let batch = batch(&req.params["arguments"])?;
+            let root = Path::new(&batch.repo)
+                .canonicalize()
+                .map_err(|_| invalid("missing worktree"))?;
+            let snapshot = verification::batch_snapshot(&root, &batch)?;
+            let mut rows = Vec::new();
+            for target in &batch.targets {
+                let args =
+                    json!({"repo":root,"path":target.path,"symbol":target.symbol,"run":batch.run});
+                let request = JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: req.id.clone(),
+                    params: json!({"name":name,"arguments":args}),
+                    method: "tools/call".into(),
+                };
+                let row = match self.assess(request, repo_id, cache) {
+                    Ok(mut result) => result["result"]["structuredContent"].take(),
+                    Err(e) => {
+                        json!({"path":target.path,"symbol":target.symbol,"status":"error","error":e.message})
+                    }
+                };
+                rows.push(row);
+            }
+            if verification::batch_snapshot(&root, &batch)? != snapshot {
+                return Err(invalid("verification batch changed during execution"));
+            }
+            let expected = if batch.run { "verified" } else { "preview" };
+            let status = if rows.iter().all(|row| row["status"] == expected) {
+                expected
+            } else {
+                "incomplete"
+            };
+            let report = json!({"status":status,"results":rows,"applied":false});
+            return Ok(
+                json!({"jsonrpc":"2.0","id":req.id,"result":{"content":[{"type":"text","text":report.to_string()}],"structuredContent":report}}),
+            );
+        }
         let q = parse(&req.params["arguments"])?;
         let root = Path::new(&q.repo)
             .canonicalize()
@@ -365,7 +478,12 @@ impl Router {
                 "unverified":risk["unverified_references"].as_array().unwrap().len(),
                 "tests":risk["tests"],"exposure":risk["exposure"]});
         }
-        if let Some(change) = &q.change {
+        if matches!(
+            name,
+            "find_edge_cases" | "verify_patch_independently" | "mutation_check" | "verify_change"
+        ) {
+            verification::evaluate(name, &q, &root, &src, start..end, &mut report)?;
+        } else if let Some(change) = &q.change {
             let plan = invoke(
                 json!({"edits":[{"path":q.path,"symbol":q.symbol,"file_blake3":hash,
                 "kind":change.kind,"before":change.before,"after":change.after,"count":change.count}]}),

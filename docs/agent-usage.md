@@ -70,6 +70,100 @@ For example, to check a proposed replacement before editing:
  "change":{"kind":"number","before":"20","after":"21","count":1},"run":true}
 ~~~
 
+### Boundary cases, independent verification and mutation tests
+
+These multi-repository tools use the full toolset and `CGRX_QUALITY_TOOLS=1`.
+Pass an absolute `repo`, a repository-relative `path` and an exact `symbol`.
+All three require a fresh, complete definition. They leave the source intact.
+
+Use `verify_change` to combine these checks for one target. First request a
+preview to see the suggested boundary cases and planned depth. After editing,
+send the same target with `run: true` to execute both configured suites.
+
+~~~json
+{"repo":"/work/app","path":"src/cart.ts","symbol":"total","run":true}
+~~~
+
+The independent comparison runs alongside the local suite. Mutations run
+in pairs after a passing local control. The risk heuristic selects one, two
+or four comparisons per definition. Locking, copying, versioning, numeric
+conversion or four or more comparison sites select the highest depth.
+Inspect `planned`, `killed`, `truncated` and the individual verdicts.
+`issues` contains surviving or inconclusive mutations. A `verified` result
+only covers the tested subset. `no_mutants` means no supported comparisons
+were available. Full individual reports remain available through the
+separate commands below.
+
+For deterministic runners only, add a non-empty `cache_revision` to each
+trusted check configuration that may be reused. Include absolute paths of
+additional test scripts and inputs in `cache_dependencies`. Bump the revision
+whenever external state or toolchain inputs change. The server fingerprints
+the worktree, commit, symbol, depth, declared inputs, executable and absolute
+file arguments. Unsupported dependency metadata disables reuse. Only successful
+results are cached, up to 128 entries per process. Changes to ordinary tests
+invalidate their mutation results independently of the external suite.
+An entirely cached response includes both names under `cached` with
+`executed: false`. Use a fresh process for a cold rerun.
+
+For several files or functions, replace the single path and symbol with
+`targets`. Use one worktree and up to eight distinct pairs. For example
+
+~~~json
+{"repo":"/work/app","targets":[{"path":"src/cart.ts","symbol":"total"},{"path":"src/tax.ts","symbol":"rate"}],"run":true}
+~~~
+
+The response preserves target order and reports individual errors. Inspect
+each row when the batch status is `incomplete`. On a repeated request with
+unchanged inputs, successful checks are reused. After a survivor, the local
+control is repeated and only unresolved comparisons are retried.
+`tested_mutants` and `reused_mutants` distinguish fresh execution from reuse.
+Changing a test file invalidates all mutations that depend on that suite.
+An independent suite with unchanged inputs can still be reused.
+
+For sandboxed checks, keep a single process open for the editing session.
+Use a private writable temporary directory and the two check configurations
+for the original worktree, then start the following helper.
+
+~~~sh
+python3 scripts/verify_session.py --binary /absolute/cgrx \
+  --repo /work/app --targets /private/targets.json
+~~~
+
+The targets file is the JSON array above. Send one line containing
+`preview` or `run` per request and read one JSON line back. Closing stdin
+stops Core and removes the private snapshot. The helper uses a local clone
+of HEAD, synchronizes only declared inputs and rejects changes during a
+check. Restart after committing, changing the target list or updating runner
+configuration. Use the same sandbox permissions as for the check commands.
+
+- `find_edge_cases` suggests inputs from comparison operators and source
+  patterns for coercion, missing values, collections, time, copying and locks.
+  The suggestions are heuristic. Review them against the intended contract.
+- `verify_patch_independently` compares configured files at HEAD with their
+  current contents in separate temporary directories. Set
+  `CGRX_INDEPENDENT_CHECKS` using the same schema as `CGRX_QUALITY_CHECKS`.
+  List the production inputs and use a separate operator-owned runner with
+  fixed tests outside the editable checkout. Independence depends on that
+  runner. A failing control followed by a passing candidate yields `verified`.
+  Two passes yield `not_reproduced`. Two failures yield `still_failing`.
+- `mutation_check` uses `CGRX_QUALITY_CHECKS` and runs the unmodified tests
+  first, then tests up to four individual comparison changes in source order.
+  Check `truncated` and review survivors for equivalent behavior or missing tests.
+  A passing mutant is a survivor. A failed baseline prevents scoring.
+
+Verification and mutation commands default to preview. Supply `run: true`
+only with trusted checks. Configure runners to exit 0 for passing tests,
+1 for assertion failures and another code for build or infrastructure errors.
+Timeouts and other exit codes are inconclusive. The temporary directory
+separates input files. Executable checks still run with the operator's OS permissions.
+
+For sandboxed evaluation, put `CGRX_RESOURCE_DIR`, the Git metadata used
+for managed indexing and build caches under writable temporary storage.
+Verify a preview against the exact configured checkout before measuring.
+Treat a JSON-RPC error such as `cgrx.resource_unavailable` as a failed
+evaluation even when the transport process exits successfully. Check the
+returned `executed` field before crediting any test run.
+
 ### Trusted checks
 
 Set `CGRX_QUALITY_CHECKS` to a JSON object keyed by canonical root and
@@ -192,6 +286,213 @@ The command writes to `$HOME/.agents/skills/cgrx-code-discovery`. It also
 migrates the earlier marked `cgrx-agent` block out of
 `$HOME/.codex/AGENTS.md`, preserving all unrelated rules and saving the
 pre-migration file as `AGENTS.md.cgrx-backup`.
+
+### Optional local skill catalog
+
+Use an explicit local JSON manifest to search a collection without placing its
+skill list in every prompt. Keep the existing packages as the source of the
+instructions. Point each entry at an approved local package directory.
+
+~~~json
+{
+  "skills": [
+    {
+      "id": "vitest",
+      "description": "Write and run targeted Vitest tests",
+      "aliases": ["тесты компонентов", "frontend unit tests"],
+      "root": "/absolute/skills/vitest"
+    }
+  ]
+}
+~~~
+
+Set an entry's optional `repo` to an exact canonical worktree root to expose
+it only in that worktree. A worktree entry takes precedence over a global entry
+of the same ID. Search returns up to three candidates ranked by name, aliases
+and description. Use the ID and version of the chosen candidate to read it.
+
+~~~sh
+cgrx skill search --catalog /absolute/catalog.json --repo /absolute/worktree --query 'тесты компонентов'
+cgrx skill load --catalog /absolute/catalog.json --repo /absolute/worktree --id vitest --version VERSION
+~~~
+
+Read the response's `text` field. When the main instructions request a reference,
+pass its package-relative Markdown path with `--file references/example.md`.
+The version checks the selected `SKILL.md` and package scope. The returned
+`file_digest` identifies the bytes of a reference independently. Search again
+if the selected skill changed. The CLI uses the explicitly configured manifest,
+reads bounded text files and never runs scripts or fetches packages.
+
+Use `resolve` to search and load matching main instructions in one call.
+Pass a JSON array with up to eight independent requests. Each request carries
+its own worktree root and a unique response key.
+
+~~~sh
+cgrx skill resolve --catalog /absolute/catalog.json --requests '[
+  {"key":"frontend","repo":"/work/frontend","query":"Vitest regression tests"},
+  {"key":"backend","repo":"/work/backend","query":"Go table-driven unit tests"}
+]'
+~~~
+
+A `resolved` result points to a zero-based index in `documents`. Two requests
+for the same scoped package and section set share one document. Weak or close matches return
+`needs_selection` with versioned candidates. Choose a candidate and pass its
+ID and version to `load`. Other requests still complete after an individual
+`no_match` or `error`. The combined document payload is capped at 128 KiB.
+
+Set `sections` on a resolve request or pass `--sections '["Run and interpret"]'`
+to `load` to read only specific `SKILL.md` sections. Use the exact title of
+a heading written with `#` markers. Each selected section includes its
+subsections. The result also keeps frontmatter and the introduction. Use
+`[]` for just the heading list. Omit the option for the full file.
+Unknown or duplicate headings produce an error. For ambiguous skill matches,
+pass the same section selection when loading the chosen candidate.
+Check the full instructions when needed to satisfy required steps outside
+the selected sections. The version and file digest still identify the complete
+source file.
+
+The CLI can coexist with normal Codex skills. Removing the native catalog from
+the initial prompt requires a separate client setting and a discovery rule.
+Compare actual model usage before changing that setting. The bytes returned
+by the local CLI do not establish the model's prompt-cache hit rate.
+
+For approved isolated Codex evaluations, `scripts/skill_eval_usage.py`
+wraps the existing skill evaluator and receives response token counts on a
+temporary loopback OpenTelemetry endpoint. It saves input, cached input,
+uncached input and output tokens per completed model response. It checks the
+sums against the CLI turn totals and marks missing telemetry as incomplete.
+The wrapper does not edit Codex configuration and does not save raw telemetry
+or tool bodies. Redirect its JSON output to a private file.
+
+~~~sh
+python3 scripts/skill_eval_usage.py --runner /absolute/bin/codex-skill-eval \
+  --key RECORD_ID-BASELINE_SHA256 --prompt /absolute/tasks.txt \
+  --cache-label benchmark-cohort
+~~~
+
+For a first-seen and repeat comparison, use a fresh cohort label and run again
+with the same label and prompt. The provider can already have a cached common
+prefix. Use actual cached counts when describing the first run, and keep the
+same model, tool configuration and task list for the repeat.
+
+Use `--inspect-startup --tokenizer /absolute/cgrx` with the same prompt and
+cache label to count the visible startup blocks without running the model.
+The report groups tool schemas, agent instructions, environment instructions,
+project context and the task. These are local tokenizer estimates. Use the first
+model response for the actual billed-input measure.
+
+For an isolated CGRX workflow trial, add `--compact-start` to inspection and
+evaluation. This uses the tested Codex capability to omit the startup summaries
+of tool namespaces. Tool schemas and project instructions are preserved.
+CGRX skill selection still goes through the local catalog. Use the startup
+digests to verify the retained blocks and the evaluation results to check
+selection quality. The flag is experimental in the tested Codex build and
+applies only to the invoked process.
+
+### Defer project procedures
+
+`cgrx rules startup` produces an opt-in startup view of a worktree's root
+`AGENTS.md`. It keeps all unlisted text verbatim. Each reviewed route replaces
+one named Markdown section with an explicit instruction on when to load it.
+Keep authority limits, approval rules and always-applicable instructions in
+the startup view. Defer detailed procedures used only for particular tasks.
+
+~~~json
+{
+  "projects": [
+    {
+      "repo": "/absolute/worktree",
+      "sha256": "SHA256_OF_THE_ORIGINAL_AGENTS_MD",
+      "routes": [
+        {
+          "id": "test-setup",
+          "heading": "Installing test dependencies",
+          "before": "Load the full procedure before installing test dependencies."
+        }
+      ]
+    }
+  ]
+}
+~~~
+
+~~~sh
+cgrx rules startup --manifest /absolute/rules.json --repo /absolute/worktree
+cgrx rules read --manifest /absolute/rules.json --repo /absolute/worktree --id test-setup
+~~~
+
+Use the `text` field from either command. Read the routed text before the
+named action. If a route fails or the source digest changes, read the full
+rules file and review the manifest before using a shortened view again.
+Nested rules and global Codex instructions retain their normal discovery
+requirements. Both commands are read-only and refuse a root override.
+They do not change Codex's automatic instructions or replace any file.
+
+### Global rules and automatic skill selection
+
+Use the reserved manifest entry `"repo": "@global"` to pin the digest of
+`~/.codex/AGENTS.md`. The same startup and read commands accept
+`--repo @global`. Keep authorization, isolation, source precedence, and
+verification gates available at startup. The generated view is for clients
+that can supply their own startup text. Codex loads its home instructions
+independently. Generating this view does not change the live home.
+
+From the CGRX checkout, build a private index for each trusted worktree.
+Use absolute paths to the binary and indexes when invoking from elsewhere.
+
+~~~sh
+python3 scripts/cgrx_context.py --binary target/release/cgrx index \
+  --repo /work/app --output /private/app.json
+python3 scripts/cgrx_context.py --binary target/release/cgrx prepare \
+  --index /private/app.json < /private/requests.json
+~~~
+
+Indexing uses the enabled, file-backed Codex catalog from `debug prompt-input`.
+Optional `--aliases` takes a skill manifest to supplement matching. Run
+`index --watch` to refresh every minute, or rerun after package changes.
+The index reuses vectors for unchanged files and drops disabled entries.
+When the local multilingual E5 model is absent, indexing uses lexical search.
+Reindex after a model change. Keep index files and route policies private.
+
+The request is an array of up to eight objects containing `key`, `repo`,
+and `query`. Pass additional `--index` arguments for other worktrees.
+`prepare --serve` accepts one array per line and retains the E5 worker.
+Close stdin to stop it. Selection combines semantic similarity, lexical
+matches and bilingual intent hints. Inspect `needs_selection` when scores
+are close. Selected sections are excerpts. Consult the complete skill for
+workflow requirements that extend beyond the excerpt.
+
+Use `prepare --rules /private/routes.json` to include relevant rules directly
+in the response. A matching skill ID or a lowercase task word loads the exact
+reviewed section. Explicit startup gates still apply on a missed trigger.
+
+~~~json
+{
+  "manifest": "/private/rules.json",
+  "routes": [
+    {"repo":"/work/app","id":"test-setup","skills":["vitest"],"terms":["test"]},
+    {"repo":"@global","id":"delivery","terms":["release","deploy","релиз"]}
+  ]
+}
+~~~
+
+### Deltas for repeated tool reads
+
+On the multi-repository MCP server send `_meta` alongside the tool name and
+arguments in `tools/call`, for example `{"cgrx/delta":{"scope":"task-1"}}`.
+Store the returned `full` object and `receipt` together. After consuming it,
+send the receipt back as `previous` inside `cgrx/delta`. Each call runs the
+normal tool and freshness checks. Repeated results return `changed` and
+`removed` for top-level fields. Apply removals and then changes. A new
+`full` replaces the previous snapshot. Use `"fields":true` for per-field
+comparisons on large changing objects. This increases receipt size.
+
+Drop receipts after truncation, lost state or a change of task. Keep scope,
+tool arguments and workspace stable. Memory tools, actions and existing
+delta tools keep their original response. Treat unwrapped errors and mixed
+media as ordinary responses. For other structured outputs the standalone
+`scripts/cgrx_context.py delta --repo /work/app --tool NAME --scope TASK`
+filter accepts JSON with `arguments`, `result`, and optional `previous`.
+Its receipts are specific to that filter.
 
 ## Patch-impact evidence
 

@@ -3,6 +3,7 @@ mod assurance;
 mod bundles;
 #[cfg(unix)]
 mod daemon;
+mod delta;
 mod worker;
 use super::{managed_state_path, open_managed_runtime};
 use crate::mcp_backend::RuntimeMcpBackend;
@@ -433,7 +434,7 @@ impl Router {
     fn dispatch(&mut self, line: &str) -> String {
         let started = Instant::now();
         self.response_repo = None;
-        let Ok(request) = serde_json::from_str::<JsonRpcRequest>(line) else {
+        let Ok(mut request) = serde_json::from_str::<JsonRpcRequest>(line) else {
             return self.transport.dispatch_line(line);
         };
         if request.id.is_none() || request.jsonrpc != "2.0" {
@@ -479,6 +480,7 @@ impl Router {
             return self.transport.dispatch_line(line);
         }
         let name = request.params["name"].as_str().unwrap_or("").to_owned();
+        let projection = delta::take(&mut request.params);
         let brief_status = name == "status" && request.params["arguments"]["brief"] == true;
         let mut repo_id = None;
         let mut cache = "none";
@@ -572,6 +574,9 @@ impl Router {
                     }
                 }
             }
+        }
+        if let Some(projection) = projection {
+            projection.apply(&mut value);
         }
         let text = value.to_string();
         self.response_repo = repo_id.clone();

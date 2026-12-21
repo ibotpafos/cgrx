@@ -160,6 +160,44 @@ impl Drop for Mcp {
 fn snippet(m: &mut Mcp, repo: &Path) -> Value {
     m.tool("get_code_snippet", json!({"repo":repo,"symbol":"Same"}))
 }
+#[test]
+fn opt_in_delta_rechecks_each_read_and_preserves_errors() {
+    let d = Dir::new();
+    let root = d.repo(
+        "app",
+        &format!("fn Same() {{ /* {} */ }}", "a".repeat(1500)),
+    );
+    let mut m = Mcp::new(&d.0, "2", &d.0.join("usage"));
+    let mut request = json!({
+        "name":"get_code_snippet", "arguments":{"repo":root,"symbol":"Same"},
+        "_meta":{"cgrx/delta":{"scope":"test"}}
+    });
+    let first = m.rpc("tools/call", request.clone());
+    let data = &first["result"]["structuredContent"];
+    assert!(data["full"]["source"].is_string(), "{first}");
+    assert!(data["receipt"].is_string());
+    request["_meta"]["cgrx/delta"]["previous"] = data["receipt"].clone();
+    let next = m.rpc("tools/call", request.clone());
+    assert!(
+        next["result"]["structuredContent"]["changed"].is_object(),
+        "{next}"
+    );
+    assert!(!next.to_string().contains(&"a".repeat(100)));
+    let mut fields = request.clone();
+    fields["_meta"]["cgrx/delta"] = json!({"scope":"fields","fields":true});
+    let full = m.rpc("tools/call", fields.clone());
+    fields["_meta"]["cgrx/delta"]["previous"] =
+        full["result"]["structuredContent"]["receipt"].clone();
+    let same = m.rpc("tools/call", fields);
+    assert!(same["result"]["structuredContent"]["changed"].is_object());
+    fs::write(root.join("main.rs"), "fn Same() { let changed = 1; }").unwrap();
+    let edited = m.rpc("tools/call", request.clone());
+    assert!(edited.to_string().contains("let changed"));
+    request["arguments"]["symbol"] = json!("absent");
+    let failed = m.rpc("tools/call", request);
+    assert!(failed.get("error").is_some() || failed["result"]["isError"] == true);
+    assert!(snippet(&mut m, &root)["result"]["structuredContent"]["source"].is_string());
+}
 fn orient(m: &mut Mcp, repo: &Path) -> Value {
     m.tool("orient",json!({"repo":repo,"task":"Same","budget":1,"mode":"PRECISE","scope":{"include":["main.rs"],"exclude":[],"relation_kinds":["CALLS"],"max_depth":1}}))
 }
