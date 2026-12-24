@@ -278,6 +278,7 @@ impl ReplRuntime {
     writable: false,
     configurable: false,
   }});
+  const BUILTIN_GLOBALS = new Set(Object.keys(globalThis));
 
   let turnComplete = false;
   let turnValue = undefined;
@@ -337,11 +338,15 @@ impl ReplRuntime {
         }}
       }}
     }}
+    let liveVars = Object.keys(globalThis).filter(
+      (k) => !BUILTIN_GLOBALS.has(k) && !k.startsWith("__cgrx_"),
+    );
     return JSON.stringify({{
       complete: turnComplete,
       error: turnError,
       resultJson: serializedResult,
       logs: turnComplete ? logs : [],
+      liveVars: turnComplete ? liveVars : [],
       requests,
       waiting: pending.size,
     }});
@@ -440,8 +445,11 @@ impl ReplRuntime {
                 serde_json::from_str(&state_json).map_err(|e| format!("bridge_error: {e}"))?;
 
             if state["complete"].as_bool() == Some(true) {
-                for var in &rewritten.declared_vars {
-                    self.user_vars.insert(var.clone());
+                self.user_vars.clear();
+                if let Some(vars) = state["liveVars"].as_array() {
+                    for v in vars.iter().filter_map(Value::as_str) {
+                        self.user_vars.insert(v.to_owned());
+                    }
                 }
                 if let Some(err) = state.get("error").filter(|v| !v.is_null()) {
                     let code = err["code"].as_str().unwrap_or("guest_error");

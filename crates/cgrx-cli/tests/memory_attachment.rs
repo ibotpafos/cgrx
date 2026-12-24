@@ -206,14 +206,14 @@ fn shared_memory_recalls_repeated_failure_from_symptoms_and_isolates_project_not
         let shared = "@shared";
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command.args([
-        "serve",
-        "--mode",
-        "classic",
-        "--toolset",
-        "full",
-        "--response-profile",
-        "full",
-    ]);
+            "serve",
+            "--mode",
+            "classic",
+            "--toolset",
+            "full",
+            "--response-profile",
+            "full",
+        ]);
         if multi {
             command.arg("--multi-repo");
         } else {
@@ -315,7 +315,14 @@ fn multi_repo_permission_guard_precedes_admission_and_redacts_unknown_tools() {
     fs::write(&resource, "blocked").unwrap();
     let log = root.join("usage.jsonl");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-        .args(["serve", "--multi-repo", "--mode", "classic", "--toolset", "minimal"])
+        .args([
+            "serve",
+            "--multi-repo",
+            "--mode",
+            "classic",
+            "--toolset",
+            "minimal",
+        ])
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("CGRX_TOOLSET")
         .env("CGRX_RESOURCE_DIR", resource)

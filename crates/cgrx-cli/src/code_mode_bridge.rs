@@ -97,6 +97,30 @@ pub(crate) fn dispatch_code_mode_line<D: ToolDispatcher>(
     }
     let id = request.id.unwrap();
     match request.method.as_str() {
+        "initialize" => {
+            let mut reply = fallback(dispatcher, line);
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&reply)
+                && let Some(result) = parsed.get_mut("result").and_then(Value::as_object_mut)
+            {
+                let cfg = dispatcher.config();
+                result.insert(
+                    "instructions".to_owned(),
+                    json!(format!(
+                        "CGRX Native Code Mode (stateful JS REPL). Call `execute` with JS using `cgrx.*` \
+                         (status, search, outline, snippet, usages, trace, context, impact, memory.*, \
+                         sharedMemory.*, at(repo)). Top-level bindings persist across turns; use Promise.all, \
+                         .nothrow(), and implicit return. Call `search`/`describe` or `cgrx.help()` for signatures. \
+                         Check `partial`, `errors`, and `truncated`. Toolset: {}; read_only: {}.",
+                        cfg.toolset.label(),
+                        cfg.read_only
+                    )),
+                );
+                if let Ok(encoded) = serde_json::to_string(&parsed) {
+                    reply = encoded;
+                }
+            }
+            reply
+        }
         "tools/list" => serde_json::to_string(&JsonRpcResponse::success(
             id,
             json!({ "tools": session.advertised_tools() }),

@@ -218,7 +218,17 @@ fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Resul
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let reader = BufReader::new(stream.try_clone()?);
     let mut session: Option<CodeModeSession> = if routes.mode == McpMode::Code {
-        CodeModeSession::new(routes.dispatcher_config.clone(), &routes.underlying_tools).ok()
+        match CodeModeSession::new(routes.dispatcher_config.clone(), &routes.underlying_tools) {
+            Ok(s) => Some(s),
+            Err(error) => {
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":format!("code mode init failed: {error}")}})
+                );
+                return Ok(());
+            }
+        }
     } else {
         None
     };
@@ -303,10 +313,14 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
         projects.push((root, tx));
         owners.push((router, core, rx));
     }
-    let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
     let mode = template.mode;
     let dispatcher_config = template.dispatcher_config();
     let underlying_tools = template.classic_tools_schema();
+    if mode == McpMode::Code {
+        // Validate Code Mode configuration (e.g. --store permissions) before binding/ready.
+        let _ = CodeModeSession::new(dispatcher_config.clone(), &underlying_tools)?;
+    }
+    let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
     let routes = Arc::new(Routes {
         projects,
         handshake: std::sync::Mutex::new(template),

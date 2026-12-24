@@ -285,7 +285,14 @@ impl Mcp {
             command.env("CGRX_QUALITY_POLL_MS", ms.to_string());
         }
         command
-            .args(["serve", "--multi-repo", "--mode", "classic", "--toolset", "full"])
+            .args([
+                "serve",
+                "--multi-repo",
+                "--mode",
+                "classic",
+                "--toolset",
+                "full",
+            ])
             .env("CGRX_RESPONSE_PROFILE", profile)
             .env_remove("CGRX_TOOLSET")
             .current_dir(cwd);

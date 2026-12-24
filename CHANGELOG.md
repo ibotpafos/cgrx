@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Replace the external Node.js `scripts/code-mode/` bridge with **Native Rust Code Mode**
+  (`crates/cgrx-code-mode`, embedded QuickJS-NG via `rquickjs 0.15.0`) as the default MCP
+  interface across `cgrx serve`, `cgrx serve --multi-repo`, and `cgrx daemon` + `cgrx connect`:
+  - Exposes 3 compact tools (`execute`, `search`, `describe`, ~441–488 tokens vs 6,977 classic).
+  - Provides a stateful per-connection JS REPL with persistent variables, `Promise.all`,
+    catchable `CgrxError` / `.nothrow()`, `cgrx.*` aliases, `cgrx.memory.*`, `cgrx.sharedMemory.*`,
+    cross-repo `cgrx.at(repo)`, in-process `o200k_base` token budgeting, and automatic pagination.
+  - Preserves the legacy 28–37+ tool surface via `--mode classic` / `CGRX_MCP_MODE=classic`,
+    adds `--read-only` / `CGRX_READ_ONLY=1`, and adds `cgrx schema --types`.
+
 ## v0.1.0-alpha.31
 
 - Send up to eight targets to `verify_change` in one worktree. A warm

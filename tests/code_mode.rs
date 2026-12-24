@@ -90,6 +90,13 @@ impl McpClient {
             }),
         );
         assert!(init.get("result").is_some(), "init failed: {init}");
+        if !args.contains(&"classic") {
+            let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+            assert!(
+                instructions.contains("Native Code Mode"),
+                "expected Code Mode initialize instructions, got: {instructions}"
+            );
+        }
         client
     }
 

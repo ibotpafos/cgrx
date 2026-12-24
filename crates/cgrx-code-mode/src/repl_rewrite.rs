@@ -24,6 +24,7 @@ const RESERVED_IDENTIFIERS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct RewrittenProgram {
     pub source: String,
+    #[cfg(test)]
     pub declared_vars: Vec<String>,
 }
 
@@ -60,6 +61,7 @@ pub fn rewrite_repl_code(code: &str) -> Result<RewrittenProgram, String> {
     if children.is_empty() {
         return Ok(RewrittenProgram {
             source: "(async (input) => { \"use strict\"; return undefined; })".to_owned(),
+            #[cfg(test)]
             declared_vars: Vec::new(),
         });
     }
@@ -198,15 +200,20 @@ pub fn rewrite_repl_code(code: &str) -> Result<RewrittenProgram, String> {
     }
     out.push_str("}\n})");
 
-    let mut declared_vars = hoisted_vars;
-    for name in fn_vars {
-        if !declared_vars.contains(&name) {
-            declared_vars.push(name);
+    #[cfg(test)]
+    let declared_vars = {
+        let mut vars = hoisted_vars;
+        for name in fn_vars {
+            if !vars.contains(&name) {
+                vars.push(name);
+            }
         }
-    }
+        vars
+    };
 
     Ok(RewrittenProgram {
         source: out,
+        #[cfg(test)]
         declared_vars,
     })
 }
@@ -214,6 +221,7 @@ pub fn rewrite_repl_code(code: &str) -> Result<RewrittenProgram, String> {
 fn fallback_wrap(code: &str) -> RewrittenProgram {
     RewrittenProgram {
         source: format!("(async (input) => {{\n\"use strict\";\n{code}\n}})"),
+        #[cfg(test)]
         declared_vars: Vec::new(),
     }
 }
