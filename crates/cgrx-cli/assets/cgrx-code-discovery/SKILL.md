@@ -10,6 +10,33 @@ and repository rules take precedence over this workflow. Select CGRX only when
 graph relationships, impact analysis, or prior project context help the task.
 Routine commands and self-contained edits do not require CGRX or project memory.
 
+## Native Code Mode (default)
+
+By default, CGRX exposes 3 compact tools: `execute`, `search`, and `describe`.
+Prefer batching related graph and memory reads inside `execute` rather than making
+many sequential tool calls:
+
+- **Bind `repo` once per session** (or pass `repo` on `execute` with the canonical
+  `git rev-parse --show-toplevel` path). Use `cgrx.at("/abs/other/repo")` for
+  cross-repo reads inside the same script.
+- **Stateful JS REPL**: Top-level `const`/`let`/`function` declarations persist across
+  `execute` turns. Filter large results in JavaScript and return only the distilled
+  object or expression. Pass `{"reset": true}` after compaction or handoff.
+- **Parallelism & error handling**: Batch independent reads with `Promise.all([...])`.
+  Use `.nothrow()` (returns `{ ok, value | error }`) or `try/catch` around probes that
+  may fail so one miss does not abort the script.
+- **Discovery**: Call `search` / `describe` (or `cgrx.help(query)` / `cgrx.describe(name)`
+  inside `execute`) before guessing unfamiliar arguments.
+- **Shortcuts**: Canonical names (`cgrx.search_graph`, `cgrx.get_outline`, `cgrx.find_usages`,
+  `cgrx.trace_path`, `cgrx.get_code_snippet`, `cgrx.prepare_task_context`, `cgrx.validate_change`)
+  plus short aliases (`cgrx.search`, `cgrx.outline`, `cgrx.usages`, `cgrx.trace`, `cgrx.snippet`,
+  `cgrx.context`, `cgrx.impact`) and `cgrx.memory.*` / `cgrx.sharedMemory.*` are available.
+- **Honesty**: Always inspect `partial`, `errors`, and `truncated` on the `execute` response.
+  For paginated output (`truncated: true`), fetch remaining slices with `{"handle":"...","offset":next}`.
+
+If the server was explicitly started with `--mode classic`, invoke the individual tools
+listed below directly.
+
 ## Local bundles
 
 MCP first. Use native tools with the canonical repo when listed and authorized.

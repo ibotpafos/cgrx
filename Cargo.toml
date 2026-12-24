@@ -8,6 +8,7 @@ members = [
   "crates/cgrx-capsule",
   "crates/cgrx-cgcr",
   "crates/cgrx-mcp",
+  "crates/cgrx-code-mode",
   "crates/cgrx-cli",
 ]
 
@@ -20,10 +21,12 @@ repository = "https://github.com/ibotpafos/cgrx"
 
 [workspace.dependencies]
 blake3 = "1.8.7"
+rquickjs = { version = "=0.15.0", default-features = false }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.143"
 cgrx-capsule = { path = "crates/cgrx-capsule" }
 cgrx-cgcr = { path = "crates/cgrx-cgcr" }
+cgrx-code-mode = { path = "crates/cgrx-code-mode" }
 cgrx-core = { path = "crates/cgrx-core" }
 cgrx-languages = { path = "crates/cgrx-languages" }
 cgrx-mcp = { path = "crates/cgrx-mcp" }

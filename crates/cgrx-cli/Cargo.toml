@@ -15,6 +15,7 @@ path = "src/main.rs"
 tempfile = "=3.27.0"
 toml = { version = "=1.1.6", default-features = false, features = ["parse", "serde"] }
 cgrx-capsule.workspace = true
+cgrx-code-mode.workspace = true
 cgrx-core.workspace = true
 cgrx-cgcr.workspace = true
 cgrx-languages.workspace = true
@@ -46,6 +47,10 @@ path = "../../tests/cli.rs"
 [[test]]
 name = "multi_repo"
 path = "../../tests/multi_repo.rs"
+
+[[test]]
+name = "code_mode"
+path = "../../tests/code_mode.rs"
 
 [features]
 # Validation-only opt-in; never enabled by a default or release build.

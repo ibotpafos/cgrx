@@ -11,6 +11,7 @@ static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
     command.env("CGRX_RESPONSE_PROFILE", "full");
+    command.env("CGRX_MCP_MODE", "classic");
     command
 }
 

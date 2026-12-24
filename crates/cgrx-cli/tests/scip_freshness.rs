@@ -90,7 +90,7 @@ struct Session {
 impl Session {
     fn new(fixture: &Fixture, profile: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-            .args(["serve", "--root"])
+            .args(["serve", "--mode", "classic", "--root"])
             .arg(fixture.repo())
             .arg("--scip")
             .arg(fixture.0.join("index.scip"))

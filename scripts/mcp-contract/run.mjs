@@ -12,7 +12,7 @@ try {
   fs.appendFileSync(path.join(repo,'service.ts'),Array.from({length:30},(_,i)=>`function caller${i}() { return alpha(${i}); }\n`).join(''));
   execFileSync('git',['init','-q',repo]);execFileSync('git',['-C',repo,'add','.']);execFileSync('git',['-C',repo,'-c','user.name=Contract','-c','user.email=contract@example.invalid','commit','-qm','fixture']);
   const client=new Client({name:'cgrx-ci-contract',version:'1'},{});
-  await client.connect(new StdioClientTransport({command:binary,args:['serve','--multi-repo','--response-profile',profile],env:{...process.env,CGRX_TOOLSET:'full',CGRX_MEMORY_EMBEDDINGS:'off',CGRX_QUALITY_POLL_MS:'200',CGRX_INSTALL_PROBE:'1',CGRX_PAPR_SOCKET:''}}));
+  await client.connect(new StdioClientTransport({command:binary,args:['serve','--multi-repo','--mode','classic','--response-profile',profile],env:{...process.env,CGRX_TOOLSET:'full',CGRX_MEMORY_EMBEDDINGS:'off',CGRX_QUALITY_POLL_MS:'200',CGRX_INSTALL_PROBE:'1',CGRX_PAPR_SOCKET:''}}));
   const covered=new Set();let tools;let expectedErrors=0;
   const invoke=async(name,args={},allowError=null)=>{
    assert.ok(tools.some(t=>t.name===name),`tool ${name} absent`);covered.add(name);

@@ -53,3 +53,11 @@ Their ISC license notices are retained in [licenses/d3-ISC.txt](licenses/d3-ISC.
 
 Syntax-only review hints use ast-grep-core 0.45.2 (MIT).
 Upstream: https://github.com/ast-grep/ast-grep .
+
+## rquickjs / QuickJS-NG
+
+Native Code Mode embeds `rquickjs` 0.15.0 (MIT) over vendored QuickJS-NG (MIT)
+for sandboxed stateful JavaScript REPL execution.
+Upstreams: [rquickjs](https://github.com/DelSkayn/rquickjs) and
+[QuickJS-NG](https://github.com/quickjs-ng/quickjs).
+Retained notice: [rquickjs MIT](licenses/rquickjs-MIT.txt).

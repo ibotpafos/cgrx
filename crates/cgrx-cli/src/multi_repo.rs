@@ -5,14 +5,19 @@ mod bundles;
 mod daemon;
 mod delta;
 mod worker;
-use super::{managed_state_path, open_managed_runtime};
+use super::{code_mode_bridge, managed_state_path, open_managed_runtime};
 use crate::mcp_backend::RuntimeMcpBackend;
 use crate::resources::{self, Limits};
 use cgrx_capsule::Tokenizer;
+use cgrx_code_mode::{
+    CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome,
+    advertised_tools_schema,
+};
 use cgrx_core::{Hash32, RepoSnapshot};
 use cgrx_mcp::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResponseProfile, SHARED_MEMORY_REPO, Server,
-    Toolset, model_visible_schema_json, resolve_response_profile, resolve_toolset,
+    JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpMode, ResponseProfile, SHARED_MEMORY_REPO,
+    Server, Toolset, model_visible_schema_json, resolve_mcp_mode, resolve_read_only,
+    resolve_response_profile, resolve_toolset,
 };
 #[cfg(unix)]
 pub(super) use daemon::{connect, daemon};
@@ -77,6 +82,9 @@ struct Router {
     max_repos: usize,
     response_profile: ResponseProfile,
     toolset: Toolset,
+    mode: McpMode,
+    read_only: bool,
+    workflow_store: Option<PathBuf>,
     clock: u64,
     nonce: String,
     limits: Limits,
@@ -99,10 +107,32 @@ fn configured(args: &[String], shared: bool) -> Result<Router, String> {
     }
     let mut response_profile_arg = None;
     let mut toolset_arg = None;
+    let mut mode_arg = None;
+    let mut read_only_flag = false;
+    let mut workflow_store = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--multi-repo" => {}
+            "--read-only" => {
+                read_only_flag = true;
+            }
+            "--mode" => {
+                i += 1;
+                mode_arg = Some(
+                    args.get(i)
+                        .ok_or("--mode requires code or classic")?
+                        .as_str(),
+                );
+            }
+            "--store" => {
+                i += 1;
+                let path = PathBuf::from(args.get(i).ok_or("--store requires an absolute path")?);
+                if !path.is_absolute() {
+                    return Err("--store requires an absolute directory path".to_owned());
+                }
+                workflow_store = Some(path);
+            }
             "--max-repos" => {
                 i += 1;
                 max_repos = args
@@ -169,12 +199,29 @@ fn configured(args: &[String], shared: bool) -> Result<Router, String> {
         }
         i += 1;
     }
-    let response_profile = resolve_response_profile(
-        std::env::var("CGRX_RESPONSE_PROFILE").ok().as_deref(),
-        response_profile_arg,
+    let mode = resolve_mcp_mode(std::env::var("CGRX_MCP_MODE").ok().as_deref(), mode_arg);
+    let read_only = resolve_read_only(
+        std::env::var("CGRX_READ_ONLY").ok().as_deref(),
+        read_only_flag,
     );
+    let explicit_profile = std::env::var("CGRX_RESPONSE_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || response_profile_arg.is_some();
+    let response_profile = if mode == McpMode::Code && !explicit_profile {
+        ResponseProfile::Full
+    } else {
+        resolve_response_profile(
+            std::env::var("CGRX_RESPONSE_PROFILE").ok().as_deref(),
+            response_profile_arg,
+        )
+    };
     let toolset = resolve_toolset(std::env::var("CGRX_TOOLSET").ok().as_deref(), toolset_arg);
     let mut router = Router::new(max_repos, response_profile, toolset);
+    router.mode = mode;
+    router.read_only = read_only;
+    router.workflow_store = workflow_store;
     router.limits = limits;
     cgrx_store::configure_memory_model_worker(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -212,6 +259,41 @@ fn maintain(router: &mut Router) {
 }
 
 fn serve_stdio(router: &mut Router) -> Result<(), String> {
+    let mut code_mode = if router.mode == McpMode::Code {
+        let tools = router.classic_tools_schema();
+        let cfg = router.dispatcher_config();
+        let session = CodeModeSession::new(cfg.clone(), &tools)?;
+        Some((session, cfg))
+    } else {
+        None
+    };
+
+    struct RouterDispatcher<'a> {
+        router: &'a mut Router,
+        config: DispatcherConfig,
+        next_id: u64,
+    }
+    impl ToolDispatcher for RouterDispatcher<'_> {
+        fn config(&self) -> &DispatcherConfig {
+            &self.config
+        }
+        fn call_underlying_tool(
+            &mut self,
+            name: &str,
+            arguments: Value,
+        ) -> Result<ToolOutcome, ToolError> {
+            self.next_id += 1;
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": self.next_id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            let reply = self.router.dispatch(&frame.to_string());
+            code_mode_bridge::parse_classic_tool_response(&reply)
+        }
+    }
+
     let receive = read_stdio_frames();
     let mut stdout = io::stdout().lock();
     loop {
@@ -239,7 +321,21 @@ fn serve_stdio(router: &mut Router) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let response = router.dispatch(&line);
+        let response = if let Some((session, cfg)) = code_mode.as_mut() {
+            let mut dispatcher = RouterDispatcher {
+                router,
+                config: cfg.clone(),
+                next_id: 0,
+            };
+            code_mode_bridge::dispatch_code_mode_line(
+                &line,
+                session,
+                &mut dispatcher,
+                |disp, raw| disp.router.dispatch(raw),
+            )
+        } else {
+            router.dispatch(&line)
+        };
         if !response.is_empty() {
             writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
@@ -318,6 +414,9 @@ impl Router {
             max_repos,
             response_profile,
             toolset,
+            mode: McpMode::Code,
+            read_only: false,
+            workflow_store: None,
             clock: 0,
             nonce: format!(
                 "{}-{}",
@@ -431,6 +530,42 @@ impl Router {
         }
     }
 
+    fn dispatcher_config(&self) -> DispatcherConfig {
+        DispatcherConfig {
+            toolset: self.toolset,
+            read_only: self.read_only,
+            multi_repo: true,
+            default_repo: None,
+            workflow_store: self.workflow_store.clone(),
+        }
+    }
+
+    fn classic_tools_schema(&self) -> Vec<Value> {
+        let mut schema: Vec<_> = tool_schema()
+            .iter()
+            .filter(|tool| self.transport.allows_tool(tool["name"].as_str().unwrap()))
+            .cloned()
+            .collect();
+        schema.extend(self.bundles.schemas.iter().cloned());
+        if assurance::enabled(self.toolset) {
+            schema.extend(assurance::schemas());
+        }
+        for tool in &mut schema {
+            if tool["inputSchema"]["properties"].get("repo").is_none() {
+                tool["inputSchema"]["properties"]["repo"] = json!({"type":"string","description":"Absolute local Git worktree root. Required on every call."});
+            }
+            let s = &mut tool["inputSchema"];
+            if s.get("required").is_none() {
+                s["required"] = json!([]);
+            }
+            let required = s["required"].as_array_mut().unwrap();
+            if !required.contains(&json!("repo")) {
+                required.push(json!("repo"));
+            }
+        }
+        schema
+    }
+
     fn dispatch(&mut self, line: &str) -> String {
         let started = Instant::now();
         self.response_repo = None;
@@ -448,28 +583,7 @@ impl Router {
             .expect("ping response");
         }
         if request.method == "tools/list" {
-            let mut schema: Vec<_> = tool_schema()
-                .iter()
-                .filter(|tool| self.transport.allows_tool(tool["name"].as_str().unwrap()))
-                .cloned()
-                .collect();
-            schema.extend(self.bundles.schemas.iter().cloned());
-            if assurance::enabled(self.toolset) {
-                schema.extend(assurance::schemas());
-            }
-            for tool in &mut schema {
-                if tool["inputSchema"]["properties"].get("repo").is_none() {
-                    tool["inputSchema"]["properties"]["repo"] = json!({"type":"string","description":"Absolute local Git worktree root. Required on every call."});
-                }
-                let s = &mut tool["inputSchema"];
-                if s.get("required").is_none() {
-                    s["required"] = json!([]);
-                }
-                let required = s["required"].as_array_mut().unwrap();
-                if !required.contains(&json!("repo")) {
-                    required.push(json!("repo"));
-                }
-            }
+            let schema = self.classic_tools_schema();
             return serde_json::to_string(&JsonRpcResponse::success(
                 request.id.unwrap(),
                 json!({"tools":schema}),

@@ -1,6 +1,10 @@
 //! One process, ordered dispatch within each registered worktree.
-use super::{Router, configured, idle_wait, maintain, read_frames};
-use serde_json::json;
+use super::{
+    Router, advertised_tools_schema, code_mode_bridge, configured, idle_wait, maintain, read_frames,
+};
+use cgrx_code_mode::{CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome};
+use cgrx_mcp::{JsonRpcResponse, McpMode};
+use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
@@ -63,6 +67,9 @@ enum Event {
 struct Routes {
     projects: Vec<(Option<PathBuf>, mpsc::SyncSender<Event>)>,
     handshake: std::sync::Mutex<Router>,
+    mode: McpMode,
+    dispatcher_config: DispatcherConfig,
+    underlying_tools: Vec<Value>,
 }
 impl Routes {
     fn call(&self, client: u64, line: String) -> Option<String> {
@@ -81,6 +88,19 @@ impl Routes {
         let Ok(request) = serde_json::from_str::<cgrx_mcp::JsonRpcRequest>(&line) else {
             return ask(0, line);
         };
+        if self.mode == McpMode::Code
+            && request.method == "tools/list"
+            && request.jsonrpc == "2.0"
+            && let Some(id) = request.id
+        {
+            return Some(
+                serde_json::to_string(&JsonRpcResponse::success(
+                    id,
+                    json!({ "tools": advertised_tools_schema(true) }),
+                ))
+                .expect("tools/list response"),
+            );
+        }
         // A new stdio client must not wait for an unrelated repository to
         // finish loading before it can discover the server's tools.
         if matches!(
@@ -122,11 +142,86 @@ impl Routes {
             .unwrap_or(0);
         ask(index, line)
     }
+
+    fn call_classic(&self, client: u64, line: String) -> Option<String> {
+        let ask = |index: usize, line: String| {
+            let (reply, rx) = mpsc::sync_channel(1);
+            self.projects[index]
+                .1
+                .send(Event::Frame(Request {
+                    client,
+                    line,
+                    reply,
+                }))
+                .ok()?;
+            rx.recv().ok()
+        };
+        if self.projects.len() == 1 {
+            return ask(0, line);
+        }
+        let index = serde_json::from_str::<cgrx_mcp::JsonRpcRequest>(&line)
+            .ok()
+            .and_then(|req| {
+                req.params
+                    .pointer("/arguments/repo")
+                    .and_then(|r| r.as_str())
+                    .map(Path::new)
+                    .filter(|p| p.is_absolute())
+                    .and_then(|p| p.canonicalize().ok())
+                    .and_then(|p| {
+                        self.projects
+                            .iter()
+                            .position(|(root, _)| root.as_ref() == Some(&p))
+                    })
+            })
+            .unwrap_or(0);
+        ask(index, line)
+    }
+}
+
+struct DaemonClientDispatcher<'a> {
+    client: u64,
+    routes: &'a Routes,
+    next_id: u64,
+}
+
+impl ToolDispatcher for DaemonClientDispatcher<'_> {
+    fn config(&self) -> &DispatcherConfig {
+        &self.routes.dispatcher_config
+    }
+
+    fn call_underlying_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolOutcome, ToolError> {
+        self.next_id += 1;
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": self.next_id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let reply = self
+            .routes
+            .call_classic(self.client, frame.to_string())
+            .ok_or_else(|| ToolError {
+                code: "cgrx.daemon_disconnected".to_owned(),
+                message: "daemon project owner stopped responding".to_owned(),
+                data: None,
+            })?;
+        code_mode_bridge::parse_classic_tool_response(&reply)
+    }
 }
 
 fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let reader = BufReader::new(stream.try_clone()?);
+    let mut session: Option<CodeModeSession> = if routes.mode == McpMode::Code {
+        CodeModeSession::new(routes.dispatcher_config.clone(), &routes.underlying_tools).ok()
+    } else {
+        None
+    };
     read_frames(reader, |frame| {
         let response = match frame {
             Err(message) => {
@@ -135,10 +230,35 @@ fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Resul
             }
             Ok(line) if line.trim().is_empty() => return true,
             Ok(line) => {
-                let Some(answer) = routes.call(client, line) else {
-                    return false;
-                };
-                answer
+                if let Some(code_session) = session.as_mut() {
+                    let mut dispatcher = DaemonClientDispatcher {
+                        client,
+                        routes: &routes,
+                        next_id: 0,
+                    };
+                    let mut disconnected = false;
+                    let answer = code_mode_bridge::dispatch_code_mode_line(
+                        &line,
+                        code_session,
+                        &mut dispatcher,
+                        |disp, raw| match disp.routes.call(disp.client, raw.to_owned()) {
+                            Some(reply) => reply,
+                            None => {
+                                disconnected = true;
+                                String::new()
+                            }
+                        },
+                    );
+                    if disconnected {
+                        return false;
+                    }
+                    answer
+                } else {
+                    let Some(answer) = routes.call(client, line) else {
+                        return false;
+                    };
+                    answer
+                }
             }
         };
         response.is_empty() || writeln!(stream, "{response}").is_ok()
@@ -184,9 +304,15 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
         owners.push((router, core, rx));
     }
     let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
+    let mode = template.mode;
+    let dispatcher_config = template.dispatcher_config();
+    let underlying_tools = template.classic_tools_schema();
     let routes = Arc::new(Routes {
         projects,
         handshake: std::sync::Mutex::new(template),
+        mode,
+        dispatcher_config,
+        underlying_tools,
     });
     for (router, core, rx) in owners.drain(1..) {
         std::thread::Builder::new()

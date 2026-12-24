@@ -328,7 +328,7 @@ fn legacy_false_proven_containment_fails_static_open_and_managed_cli_reindexes()
     assert_eq!(error.code(), "extraction_revision");
 
     let static_output = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-        .args(["serve", "--state"])
+        .args(["serve", "--mode", "classic", "--state"])
         .arg(&managed)
         .stdin(Stdio::null())
         .output()

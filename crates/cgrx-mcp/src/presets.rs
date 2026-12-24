@@ -5,6 +5,79 @@
 use serde::Deserialize;
 use std::str::FromStr;
 
+/// Controls which MCP tool surface the server advertises.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum McpMode {
+    /// Compact stateful JS REPL surface (`execute`, `search`, `describe`).
+    #[default]
+    Code,
+    /// Legacy individual MCP tools (`minimal`, `standard`, or `full` toolset).
+    Classic,
+}
+
+impl McpMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Classic => "classic",
+        }
+    }
+}
+
+impl FromStr for McpMode {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "code" | "code-mode" | "code_mode" | "repl" => Ok(Self::Code),
+            "classic" | "legacy" | "tools" => Ok(Self::Classic),
+            other => Err(format!("unknown MCP mode: {other}")),
+        }
+    }
+}
+
+impl std::fmt::Display for McpMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// Resolve the MCP mode with `CGRX_MCP_MODE` taking precedence over `--mode`.
+#[must_use]
+pub fn resolve_mcp_mode(env_value: Option<&str>, cli_value: Option<&str>) -> McpMode {
+    if let Some(raw) = env_value {
+        let value = raw.trim();
+        if !value.is_empty() {
+            return McpMode::from_str(value).unwrap_or_else(|error| {
+                eprintln!("warning: {error}; falling back to code");
+                McpMode::Code
+            });
+        }
+    }
+    if let Some(raw) = cli_value {
+        return raw.parse().unwrap_or_else(|error| {
+            eprintln!("warning: {error}; falling back to code");
+            McpMode::Code
+        });
+    }
+    McpMode::default()
+}
+
+/// Resolve read-only mode from `CGRX_READ_ONLY` or `--read-only`.
+#[must_use]
+pub fn resolve_read_only(env_value: Option<&str>, cli_flag: bool) -> bool {
+    if cli_flag {
+        return true;
+    }
+    env_value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 /// Controls how much of each tool result is returned in `structuredContent`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseProfile {
@@ -411,5 +484,27 @@ mod tests {
             resolve_response_profile(Some("full"), Some("token-efficient")),
             ResponseProfile::Full
         );
+    }
+
+    #[test]
+    fn mcp_mode_defaults_to_code_and_supports_classic_fallback() {
+        assert_eq!(McpMode::default(), McpMode::Code);
+        assert_eq!(resolve_mcp_mode(None, None), McpMode::Code);
+        assert_eq!(resolve_mcp_mode(None, Some("classic")), McpMode::Classic);
+        assert_eq!(
+            resolve_mcp_mode(Some("classic"), Some("code")),
+            McpMode::Classic
+        );
+        assert_eq!(resolve_mcp_mode(Some("repl"), None), McpMode::Code);
+        assert_eq!(resolve_mcp_mode(Some("bogus"), None), McpMode::Code);
+    }
+
+    #[test]
+    fn read_only_resolution_checks_cli_and_env() {
+        assert!(!resolve_read_only(None, false));
+        assert!(resolve_read_only(None, true));
+        assert!(resolve_read_only(Some("1"), false));
+        assert!(resolve_read_only(Some("true"), false));
+        assert!(!resolve_read_only(Some("0"), false));
     }
 }

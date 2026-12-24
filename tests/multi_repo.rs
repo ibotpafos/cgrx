@@ -98,6 +98,8 @@ impl Mcp {
             .args([
                 "serve",
                 "--multi-repo",
+                "--mode",
+                "classic",
                 "--max-repos",
                 cap,
                 "--toolset",
@@ -1209,7 +1211,7 @@ fn multi_repo_invalid_flags() {
 fn multi_repo_defaults_to_token_efficient_responses() {
     let directory = Dir::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-        .args(["serve", "--multi-repo"])
+        .args(["serve", "--multi-repo", "--mode", "classic"])
         .current_dir(&directory.0)
         .env_remove("CGRX_RESPONSE_PROFILE")
         .stdin(Stdio::piped())
@@ -1592,7 +1594,7 @@ fn multi_repo_live_identical_repositories_reject_foreign_handles_and_preserve_co
         "{expanded}"
     );
     let mut single = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-        .args(["serve", "--root"])
+        .args(["serve", "--mode", "classic", "--root"])
         .arg(&a)
         .args(["--response-profile", "full"])
         .stdin(Stdio::piped())
@@ -2594,7 +2596,7 @@ fn multi_repo_toolset_selection_matches_advertisement_enforcement_and_redaction(
         let _ = fs::remove_file(&log);
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command
-            .args(["serve", "--multi-repo"])
+            .args(["serve", "--multi-repo", "--mode", "classic"])
             .current_dir(&d.0)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
@@ -2781,7 +2783,14 @@ fn multi_repo_selected_toolset_preserves_routing_and_response_profile_precedence
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
         command
-            .args(["serve", "--multi-repo", "--toolset", "full"])
+            .args([
+                "serve",
+                "--multi-repo",
+                "--mode",
+                "classic",
+                "--toolset",
+                "full",
+            ])
             .current_dir(&d.0)
             .env_remove("CGRX_TOOLSET")
             .env_remove("CGRX_RESPONSE_PROFILE")
@@ -2851,7 +2860,7 @@ fn papr_is_advertised_only_when_configured() {
         for configured in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_cgrx"));
             command
-                .args(["serve", "--toolset", "standard"])
+                .args(["serve", "--mode", "classic", "--toolset", "standard"])
                 .args(&args)
                 .env_remove("CGRX_TOOLSET")
                 .env_remove("CGRX_PAPR_SOCKET")

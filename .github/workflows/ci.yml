@@ -64,40 +64,38 @@ jobs:
           cache-dependency-path: scripts/mcp-contract/package-lock.json
       - name: Install pinned MCP contract client
         run: npm ci --prefix scripts/mcp-contract --ignore-scripts --no-audit --no-fund
-      - name: Validate every MCP tool in full and token-efficient profiles
+      - name: Validate Native Code Mode MCP contract
+        run: |
+          node scripts/mcp-contract/code-mode.mjs target/release/cgrx
+      - name: Validate every classic MCP tool in full and token-efficient profiles
         run: |
           node scripts/mcp-contract/run.mjs target/release/cgrx
-      - name: Test optional Code Mode bridge
-        working-directory: scripts/code-mode
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm test
-      - run: python3 scripts/smoke_mcp.py target/release/cgrx
+      - run: CGRX_MCP_MODE=classic python3 scripts/smoke_mcp.py target/release/cgrx
       - name: Intent, regression prediction and isolated repair checks
-        run: CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_quality_tools.py
+        run: CGRX_MCP_MODE=classic CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_quality_tools.py
       - name: Check sandbox verification sessions and adaptive context
         run: |
-          CGRX_TEST_BINARY="$PWD/target/release/cgrx" python3 scripts/test_verify_session.py
+          CGRX_MCP_MODE=classic CGRX_TEST_BINARY="$PWD/target/release/cgrx" python3 scripts/test_verify_session.py
           python3 scripts/test_adaptive_context.py
           python3 scripts/test_skill_eval_usage.py
       - name: Predictive context, project metadata and structural edits
-        run: CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_intelligence.py
+        run: CGRX_MCP_MODE=classic CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_intelligence.py
       - name: Shared daemon registry, watchers and background refresh
-        run: CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_daemon.py
+        run: CGRX_MCP_MODE=classic CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_daemon.py
       - name: Native MCP resource lifecycle and 24-session regression
-        run: CGRX_TEST_BINARY=target/release/cgrx python3 -m unittest discover -s scripts -p test_mcp_resources.py
-      - run: python3 scripts/smoke_scopes.py target/release/cgrx
+        run: CGRX_MCP_MODE=classic CGRX_TEST_BINARY=target/release/cgrx python3 -m unittest discover -s scripts -p test_mcp_resources.py
+      - run: CGRX_MCP_MODE=classic python3 scripts/smoke_scopes.py target/release/cgrx
       - name: Validate code discovery and complete compact search pages
-        run: python3 scripts/eval_search_discovery.py target/release/cgrx
-      - run: python3 scripts/eval_relationships.py target/release/cgrx
-      - run: python3 scripts/eval_change_missions.py target/release/cgrx
-      - run: python3 scripts/eval_change_quality_gates.py target/release/cgrx
-      - run: python3 scripts/eval_repository_quality_gates.py target/release/cgrx
-      - run: python3 scripts/eval_mistake_ledger.py target/release/cgrx --warn-only
+        run: CGRX_MCP_MODE=classic python3 scripts/eval_search_discovery.py target/release/cgrx
+      - run: CGRX_MCP_MODE=classic python3 scripts/eval_relationships.py target/release/cgrx
+      - run: CGRX_MCP_MODE=classic python3 scripts/eval_change_missions.py target/release/cgrx
+      - run: CGRX_MCP_MODE=classic python3 scripts/eval_change_quality_gates.py target/release/cgrx
+      - run: CGRX_MCP_MODE=classic python3 scripts/eval_repository_quality_gates.py target/release/cgrx
+      - run: CGRX_MCP_MODE=classic python3 scripts/eval_mistake_ledger.py target/release/cgrx --warn-only
       - name: Relationship evaluator integrity and real MCP fanout
-        run: CGRX_EVAL_BINARY=target/release/cgrx python3 -m unittest discover -s scripts -p test_eval_relationships.py
+        run: CGRX_MCP_MODE=classic CGRX_EVAL_BINARY=target/release/cgrx python3 -m unittest discover -s scripts -p test_eval_relationships.py
       - name: Refactor evaluator integrity
-        run: python3 -m unittest discover -s scripts -p test_eval_refactors.py
+        run: CGRX_MCP_MODE=classic python3 -m unittest discover -s scripts -p test_eval_refactors.py
 
   python-checks:
     runs-on: ubuntu-latest

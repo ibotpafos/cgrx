@@ -67,7 +67,7 @@ fn multi_repo_mcp_imports_and_traces_observed_calls_without_inline_payloads() {
         .join("\n")
         + "\n";
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgrx"))
-        .args(["serve", "--multi-repo", "--toolset", "full"])
+        .args(["serve", "--multi-repo", "--mode", "classic", "--toolset", "full"])
         .env_remove("CGRX_TOOLSET")
         .env_remove("CGRX_PAPR_SOCKET")
         .env("CGRX_RESPONSE_PROFILE", "full")

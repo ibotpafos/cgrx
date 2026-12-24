@@ -1,3 +1,4 @@
+mod code_mode_bridge;
 mod mcp_backend;
 mod multi_repo;
 mod resources;
@@ -14,10 +15,14 @@ use std::time::Instant;
 
 use cgrx_capsule::Tokenizer;
 use cgrx_cli::{Runtime, RuntimeEvidenceFormat};
+use cgrx_code_mode::{
+    Catalog, CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome,
+    advertised_tools_schema,
+};
 use cgrx_core::{Hash32, QueryRequest, RelationKind, Scope};
 use cgrx_mcp::{
-    Server, Toolset, gate_to_sarif, model_visible_schema_json, resolve_response_profile,
-    resolve_toolset,
+    McpMode, ResponseProfile, Server, Toolset, gate_to_sarif, model_visible_schema_json,
+    resolve_mcp_mode, resolve_read_only, resolve_response_profile, resolve_toolset,
 };
 use cgrx_store::MemoryStore;
 use serde::Deserialize;
@@ -281,6 +286,9 @@ fn validate_flags(args: &[String], allowed: &[&str]) -> Result<(), String> {
         "--apply",
         "--include-probes",
         "--multi-repo",
+        "--read-only",
+        "--count-tokens",
+        "--types",
     ];
     let mut cursor = 0;
     while cursor < args.len() {
@@ -857,6 +865,9 @@ fn serve(args: &[String]) -> Result<(), String> {
             "--state",
             "--watch-root",
             "--scip",
+            "--mode",
+            "--read-only",
+            "--store",
             "--toolset",
             "--response-profile",
             "--multi-repo",
@@ -885,15 +896,38 @@ fn serve(args: &[String]) -> Result<(), String> {
     }) {
         return Err("resource limits require --multi-repo".to_owned());
     }
+    let mode = resolve_mcp_mode(
+        env::var("CGRX_MCP_MODE").ok().as_deref(),
+        optional_flag(args, "--mode"),
+    );
+    let read_only = resolve_read_only(
+        env::var("CGRX_READ_ONLY").ok().as_deref(),
+        args.iter().any(|a| a == "--read-only"),
+    );
+    let workflow_store = optional_flag(args, "--store").map(PathBuf::from);
+    if let Some(store) = &workflow_store
+        && !store.is_absolute()
+    {
+        return Err("--store requires an absolute directory path".to_owned());
+    }
     // Resolve the active toolset: CGRX_TOOLSET env wins, then --toolset, else standard.
     let toolset = resolve_toolset(
         env::var("CGRX_TOOLSET").ok().as_deref(),
         optional_flag(args, "--toolset"),
     );
-    let response_profile = resolve_response_profile(
-        env::var("CGRX_RESPONSE_PROFILE").ok().as_deref(),
-        optional_flag(args, "--response-profile"),
-    );
+    let explicit_profile = env::var("CGRX_RESPONSE_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || optional_flag(args, "--response-profile").is_some();
+    let response_profile = if mode == McpMode::Code && !explicit_profile {
+        ResponseProfile::Full
+    } else {
+        resolve_response_profile(
+            env::var("CGRX_RESPONSE_PROFILE").ok().as_deref(),
+            optional_flag(args, "--response-profile"),
+        )
+    };
     let root = optional_flag(args, "--root").map(PathBuf::from);
     if optional_flag(args, "--scip").is_some() && root.is_none() {
         return Err("serve --scip requires --root".to_owned());
@@ -948,6 +982,52 @@ fn serve(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|_| format!("{}-{}", client, std::process::id()));
         server.enable_usage_log(path, client, session);
     }
+    let mut code_mode = if mode == McpMode::Code {
+        let list_reply =
+            server.dispatch_line(r#"{"jsonrpc":"2.0","id":0,"method":"tools/list","params":{}}"#);
+        let underlying_tools = serde_json::from_str::<Value>(&list_reply)
+            .ok()
+            .and_then(|v| v["result"]["tools"].as_array().cloned())
+            .unwrap_or_default();
+        let cfg = DispatcherConfig {
+            toolset,
+            read_only,
+            multi_repo: false,
+            default_repo: None,
+            workflow_store,
+        };
+        let session = CodeModeSession::new(cfg.clone(), &underlying_tools)?;
+        Some((session, cfg))
+    } else {
+        None
+    };
+
+    struct SingleRepoDispatcher<'a> {
+        server: &'a mut Server,
+        config: DispatcherConfig,
+        next_id: u64,
+    }
+    impl ToolDispatcher for SingleRepoDispatcher<'_> {
+        fn config(&self) -> &DispatcherConfig {
+            &self.config
+        }
+        fn call_underlying_tool(
+            &mut self,
+            name: &str,
+            arguments: Value,
+        ) -> Result<ToolOutcome, ToolError> {
+            self.next_id += 1;
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": self.next_id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            let reply = self.server.dispatch_line(&frame.to_string());
+            code_mode_bridge::parse_classic_tool_response(&reply)
+        }
+    }
+
     use std::sync::mpsc::RecvTimeoutError;
     let input = multi_repo::read_stdio_frames();
     let mut stdout = io::stdout().lock();
@@ -973,7 +1053,21 @@ fn serve(args: &[String]) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let response = server.dispatch_line(&line);
+        let response = if let Some((session, cfg)) = code_mode.as_mut() {
+            let mut dispatcher = SingleRepoDispatcher {
+                server: &mut server,
+                config: cfg.clone(),
+                next_id: 0,
+            };
+            code_mode_bridge::dispatch_code_mode_line(
+                &line,
+                session,
+                &mut dispatcher,
+                |disp, raw| disp.server.dispatch_line(raw),
+            )
+        } else {
+            server.dispatch_line(&line)
+        };
         if response.is_empty() {
             continue;
         }
@@ -1379,14 +1473,54 @@ fn comma_separated_flag(args: &[String], name: &str) -> Vec<String> {
 }
 
 fn schema(args: &[String]) -> Result<(), String> {
-    let schema = model_visible_schema_json();
-    if args == ["--count-tokens"] {
+    validate_flags(
+        args,
+        &[
+            "--count-tokens",
+            "--mode",
+            "--types",
+            "--toolset",
+            "--read-only",
+            "--multi-repo",
+        ],
+    )?;
+    let mode = resolve_mcp_mode(
+        env::var("CGRX_MCP_MODE").ok().as_deref(),
+        optional_flag(args, "--mode"),
+    );
+    let read_only = resolve_read_only(
+        env::var("CGRX_READ_ONLY").ok().as_deref(),
+        args.iter().any(|a| a == "--read-only"),
+    );
+    let toolset = resolve_toolset(
+        env::var("CGRX_TOOLSET").ok().as_deref(),
+        optional_flag(args, "--toolset"),
+    );
+    let multi_repo = args.iter().any(|a| a == "--multi-repo");
+
+    if args.iter().any(|a| a == "--types") {
+        let all_tools: Vec<Value> =
+            serde_json::from_str(&model_visible_schema_json()).expect("static schema");
+        let filtered: Vec<Value> = all_tools
+            .into_iter()
+            .filter(|t| t["name"].as_str().is_some_and(|n| toolset.allows(n)))
+            .collect();
+        let catalog = Catalog::from_tools(&filtered, read_only);
+        print!("{}", catalog.declarations());
+        return Ok(());
+    }
+
+    let schema = match mode {
+        McpMode::Code => {
+            serde_json::to_string(&advertised_tools_schema(multi_repo)).expect("code mode schema")
+        }
+        McpMode::Classic => model_visible_schema_json(),
+    };
+    if args.iter().any(|a| a == "--count-tokens") {
         let tokenizer = Tokenizer::o200k_base().map_err(|error| error.to_string())?;
         println!("schema_tokens={}", tokenizer.count(&schema));
-    } else if args.is_empty() {
-        println!("{schema}");
     } else {
-        return Err("schema accepts only --count-tokens".to_owned());
+        println!("{schema}");
     }
     Ok(())
 }

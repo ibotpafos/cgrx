@@ -1,141 +1,132 @@
-# Code Mode for CGRX
+# Native Code Mode for CGRX
 
-Code Mode is an optional local MCP server. It exposes three methods over stdio.
-A trusted Node host connects to CGRX and any explicitly configured stdio
-connectors. An isolated JavaScript program receives only the granted methods,
-works on local data and returns a bounded result. The ordinary MCP server,
-daemon protocol and client configuration remain unchanged.
+Code Mode is the **default** MCP interface for `cgrx serve`, `cgrx serve --multi-repo`,
+and `cgrx daemon` + `cgrx connect`. It embeds a sandboxed QuickJS-NG runtime (`rquickjs`)
+directly inside the `cgrx` Rust executable — no Node.js, separate config file, or
+external bridge process is required.
 
-## Start a separate client
+Instead of injecting 28–45 discrete tool JSON schemas upfront (~6,000–12,000 tokens),
+Code Mode exposes **3 compact MCP tools** (~400 tokens total):
 
-Use Node 26 and a CGRX binary with `count-text`. From this checkout:
+1. **`execute`** — Run JavaScript in a **stateful per-connection REPL** with `cgrx.*`
+   async helpers. Top-level variables persist across turns, allowing agents to filter,
+   aggregate, and reuse graph results locally without flooding the context window.
+2. **`search`** — Discover enabled `cgrx.*` methods (and optional saved workflows) by keyword.
+3. **`describe`** — Inspect the TypeScript signature, argument types, and effect classification
+   for any method or alias.
 
-~~~sh
-cargo build --locked --release -p cgrx-cli
-cd scripts/code-mode
-npm ci --ignore-scripts --no-audit --no-fund
-npm test
-~~~
+For legacy clients that call individual CGRX tools directly without inspecting `tools/list`,
+pass `--mode classic` (or set `CGRX_MCP_MODE=classic`).
 
-Create a private JSON file outside the repository. Use absolute paths.
-The following example connects to the [shared daemon](daemon.md).
+## Quick start
 
-~~~json
+```sh
+# Multi-repo stdio MCP server (Code Mode by default)
+cgrx serve --multi-repo --toolset full
+
+# Shared warm daemon (each `cgrx connect` client gets its own isolated REPL session)
+cgrx daemon "$HOME/.cgrx-run/graph.sock" --toolset full
+cgrx connect "$HOME/.cgrx-run/graph.sock"
+
+# Read-only Code Mode (blocks memory writes and `run: true` / `remember: true`)
+cgrx serve --multi-repo --read-only
+
+# Print generated TypeScript declarations for the REPL API
+cgrx schema --types --toolset full
+
+# Legacy classic tool surface (fallback)
+cgrx serve --multi-repo --mode classic --toolset standard
+```
+
+## Stateful REPL model
+
+Inside `execute`, JavaScript runs in a persistent QuickJS-NG context bound to the current
+MCP connection:
+
+- **Persistent variables**: Top-level `const`, `let`, `var`, `function`, and `class`
+  declarations (including object/array destructuring) persist across turns on `globalThis`.
+  Re-declaring a name on a later turn updates it cleanly without `SyntaxError`.
+- **Implicit or explicit return**: If the final statement is an expression (e.g.
+  `({ freshness: s.freshness, count: hits.length })`), its value is returned automatically.
+  Explicit `return ...;` is also supported.
+- **Parallelism**: Use `await Promise.all([...])` to batch independent CGRX calls in one turn.
+- **Catchable errors & `.nothrow()`**: Failed tool calls reject with `CgrxError({ code, message, data })`
+  which can be caught with `try { ... } catch (e) { ... }`. Every call also exposes
+  `.nothrow()`, returning `{ ok: true, value }` or `{ ok: false, error }`.
+- **Console capture**: `console.log(...)`, `console.warn(...)`, and `console.error(...)`
+  are captured into the response `logs` array (bounded to 32 lines / 16 KiB).
+- **Reset**: Pass `{"reset": true}` (optionally alongside new `code`) to clear all REPL
+  variables and pagination handles.
+
+### Example multi-turn session
+
+Turn 1 — status + parallel search & outline, returning only the distilled summary:
+
+```json
 {
   "repo": "/work/app",
-  "binary": "/opt/cgrx/bin/cgrx",
-  "socket": "/home/me/.cgrx-run/graph.sock",
-  "store": "/home/me/.local/state/cgrx-code-mode",
-  "reads": ["status", "search_graph", "get_outline", "prepare_task_context"]
+  "code": "const [s, g] = await Promise.all([cgrx.status({brief:true}), cgrx.search({query:'Router', limit:20})]); const top = g.matches[0]; const o = top ? await cgrx.outline({path:top.path}) : null; ({ freshness: s.freshness, top: top?.symbol, path: top?.path, outlineCount: o?.symbols?.length ?? 0 })"
 }
-~~~
+```
 
-Set the client command to an absolute Node executable, with arguments
-`/absolute/checkout/scripts/code-mode/server.mjs /absolute/config.json`.
-Omit `socket` to launch a private full-profile CGRX stdio process.
-With a socket, optional `connector` selects an absolute launcher for
-`connect <socket>`. Keep `binary` pointed at CGRX for token counting.
+Turn 2 — reuse `top` from Turn 1, inspect usages with `.nothrow()`, and save a memory fact:
 
-For several worktrees replace `repo` with `"repos": ["/work/app", "/work/lib"]`
-(1–32 canonical absolute paths). Supply one exact top-level `repo` on
-every call, including search and describe. Never pass it inside JavaScript.
-This keeps handles and saved workflows separate. Multi-root mode excludes
-external connectors, effects, memory recall, validation and task execution.
-For an unregistered checkout use ordinary MCP with its own root. Verify
-registration with `search` using `{"repo":"/work/app","query":"status"}`.
-
-Choose the profile before writing a workflow. Compact graph replies can
-contain `cols`, `rows` and a path table instead of `matches`.
-
-For type information run `node server.mjs /absolute/config.json --types`.
-This connects to the configured servers and prints TypeScript declarations
-for the allowed methods. Types are projected from the available JSON schemas.
-For open response schemas inspect actual data. Types are guidance, not
-runtime validation. Execute takes JavaScript, without TypeScript syntax.
-
-## Discovery and execution
-
-1. Call `search` with `{"query":"outline"}`. Use a narrower keyword when
-   results are truncated.
-2. Call `describe` with `{"method":"cgrx.get_outline"}` to see argument
-   names, the signature and the upstream description.
-3. Call `execute` with an async function body. Await every call and return a
-   JSON value. Bind parameters through `input` rather than inserting them in
-   program text. The host supplies the canonical root to CGRX.
-
-~~~json
+```json
 {
-  "code": "const s = await api.cgrx.status({brief:true}); const o = await api.cgrx.get_outline({path:input.file}); return {freshness:s.freshness, symbols:o.n ?? o.symbols.length, gaps:o.gaps ?? o.coverage_gap_count};",
-  "input": {"file":"src/main.ts"},
-  "budget": 500,
-  "saveAs": "outline-count"
+  "code": "const u = await cgrx.usages({ symbol: top.symbol, path: top.path, limit: 20 }).nothrow(); ({ ok: u.ok, callers: u.ok ? u.value.usages.length : 0 })"
 }
-~~~
+```
 
-Use `{"workflow":"outline-count","input":{"file":"src/cart.ts"}}` to repeat
-the operation. The host stores successful program source only in an exclusive
-owner-private file under a configuration-specific directory. Names use ASCII
-letters, digits, underscores or hyphens, at most 48 characters. Existing names
-cannot be replaced. Do not embed sensitive data. Repeated successful code can
-return `suggestSave`. Only explicitly requested saves persist.
+## In-REPL API (`cgrx`)
 
-For intermediate data use `keep:true` and then `from` with the returned
-handle instead of `input`. The last four retained or paged results live in
-this client connection only. Handles represent historical values. Recheck
-freshness after edits. When `truncated` is true on a page, concatenate its
-`json` fragments in order using `{"handle":"…","offset":123}` with the exact
-`next` value until null. Parse the combined JSON once. Do not re-execute a
-side effect to fetch a page. An upstream partial flag survives local filtering.
-Inspect coverage, errors and snapshots before trusting a negative result.
+All tools enabled by `--toolset` (and permitted by `--read-only`) are exposed on `cgrx`
+(and on `api.cgrx` for compatibility):
 
-## Trust boundaries
+- **Canonical names**: `cgrx.status()`, `cgrx.search_graph()`, `cgrx.get_outline()`,
+  `cgrx.get_code_snippet()`, `cgrx.find_usages()`, `cgrx.trace_path()`,
+  `cgrx.prepare_task_context()`, `cgrx.analyze_change_impact()`, `cgrx.validate_change()`,
+  `cgrx.memory_recall()`, `cgrx.memory_record()`, etc.
+- **Short aliases**: `cgrx.search`, `cgrx.outline`, `cgrx.snippet`, `cgrx.usages`,
+  `cgrx.trace`, `cgrx.context`, `cgrx.impact`, `cgrx.architecture`, `cgrx.coverage`.
+- **Memory namespaces**: `cgrx.memory.{recall, record, recordBatch, update, forget}` and
+  `cgrx.sharedMemory.*` (automatically targeting `repo: "@shared"`).
+- **Cross-repo calls**: `cgrx.at("/abs/other/worktree").search({ query: "..." })` targets
+  another repository without changing the session's active default `repo`.
+- **In-REPL discovery**: `cgrx.help(query?)` and `cgrx.describe(method)` inspect available
+  methods without an extra MCP round-trip.
 
-- A separate Node process loads QuickJS in WebAssembly, with a new runtime
-  for each program. No guest filesystem, network, shell, host environment,
-  module loader or Node bindings are provided. Node permissions limit the
-  worker to reading its own runtime files. The host and connectors are
-  trusted processes with their own OS permissions.
-- One active execution per server. Limits include 16 KiB program, 32 KiB
-  input, 16 MiB guest heap, 512 KiB guest stack, 500 ms guest time excluding
-  connector waits, 45 seconds wall time, 12 calls, 2 MiB aggregate connector
-  results and 262144 serialized result characters. Calls queued together
-  are dispatched in order. A failure stops the program. The default response
-  budget is 800 o200k_base tokens, configurable from 256 to 4000. The output
-  budget does not cover tool definitions, request text or model reasoning.
-- Only trusted operators should edit configuration or saved programs. Do not
-  grant access to data that a client may not see. CGRX metadata can refresh
-  on reads. The host disallows repo overrides and disables implicit context
-  memory, automatic training and execution flags on reads.
-- For another MCP, set `external` to an object mapping a short connector name
-  to `{"command":"/absolute/program","args":[],"reads":["lookup"]}`.
-  Call `api.myConnector.lookup(...)` using the configured name. Only text or
-  structured responses are supported. Verify every read grant. Even a remote
-  lookup can disclose arguments or have hidden effects. Keep private data
-  separate from external services. The sandbox cannot prevent information
-  transfer through a capability you grant.
-- No write methods are exposed by default. A trusted operator can list
-  specific methods under `effects` instead of `reads`. CGRX supports explicit
-  grants for memory mutations, `run_task` and `validate_change`. Verify
-  the proposed code, target, arguments, digest and user authorization.
-  Only then run `node server.mjs /absolute/config.json --approve DIGEST`
-  outside the guest. The caller must rerun the same program and input. The
-  approval is bound to the configuration, program, input, method and exact
-  arguments. It is consumed before dispatch and permits one effect. An
-  unused approval remains until consumed or removed by the operator.
-  Never approve automatically. On interrupted calls, inspect the upstream
-  state before deciding how to proceed. No rollback or automatic retry.
-- Do not use a partial or failed result to claim a check passed. A returned
-  result is computed by the supplied program, not independently verified.
+Inside Code Mode, underlying CGRX calls automatically default to `ResponseProfile::Full`
+so JavaScript always sees structured fields (`.matches`, `.symbols`, `.usages`, `.nodes`)
+rather than compact table encodings.
 
-## Local comparison
+## Token budgets, pagination & partial honesty
 
-From `scripts/code-mode` run `node benchmark.mjs /absolute/suite`. The suite
-directory contains one JSON config per project and a `bench.json` array
-of tuples `[configStem, relativePath, exactSymbol, optionalReactComponent]`.
-Use a compact daemon allowing batch, status, search_graph and get_outline.
-Grant the three reads in the bridge. The optional fourth value requires
-a trusted `ui` connector with `ui_find_source` for the same worktree.
-Use a dedicated store for benchmark workflows. The harness rotates the
-order of direct, batch, inline and saved calls and verifies equivalent
-fields against the current source. It writes `mode-results.json` locally.
-Run on a stable checkout. Results include setup costs separately.
+- Every `execute` response is measured in-process with CGRX's bundled `o200k_base`
+  tokenizer against `budget` (default `1200`, range `256..=8000`).
+- Oversize responses are retained in a per-connection LRU handle map (up to 8 handles) and
+  returned as `{ handle, offset, truncated: true, next, json, partial }`. Fetch remaining
+  pages with `{"handle": "...", "offset": next}` without re-running the script.
+- If **any** underlying CGRX call during a turn reports `partial`, `truncated`, `more`,
+  `page.has_more`, `status: "inconclusive" | "partial"`, or errors, the outer response
+  sets `partial: true` even if the JS script filtered the payload.
+
+## Trust boundaries & limits
+
+- **Zero host escape**: QuickJS-NG runs with no filesystem, network, process, environment,
+  timer, or module loader bindings. All host interaction flows exclusively through the
+  policy-checked `cgrx` dispatcher.
+- **Resource limits**:
+  - `32 MiB` guest heap, `512 KiB` guest stack
+  - `500 ms` guest JS CPU time per turn (paused while Rust executes CGRX queries)
+  - `45 s` wall-clock timeout per turn
+  - `32 KiB` program size, `64 KiB` `input` JSON size
+  - `24` CGRX calls per turn, `4 MiB` aggregate intermediate payloads, `512 KiB` max result
+- **Daemon isolation**: In `cgrx daemon` mode, each `cgrx connect` client owns its own
+  `CodeModeSession` on its connection thread. Variables and handles never leak across
+  clients and are freed immediately on disconnect.
+- **Read-only policy**: `--read-only` (or `CGRX_READ_ONLY=1`) removes all write tools
+  (`memory_record*`, `memory_update`, `memory_forget`, `update_quality_candidate_status`,
+  `ingest_runtime_evidence`) and rejects `run: true` / `remember: true` on verification
+  and assurance tools.
+- **Optional saved workflows**: Pass `--store /absolute/private/dir` (`0700`) to enable
+  `saveAs` and `workflow` persistence across restarts.

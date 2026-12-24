@@ -6,7 +6,7 @@ owned by the current user, mode 0700. No TCP listener or Codex config is needed.
 
 ~~~sh
 mkdir -m 700 "$HOME/.cgrx-run"
-cgrx daemon "$HOME/.cgrx-run/graph.sock" --toolset full --response-profile token-efficient
+cgrx daemon "$HOME/.cgrx-run/graph.sock" --toolset full
 ~~~
 
 Wait for `ready`. In another terminal or as an MCP client's stdio command, use
@@ -14,6 +14,11 @@ Wait for `ready`. In another terminal or as an MCP client's stdio command, use
 ~~~sh
 cgrx connect "$HOME/.cgrx-run/graph.sock"
 ~~~
+
+The daemon defaults to [Native Code Mode](code-mode.md): each `cgrx connect` client
+receives its own isolated stateful JavaScript REPL session on its connection thread,
+reclaiming memory automatically on disconnect. Pass `--mode classic --response-profile token-efficient`
+to serve the legacy individual MCP tool surface instead.
 
 The connector forwards newline-delimited MCP requests. Configure
 [UI source lookup](ui-observation.md) with the same socket after its repository

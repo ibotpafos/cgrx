@@ -125,6 +125,8 @@ fn scip_discharges_a_dynamic_rust_method_call_with_proven_evidence() {
     let served = Command::new(env!("CARGO_BIN_EXE_cgrx"))
         .args([
             "serve",
+            "--mode",
+            "classic",
             "--root",
             repository.path().to_str().expect("UTF-8 repository path"),
             "--scip",

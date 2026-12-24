@@ -96,7 +96,7 @@ def ui_verify(before: str, after: str) -> dict[str, Any]:
 async def graph_session(_server):
     # Bind the checkout and executable at startup, never from browser data.
     args = (["connect", sys.argv[5]] if len(sys.argv) == 6 else
-            ["serve", "--multi-repo", "--toolset", "full", "--response-profile", "full",
+            ["serve", "--multi-repo", "--mode", "classic", "--toolset", "full", "--response-profile", "full",
              "--max-repos", "1", "--memory-budget-mib", "928"])
     params = StdioServerParameters(command=os.environ["CGRX_UI_BINARY"], args=args)
     async with stdio_client(params) as streams, ClientSession(*streams) as graph:
