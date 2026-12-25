@@ -1,9 +1,50 @@
 //! Shared adapter connecting `cgrx-code-mode` to single-repo `Server`,
 //! multi-repo `Router`, and shared `daemon` client connections.
 
-use cgrx_code_mode::{CodeModeSession, ToolDispatcher, ToolError, ToolOutcome};
+use cgrx_code_mode::{
+    CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome,
+    advertised_tools_schema, ensure_private_dir,
+};
 use cgrx_mcp::{JsonRpcRequest, JsonRpcResponse};
 use serde_json::{Value, json};
+
+/// Lazily initializes the QuickJS-NG `CodeModeSession` on first `tools/call`
+/// so `initialize`, `tools/list`, `ping`, and `cgrx/core` return immediately.
+pub(crate) struct LazyCodeModeSession {
+    config: DispatcherConfig,
+    underlying_tools: Vec<Value>,
+    session: Option<CodeModeSession>,
+}
+
+impl LazyCodeModeSession {
+    pub(crate) fn new(
+        config: DispatcherConfig,
+        underlying_tools: Vec<Value>,
+    ) -> Result<Self, String> {
+        if let Some(dir) = &config.workflow_store {
+            ensure_private_dir(dir)?;
+        }
+        Ok(Self {
+            config,
+            underlying_tools,
+            session: None,
+        })
+    }
+
+    pub(crate) fn config(&self) -> &DispatcherConfig {
+        &self.config
+    }
+
+    fn get_or_init(&mut self) -> Result<&mut CodeModeSession, String> {
+        if self.session.is_none() {
+            self.session = Some(CodeModeSession::new(
+                self.config.clone(),
+                &self.underlying_tools,
+            )?);
+        }
+        Ok(self.session.as_mut().expect("session initialized"))
+    }
+}
 
 /// Parse a classic JSON-RPC `tools/call` response frame into a Code Mode outcome.
 pub(crate) fn parse_classic_tool_response(raw_frame: &str) -> Result<ToolOutcome, ToolError> {
@@ -81,11 +122,11 @@ pub(crate) fn parse_classic_tool_response(raw_frame: &str) -> Result<ToolOutcome
 
 /// Dispatch one incoming MCP JSON-RPC line in Code Mode.
 ///
-/// Intercepts `tools/list` and `tools/call` for the Code Mode session; forwards
-/// handshake, notifications, `ping`, and custom daemon methods to `fallback`.
+/// Intercepts `initialize`, `tools/list`, and `tools/call` for the Code Mode session;
+/// forwards notifications, `ping`, and custom daemon methods to `fallback`.
 pub(crate) fn dispatch_code_mode_line<D: ToolDispatcher>(
     line: &str,
-    session: &mut CodeModeSession,
+    session: &mut LazyCodeModeSession,
     dispatcher: &mut D,
     fallback: impl FnOnce(&mut D, &str) -> String,
 ) -> String {
@@ -123,7 +164,7 @@ pub(crate) fn dispatch_code_mode_line<D: ToolDispatcher>(
         }
         "tools/list" => serde_json::to_string(&JsonRpcResponse::success(
             id,
-            json!({ "tools": session.advertised_tools() }),
+            json!({ "tools": advertised_tools_schema(session.config().multi_repo) }),
         ))
         .expect("tools/list response"),
         "tools/call" => {
@@ -133,8 +174,25 @@ pub(crate) fn dispatch_code_mode_line<D: ToolDispatcher>(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let response = session.handle_call(id, name, arguments, dispatcher);
-            serde_json::to_string(&response).expect("tools/call response")
+            match session.get_or_init() {
+                Ok(live) => {
+                    let response = live.handle_call(id, name, arguments, dispatcher);
+                    serde_json::to_string(&response).expect("tools/call response")
+                }
+                Err(error) => {
+                    let payload = json!({ "error": format!("code_mode_init_failed: {error}") });
+                    let text = payload.to_string();
+                    serde_json::to_string(&JsonRpcResponse::success(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": payload,
+                            "isError": true
+                        }),
+                    ))
+                    .expect("tools/call error response")
+                }
+            }
         }
         _ => fallback(dispatcher, line),
     }

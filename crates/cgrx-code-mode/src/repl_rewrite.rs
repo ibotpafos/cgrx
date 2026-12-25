@@ -5,8 +5,13 @@
 //! - supports destructuring, re-declarations across turns, loop mutations, and early `return`,
 //! - implicitly returns the final top-level `expression_statement` when no explicit `return` is there.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
+
+thread_local! {
+    static JS_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
 
 const RESERVED_IDENTIFIERS: &[&str] = &[
     "cgrx",
@@ -30,13 +35,20 @@ pub struct RewrittenProgram {
 
 /// Rewrite a REPL code block into an async function expression `(async (input) => { ... })`.
 pub fn rewrite_repl_code(code: &str) -> Result<RewrittenProgram, String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .map_err(|e| format!("failed to load JS/TS parser: {e}"))?;
     // Wrap inside an async function so top-level `await` and `return` always parse cleanly.
     let wrapped = format!("async function __repl__() {{\n{code}\n}}");
-    let Some(tree) = parser.parse(&wrapped, None) else {
+    let tree = JS_PARSER.with(|cell| -> Result<Option<tree_sitter::Tree>, String> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+                .map_err(|e| format!("failed to load JS/TS parser: {e}"))?;
+            *slot = Some(parser);
+        }
+        Ok(slot.as_mut().unwrap().parse(&wrapped, None))
+    })?;
+    let Some(tree) = tree else {
         return Ok(fallback_wrap(code));
     };
     let root = tree.root_node();

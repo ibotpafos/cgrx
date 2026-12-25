@@ -10,8 +10,7 @@ use crate::mcp_backend::RuntimeMcpBackend;
 use crate::resources::{self, Limits};
 use cgrx_capsule::Tokenizer;
 use cgrx_code_mode::{
-    CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome,
-    advertised_tools_schema,
+    DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome, advertised_tools_schema,
 };
 use cgrx_core::{Hash32, RepoSnapshot};
 use cgrx_mcp::{
@@ -48,9 +47,14 @@ enum EntryBackend {
 }
 
 impl EntryBackend {
-    fn dispatch(&mut self, frame: &str) -> io::Result<(Value, bool)> {
+    fn dispatch(&mut self, frame: &str, skip_refresh: bool) -> io::Result<(Value, bool)> {
         match self {
-            Self::Local(server) => Ok((serde_json::from_str(&server.dispatch_line(frame))?, false)),
+            Self::Local(server) => {
+                server.set_skip_refresh(skip_refresh);
+                let out = server.dispatch_line(frame);
+                server.set_skip_refresh(false);
+                Ok((serde_json::from_str(&out)?, false))
+            }
             Self::Worker(worker) => worker.dispatch(frame),
         }
     }
@@ -85,6 +89,7 @@ struct Router {
     mode: McpMode,
     read_only: bool,
     workflow_store: Option<PathBuf>,
+    skip_refresh_next: bool,
     clock: u64,
     nonce: String,
     limits: Limits,
@@ -262,8 +267,7 @@ fn serve_stdio(router: &mut Router) -> Result<(), String> {
     let mut code_mode = if router.mode == McpMode::Code {
         let tools = router.classic_tools_schema();
         let cfg = router.dispatcher_config();
-        let session = CodeModeSession::new(cfg.clone(), &tools)?;
-        Some((session, cfg))
+        Some(code_mode_bridge::LazyCodeModeSession::new(cfg, tools)?)
     } else {
         None
     };
@@ -281,6 +285,7 @@ fn serve_stdio(router: &mut Router) -> Result<(), String> {
             &mut self,
             name: &str,
             arguments: Value,
+            skip_refresh: bool,
         ) -> Result<ToolOutcome, ToolError> {
             self.next_id += 1;
             let frame = json!({
@@ -289,7 +294,9 @@ fn serve_stdio(router: &mut Router) -> Result<(), String> {
                 "method": "tools/call",
                 "params": { "name": name, "arguments": arguments }
             });
-            let reply = self.router.dispatch(&frame.to_string());
+            let reply = self
+                .router
+                .dispatch_with_pin(&frame.to_string(), skip_refresh);
             code_mode_bridge::parse_classic_tool_response(&reply)
         }
     }
@@ -321,10 +328,10 @@ fn serve_stdio(router: &mut Router) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let response = if let Some((session, cfg)) = code_mode.as_mut() {
+        let response = if let Some(session) = code_mode.as_mut() {
             let mut dispatcher = RouterDispatcher {
                 router,
-                config: cfg.clone(),
+                config: session.config().clone(),
                 next_id: 0,
             };
             code_mode_bridge::dispatch_code_mode_line(
@@ -417,6 +424,7 @@ impl Router {
             mode: McpMode::Code,
             read_only: false,
             workflow_store: None,
+            skip_refresh_next: false,
             clock: 0,
             nonce: format!(
                 "{}-{}",
@@ -564,6 +572,13 @@ impl Router {
             }
         }
         schema
+    }
+
+    fn dispatch_with_pin(&mut self, line: &str, skip_refresh: bool) -> String {
+        self.skip_refresh_next = skip_refresh;
+        let out = self.dispatch(line);
+        self.skip_refresh_next = false;
+        out
     }
 
     fn dispatch(&mut self, line: &str) -> String {
@@ -852,7 +867,12 @@ impl Router {
             args.insert("repo".to_owned(), json!(root));
         }
         let frame = json!({"jsonrpc":"2.0","id":request.id,"method":"tools/call","params":{"name":name,"arguments":args}});
-        let (mut response, released) = match entry.backend.dispatch(&frame.to_string()) {
+        let skip_refresh = self.skip_refresh_next;
+        self.skip_refresh_next = false;
+        let (mut response, released) = match entry
+            .backend
+            .dispatch(&frame.to_string(), skip_refresh)
+        {
             Ok(reply) => reply,
             Err(_) => {
                 // A request may have reached the worker. Never replay a mutation.

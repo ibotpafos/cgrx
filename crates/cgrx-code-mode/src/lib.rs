@@ -5,7 +5,7 @@ mod catalog;
 mod repl_rewrite;
 mod runtime;
 
-pub use budget::{DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET};
+pub use budget::{DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET, ensure_private_dir};
 pub use catalog::Catalog;
 
 use budget::Budgeter;
@@ -46,6 +46,7 @@ pub trait ToolDispatcher {
         &mut self,
         name: &str,
         arguments: Value,
+        skip_refresh: bool,
     ) -> Result<ToolOutcome, ToolError>;
 }
 
@@ -406,6 +407,7 @@ mod tests {
             &mut self,
             name: &str,
             arguments: Value,
+            _skip_refresh: bool,
         ) -> Result<ToolOutcome, ToolError> {
             self.call_log.push((name.to_owned(), arguments.clone()));
             match name {

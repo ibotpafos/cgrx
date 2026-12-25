@@ -15,7 +15,7 @@ pub const MAX_BUDGET: usize = 8000;
 const MAX_WORKFLOW_BYTES: usize = 32 * 1024;
 
 pub struct Budgeter {
-    tokenizer: Tokenizer,
+    tokenizer: Option<Tokenizer>,
     pages: VecDeque<(String, String)>,
     next_handle_id: u64,
     workflow_dir: Option<PathBuf>,
@@ -23,12 +23,11 @@ pub struct Budgeter {
 
 impl Budgeter {
     pub fn new(workflow_dir: Option<PathBuf>) -> Result<Self, String> {
-        let tokenizer = Tokenizer::o200k_base().map_err(|e| e.to_string())?;
         if let Some(dir) = &workflow_dir {
             ensure_private_dir(dir)?;
         }
         Ok(Self {
-            tokenizer,
+            tokenizer: None,
             pages: VecDeque::new(),
             next_handle_id: 1,
             workflow_dir,
@@ -39,9 +38,17 @@ impl Budgeter {
         self.pages.clear();
     }
 
-    #[must_use]
-    pub fn count_tokens(&self, text: &str) -> usize {
-        self.tokenizer.count(text) as usize
+    fn tokenizer(&mut self) -> Result<Tokenizer, String> {
+        if let Some(tok) = self.tokenizer {
+            return Ok(tok);
+        }
+        let tok = Tokenizer::o200k_base().map_err(|e| e.to_string())?;
+        self.tokenizer = Some(tok);
+        Ok(tok)
+    }
+
+    pub fn count_tokens(&mut self, text: &str) -> Result<usize, String> {
+        Ok(self.tokenizer()?.count(text) as usize)
     }
 
     fn retain(&mut self, text: String) -> String {
@@ -65,7 +72,9 @@ impl Budgeter {
     /// Return `data` directly if within `budget` tokens, otherwise retain and return page 0.
     pub fn fit_or_page(&mut self, data: Value, budget: usize) -> Result<Value, String> {
         let serialized = serde_json::to_string(&data).map_err(|e| e.to_string())?;
-        if self.count_tokens(&serialized) <= budget {
+        // Every BPE token encodes at least 1 UTF-8 byte, so len <= budget guarantees fit
+        // without loading or running the o200k_base tokenizer.
+        if serialized.len() <= budget || self.count_tokens(&serialized)? <= budget {
             return Ok(data);
         }
         let handle = self.retain(serialized);
@@ -73,16 +82,22 @@ impl Budgeter {
     }
 
     /// Read a slice of a retained page handle starting at UTF-8 byte `offset`.
-    pub fn read_page(&self, handle: &str, offset: usize, budget: usize) -> Result<Value, String> {
+    pub fn read_page(
+        &mut self,
+        handle: &str,
+        offset: usize,
+        budget: usize,
+    ) -> Result<Value, String> {
         let source = self
             .pages
             .iter()
             .find_map(|(k, v)| (k == handle).then_some(v.as_str()))
-            .ok_or_else(|| "invalid_page".to_owned())?;
+            .ok_or_else(|| "invalid_page".to_owned())?
+            .to_owned();
         if offset >= source.len() || !source.is_char_boundary(offset) {
             return Err("invalid_page".to_owned());
         }
-        let original: Value = serde_json::from_str(source).unwrap_or_else(|_| json!({}));
+        let original: Value = serde_json::from_str(&source).unwrap_or_else(|_| json!({}));
         let partial = original
             .get("partial")
             .and_then(Value::as_bool)
@@ -111,7 +126,7 @@ impl Budgeter {
                 part["error"] = err.clone();
             }
             let encoded = serde_json::to_string(&part).map_err(|e| e.to_string())?;
-            if self.count_tokens(&encoded) <= budget {
+            if encoded.len() <= budget || self.count_tokens(&encoded)? <= budget {
                 return Ok(part);
             }
             length = (length * 7) / 10;
@@ -180,7 +195,7 @@ fn workflow_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{name}.js")))
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("failed to create workflow store: {e}"))?;
     #[cfg(unix)]
     {

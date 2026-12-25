@@ -35,6 +35,7 @@ pub(super) struct RuntimeMcpBackend {
     orient_preparations: BTreeMap<Hash32, Arc<OrientPreparation>>,
     orient_preparation_order: VecDeque<Hash32>,
     next_handle_cursor: u64,
+    skip_refresh: bool,
 }
 
 const ORIENT_PREPARATION_CACHE_LIMIT: usize = 8;
@@ -109,6 +110,7 @@ impl RuntimeMcpBackend {
             orient_preparations: BTreeMap::new(),
             orient_preparation_order: VecDeque::new(),
             next_handle_cursor: 0,
+            skip_refresh: false,
             risk_baseline: None,
             validation_cache: Default::default(),
         }
@@ -139,6 +141,7 @@ impl RuntimeMcpBackend {
             orient_preparations: BTreeMap::new(),
             orient_preparation_order: VecDeque::new(),
             next_handle_cursor: 0,
+            skip_refresh: false,
             risk_baseline: None,
             validation_cache: Default::default(),
         }
@@ -157,6 +160,9 @@ impl RuntimeMcpBackend {
     }
 
     fn refresh_owned_graph(&mut self) -> Result<(u64, u64), BackendError> {
+        if self.skip_refresh {
+            return Ok((0, 0));
+        }
         let started = Instant::now();
         let mut lock_wait_us = 0;
         let mut publication_guard = None;
@@ -347,6 +353,10 @@ impl ToolBackend for RuntimeMcpBackend {
             // The same owner refreshes on requests and on idle ticks.
             let _ = self.refresh();
         }
+    }
+
+    fn set_skip_refresh(&mut self, skip: bool) {
+        self.skip_refresh = skip;
     }
 
     fn ingest_runtime_evidence(

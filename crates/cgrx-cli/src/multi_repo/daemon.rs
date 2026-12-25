@@ -2,7 +2,9 @@
 use super::{
     Router, advertised_tools_schema, code_mode_bridge, configured, idle_wait, maintain, read_frames,
 };
-use cgrx_code_mode::{CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome};
+use cgrx_code_mode::{
+    DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome, ensure_private_dir,
+};
 use cgrx_mcp::{JsonRpcResponse, McpMode};
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -55,6 +57,7 @@ pub(crate) fn connect(path: &str) -> Result<(), String> {
 struct Request {
     client: u64,
     line: String,
+    skip_refresh: bool,
     reply: mpsc::SyncSender<String>,
 }
 
@@ -80,6 +83,7 @@ impl Routes {
                 .send(Event::Frame(Request {
                     client,
                     line,
+                    skip_refresh: false,
                     reply,
                 }))
                 .ok()?;
@@ -143,7 +147,7 @@ impl Routes {
         ask(index, line)
     }
 
-    fn call_classic(&self, client: u64, line: String) -> Option<String> {
+    fn call_classic(&self, client: u64, line: String, skip_refresh: bool) -> Option<String> {
         let ask = |index: usize, line: String| {
             let (reply, rx) = mpsc::sync_channel(1);
             self.projects[index]
@@ -151,6 +155,7 @@ impl Routes {
                 .send(Event::Frame(Request {
                     client,
                     line,
+                    skip_refresh,
                     reply,
                 }))
                 .ok()?;
@@ -194,6 +199,7 @@ impl ToolDispatcher for DaemonClientDispatcher<'_> {
         &mut self,
         name: &str,
         arguments: Value,
+        skip_refresh: bool,
     ) -> Result<ToolOutcome, ToolError> {
         self.next_id += 1;
         let frame = json!({
@@ -204,7 +210,7 @@ impl ToolDispatcher for DaemonClientDispatcher<'_> {
         });
         let reply = self
             .routes
-            .call_classic(self.client, frame.to_string())
+            .call_classic(self.client, frame.to_string(), skip_refresh)
             .ok_or_else(|| ToolError {
                 code: "cgrx.daemon_disconnected".to_owned(),
                 message: "daemon project owner stopped responding".to_owned(),
@@ -217,8 +223,12 @@ impl ToolDispatcher for DaemonClientDispatcher<'_> {
 fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let reader = BufReader::new(stream.try_clone()?);
-    let mut session: Option<CodeModeSession> = if routes.mode == McpMode::Code {
-        match CodeModeSession::new(routes.dispatcher_config.clone(), &routes.underlying_tools) {
+    let mut session: Option<code_mode_bridge::LazyCodeModeSession> = if routes.mode == McpMode::Code
+    {
+        match code_mode_bridge::LazyCodeModeSession::new(
+            routes.dispatcher_config.clone(),
+            routes.underlying_tools.clone(),
+        ) {
             Ok(s) => Some(s),
             Err(error) => {
                 let _ = writeln!(
@@ -316,9 +326,11 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     let mode = template.mode;
     let dispatcher_config = template.dispatcher_config();
     let underlying_tools = template.classic_tools_schema();
-    if mode == McpMode::Code {
-        // Validate Code Mode configuration (e.g. --store permissions) before binding/ready.
-        let _ = CodeModeSession::new(dispatcher_config.clone(), &underlying_tools)?;
+    if mode == McpMode::Code
+        && let Some(dir) = &dispatcher_config.workflow_store
+    {
+        // Validate Code Mode workflow store permissions before binding/ready.
+        ensure_private_dir(dir)?;
     }
     let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
     let routes = Arc::new(Routes {
@@ -374,9 +386,9 @@ fn run(mut router: Router, mut core: core::Core, rx: mpsc::Receiver<Event>) -> R
             Ok(Event::Wake) => continue,
             Ok(Event::Frame(request)) => {
                 router.client = request.client;
-                let response = core
-                    .inspect(&request.line, &router)
-                    .unwrap_or_else(|| router.dispatch(&request.line));
+                let response = core.inspect(&request.line, &router).unwrap_or_else(|| {
+                    router.dispatch_with_pin(&request.line, request.skip_refresh)
+                });
                 router.complete_response();
                 let _ = request.reply.send(response);
             }

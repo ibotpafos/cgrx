@@ -379,6 +379,9 @@ impl ReplRuntime {
         let mut total_intermediate_bytes = 0usize;
         let mut partial = false;
         let mut recorded_errors: Vec<Value> = Vec::new();
+        // Track repos already refreshed during this atomic execute turn so
+        // Promise.all / multi-step scripts avoid redundant git status spawns.
+        let mut refreshed_repos: BTreeSet<String> = BTreeSet::new();
 
         // Compile & kick off the async turn function.
         self.guard.resume();
@@ -556,8 +559,26 @@ impl ReplRuntime {
                     }
                 }
 
-                match dispatcher.call_underlying_tool(&spec.name, Value::Object(args_map)) {
+                let repo_key = args_map
+                    .get("repo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let may_mutate_files = spec.conditional_effect
+                    && args_map.get("run").and_then(Value::as_bool) == Some(true);
+                let skip_refresh = !may_mutate_files && refreshed_repos.contains(&repo_key);
+
+                match dispatcher.call_underlying_tool(
+                    &spec.name,
+                    Value::Object(args_map),
+                    skip_refresh,
+                ) {
                     Ok(outcome) => {
+                        if may_mutate_files {
+                            refreshed_repos.remove(&repo_key);
+                        } else {
+                            refreshed_repos.insert(repo_key);
+                        }
                         let bytes = serde_json::to_string(&outcome.data)
                             .map(|s| s.len())
                             .unwrap_or(0);

@@ -73,6 +73,8 @@ pub trait ToolBackend: Send + Sync {
 
     fn maintain(&mut self) {}
 
+    fn set_skip_refresh(&mut self, _skip: bool) {}
+
     fn quality_tool(&mut self, _operation: &str, _arguments: Value) -> Result<Value, BackendError> {
         Err(BackendError::new(
             "cgrx.quality_unavailable",
@@ -667,6 +669,12 @@ impl Server {
             "graph_generation":graph_generation
         });
         let _ = file.write_all(format!("{event}\n").as_bytes());
+    }
+
+    pub fn set_skip_refresh(&mut self, skip: bool) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.set_skip_refresh(skip);
+        }
     }
 
     fn dispatch(&mut self, request: JsonRpcRequest) -> Option<JsonRpcResponse> {

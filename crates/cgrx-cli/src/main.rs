@@ -16,8 +16,7 @@ use std::time::Instant;
 use cgrx_capsule::Tokenizer;
 use cgrx_cli::{Runtime, RuntimeEvidenceFormat};
 use cgrx_code_mode::{
-    Catalog, CodeModeSession, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome,
-    advertised_tools_schema,
+    Catalog, DispatcherConfig, ToolDispatcher, ToolError, ToolOutcome, advertised_tools_schema,
 };
 use cgrx_core::{Hash32, QueryRequest, RelationKind, Scope};
 use cgrx_mcp::{
@@ -996,8 +995,10 @@ fn serve(args: &[String]) -> Result<(), String> {
             default_repo: None,
             workflow_store,
         };
-        let session = CodeModeSession::new(cfg.clone(), &underlying_tools)?;
-        Some((session, cfg))
+        Some(code_mode_bridge::LazyCodeModeSession::new(
+            cfg,
+            underlying_tools,
+        )?)
     } else {
         None
     };
@@ -1015,6 +1016,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             &mut self,
             name: &str,
             arguments: Value,
+            skip_refresh: bool,
         ) -> Result<ToolOutcome, ToolError> {
             self.next_id += 1;
             let frame = json!({
@@ -1023,7 +1025,9 @@ fn serve(args: &[String]) -> Result<(), String> {
                 "method": "tools/call",
                 "params": { "name": name, "arguments": arguments }
             });
+            self.server.set_skip_refresh(skip_refresh);
             let reply = self.server.dispatch_line(&frame.to_string());
+            self.server.set_skip_refresh(false);
             code_mode_bridge::parse_classic_tool_response(&reply)
         }
     }
@@ -1053,10 +1057,10 @@ fn serve(args: &[String]) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let response = if let Some((session, cfg)) = code_mode.as_mut() {
+        let response = if let Some(session) = code_mode.as_mut() {
             let mut dispatcher = SingleRepoDispatcher {
                 server: &mut server,
-                config: cfg.clone(),
+                config: session.config().clone(),
                 next_id: 0,
             };
             code_mode_bridge::dispatch_code_mode_line(
