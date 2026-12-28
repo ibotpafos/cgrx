@@ -188,6 +188,10 @@ struct DaemonClientDispatcher<'a> {
     client: u64,
     routes: &'a Routes,
     next_id: u64,
+    #[cfg(target_os = "macos")]
+    computer: &'a mut Vec<crate::computer::Computer>,
+    #[cfg(target_os = "macos")]
+    browser: &'a mut Option<crate::computer::Computer>,
 }
 
 impl ToolDispatcher for DaemonClientDispatcher<'_> {
@@ -201,6 +205,22 @@ impl ToolDispatcher for DaemonClientDispatcher<'_> {
         arguments: Value,
         skip_refresh: bool,
     ) -> Result<ToolOutcome, ToolError> {
+        #[cfg(target_os = "macos")]
+        if name == "browser" {
+            return crate::computer::browser(
+                self.browser,
+                &self.routes.dispatcher_config,
+                arguments,
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if name == "computer" {
+            return crate::computer::dispatch(
+                self.computer,
+                &self.routes.dispatcher_config,
+                arguments,
+            );
+        }
         self.next_id += 1;
         let frame = json!({
             "jsonrpc": "2.0",
@@ -242,6 +262,10 @@ fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Resul
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let mut computer = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut browser = None;
     read_frames(reader, |frame| {
         let response = match frame {
             Err(message) => {
@@ -255,6 +279,10 @@ fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Resul
                         client,
                         routes: &routes,
                         next_id: 0,
+                        #[cfg(target_os = "macos")]
+                        computer: &mut computer,
+                        #[cfg(target_os = "macos")]
+                        browser: &mut browser,
                     };
                     let mut disconnected = false;
                     let answer = code_mode_bridge::dispatch_code_mode_line(
@@ -326,6 +354,12 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     let mode = template.mode;
     let dispatcher_config = template.dispatcher_config();
     let underlying_tools = template.classic_tools_schema();
+    #[cfg(target_os = "macos")]
+    let underlying_tools = {
+        let mut tools = underlying_tools;
+        crate::computer::enable(&dispatcher_config, &mut tools);
+        tools
+    };
     if mode == McpMode::Code
         && let Some(dir) = &dispatcher_config.workflow_store
     {

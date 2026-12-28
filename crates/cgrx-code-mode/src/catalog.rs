@@ -4,6 +4,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const WRITE_TOOLS: &[&str] = &[
+    "computer",
+    "browser",
     "memory_record",
     "memory_record_batch",
     "memory_update",

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Select native windows and dialogs by ID in Code Mode, capture individual
+  windows and send window-relative pointer actions. Keep the pointer visible
+  between actions in native apps and Chrome.
+
+- Add an optional [Chrome DOM worker](docs/code-mode.md#websites-in-isolated-chrome)
+  to native Code Mode on macOS. Configure `CGRX_BROWSER_PYTHON` and
+  `CGRX_BROWSER_ORIGINS` to enable `cgrx.browser` independently of Freefall.
+
+- On macOS, use [`cgrx computer PID /absolute/venv/bin/python`](docs/ui-observation.md#control-one-macos-window)
+  to control one window through a dedicated Native Code Mode connection.
+  Build the optional Freefall adapter with `scripts/build_freefall.sh`.
+  Requires the Freefall Python environment and Accessibility access.
+  Window capture is opt-in. Set `CGRX_COMPUTER_PYTHON` on a private full-access
+  macOS daemon to enable `cgrx.computer({pid, steps})` for all its Code Mode clients.
+  Use `cgrx.desktop.app(pidOrName)` for up to four concurrent app sessions.
+  Add opt-in live window observation, short-lived accessibility caching, control
+  references, waits, captions, three pointer speeds and Escape cancellation.
+- Restore `ui_find_source` on shared Native Code Mode daemons while retaining
+  support for classic graph connections.
+
 - Replace the external Node.js `scripts/code-mode/` bridge with **Native Rust Code Mode**
   (`crates/cgrx-code-mode`, embedded QuickJS-NG via `rquickjs 0.15.0`) as the default MCP
   interface across `cgrx serve`, `cgrx serve --multi-repo`, and `cgrx daemon` + `cgrx connect`:

@@ -1,5 +1,77 @@
 # Native Code Mode for CGRX
 
+## Websites in isolated Chrome
+
+Use `cgrx.browser` for web pages and Freefall for native macOS controls.
+Both methods live inside the existing full-access macOS Code Mode daemon.
+Each connection owns its own browser and tabs. Only enable these features
+for trusted local clients. Read-only and reduced toolsets omit them.
+
+Install Google Chrome and create a private environment for the browser worker:
+
+~~~sh
+uv venv --python 3.13 "$HOME/.local/share/cgrx/browser"
+uv pip install --python "$HOME/.local/share/cgrx/browser/bin/python" playwright==1.66.1
+export CGRX_BROWSER_PYTHON="$HOME/.local/share/cgrx/browser/bin/python"
+export CGRX_BROWSER_ORIGINS="https://example.org"
+~~~
+
+Set both variables on the daemon before starting it. Use comma-separated
+HTTP(S) origins including nondefault ports. Set `CGRX_BROWSER_ORIGINS="*"` to allow
+all HTTP(S) sites, including local services. URLs containing credentials
+remain invalid. Playwright launches Chrome over
+a private CDP pipe with a temporary profile. There is no public debug port,
+attachment to an existing profile, arbitrary page script or raw CDP method.
+The origin list checks direct navigation requests and the current page before
+interaction. It is not a network firewall. Resources and redirects may contact
+other hosts. Treat all site content as untrusted and obtain authorization
+for consequential actions. Earlier clicks remain applied on error.
+
+Use the standard repo binding. Call `describe` for `browser` and use
+`execute` with 1–32 ordered steps. All step arguments are strings.
+
+~~~js
+await cgrx.browser({steps: [["open", "https://example.org"], ["list"]]})
+~~~
+
+Clicks and fills show a separate pointer inside the page. Set `speed` alongside
+`steps` to `fast` (default, up to 80 ms), `demo` (up to 400 ms) or `instant`
+(no animation). Reduced motion skips the glide. The pointer ignores input
+and stays visible between steps. New documents start with a centered pointer. It uses the same local artwork
+as Freefall when available and a simple arrow otherwise. Page scripts can
+observe the overlay. It never moves the system mouse.
+
+- `list` returns up to 48 controls and headings intersecting the viewport.
+  Use `scroll` with `top`, `bottom`, `up` or `down` to change it.
+- `["click","button","Apply"]` uses the exact accessible name. For repeated
+  controls supply a fourth, one-based match index in DOM order. Use the
+  special role `summary` for HTML disclosure widgets. Clicks auto-scroll.
+- `["fill","Name","Demo"]` fills a labelled field. Avoid private information.
+- `["wait","Done"]` waits for exact visible text. `["verify","Saved"]`
+  waits for a rendered text line starting with that prefix anywhere in the body.
+  `["check","button","Menu","aria-expanded","true"]` checks an ARIA state.
+- `open` navigates the selected tab. `new` takes a URL, `tabs` returns titles,
+  `["tab","2"]` selects a one-based tab and `closeTab` closes the selection.
+  Send `[["close"]]` alone to release the entire session. Disconnect also closes it.
+- The worker times out after 40 seconds per batch. Recheck state before retrying.
+  Use a single batch for predictable actions. Include checks and return only
+  the data needed by the model.
+
+Run the local browser test from the repo root with a built binary:
+
+~~~sh
+CGRX_BROWSER_TEST=1 CGRX_TEST_BINARY="$PWD/target/release/cgrx" \
+  "$CGRX_BROWSER_PYTHON" -B scripts/test_browser.py
+~~~
+
+## Native macOS windows
+
+For opt-in control of a single macOS window, launch a separate
+[`cgrx computer` session](ui-observation.md#control-one-macos-window).
+Its only underlying method is `cgrx.computer`. A private full-access macOS
+daemon can also [enable Freefall alongside graph methods](ui-observation.md#control-one-macos-window).
+Desktop access is disabled by default.
+
 Code Mode is the **default** MCP interface for `cgrx serve`, `cgrx serve --multi-repo`,
 and `cgrx daemon` + `cgrx connect`. It embeds a sandboxed QuickJS-NG runtime (`rquickjs`)
 directly inside the `cgrx` Rust executable — no Node.js, separate config file, or

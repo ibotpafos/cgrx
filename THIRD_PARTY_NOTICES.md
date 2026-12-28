@@ -3,6 +3,13 @@
 CGRX source is MIT-licensed. Dependency/resource copyrights remain with
 their respective authors.
 
+## Freefall background control
+
+`scripts/build_freefall.sh` links the optional macOS adapter against
+the FreefallClient and FreefallCore libraries from
+[Freefall 0.3.0](https://github.com/walidboulanouar/freefall/tree/67d375713405aab12cea4bc5eadab121d822af71).
+The upstream notice is in [licenses/freefall-MIT.txt](licenses/freefall-MIT.txt).
+
 ## Bundled tokenizer
 
 crates/cgrx-capsule/resources/o200k_base.cgrxtok is a deterministic compiled

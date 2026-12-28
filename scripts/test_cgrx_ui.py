@@ -44,6 +44,11 @@ class UI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await find(origin="dom"))["status"], "unresolved")
 
     async def test_shared_compact_graph(self):
+        for mode in ("classic", "code"):
+            with self.subTest(mode=mode):
+                await self.shared_graph(mode)
+
+    async def shared_graph(self, mode):
         from test_daemon import Daemon
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
@@ -53,8 +58,12 @@ class UI(unittest.IsolatedAsyncioTestCase):
         repo = fixture.repo("component")
         (repo / "Notice.tsx").write_text("export function NoticeCard(){return null}")
         fixture.env["CGRX_RESPONSE_PROFILE"] = "token-efficient"
-        fixture.start()
-        fixture.request(repo)
+        fixture.start("--mode", mode)
+        if mode == "classic":
+            warm = fixture.request(repo)
+        else:
+            warm = fixture.request(repo, "execute", code="await cgrx.status({brief:true})")
+        self.assertIn("structuredContent", warm["result"])
         cmd = StdioServerParameters(command=fixture.exe, args=["ui",sys.executable,
             str(fixture.root),"--repo",str(repo),"--socket",fixture.sock])
         async with stdio_client(cmd) as streams, ClientSession(*streams) as client:

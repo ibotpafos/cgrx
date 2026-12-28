@@ -243,6 +243,15 @@ impl ReplRuntime {
     }}
     obj.memory = makeMemoryProxy(repoOverride);
     obj.sharedMemory = makeMemoryProxy("@shared");
+    if (obj.computer && METHODS.length > 1) {{
+      obj.desktop = Object.freeze({{ app(target) {{
+        const address = typeof target === "string" ? {{app: target}} : {{pid: target}};
+        return Object.freeze({{
+          run: (steps, options = {{}}) => obj.computer({{...options, ...address, steps}}),
+          close: () => obj.computer({{...address, steps: [["close"]]}})
+        }});
+      }} }});
+    }}
     obj.at = (repo) => {{
       if (typeof repo !== "string" || !repo.length) {{
         throw new CgrxError("invalid_repo", "cgrx.at(repo) requires a non-empty path");
@@ -576,7 +585,7 @@ impl ReplRuntime {
                     Ok(outcome) => {
                         if may_mutate_files {
                             refreshed_repos.remove(&repo_key);
-                        } else {
+                        } else if !matches!(spec.name.as_str(), "computer" | "browser") {
                             refreshed_repos.insert(repo_key);
                         }
                         let bytes = serde_json::to_string(&outcome.data)

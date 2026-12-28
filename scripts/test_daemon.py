@@ -50,6 +50,43 @@ class Daemon(unittest.TestCase):
                         stdout=sp.PIPE, text=True, timeout=30, check=True)
         return json.loads(result.stdout)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_computer_opt_in(self):
+        self.env.update(CGRX_MCP_MODE="code", CGRX_COMPUTER_PYTHON=sys.executable)
+        self.start()
+        repo = self.repo("mac")
+        def execute(code):
+            return self.request(repo, "execute", code=code)["result"]["structuredContent"]
+        result = execute("await cgrx.status({brief:true}); return typeof cgrx.computer")
+        self.assertEqual(result["result"], "function", result)
+        self.assertFalse(result["partial"])
+        invalid = execute("await cgrx.computer({pid:0,steps:[['list']]})")
+        self.assertIn("positive PID", str(invalid))
+        desktop = execute("return typeof cgrx.desktop.app('Calculator').run")
+        self.assertEqual(desktop.get("result"), "function", desktop)
+        bad = execute("await cgrx.desktop.app(0).run([['list']])")
+        self.assertIn("positive PID", str(bad))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_browser_opt_in(self):
+        self.env.update(CGRX_MCP_MODE="code", CGRX_BROWSER_PYTHON=sys.executable, CGRX_BROWSER_ORIGINS="https://example.org")
+        self.env.pop("CGRX_COMPUTER_PYTHON", None)
+        self.start()
+        repo = self.repo("browser")
+        def execute(code):
+            return self.request(repo, "execute", code=code)["result"]["structuredContent"]
+        kinds = execute("return [typeof cgrx.browser,typeof cgrx.computer]")
+        self.assertEqual(kinds["result"], ["function", "undefined"])
+        self.assertEqual(execute("await cgrx.browser({steps:[['close']]})")["result"], {"done": 1})
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_browser_read_only(self):
+        self.env.update(CGRX_MCP_MODE="code", CGRX_BROWSER_PYTHON=sys.executable,
+                        CGRX_BROWSER_ORIGINS="https://example.org", CGRX_READ_ONLY="1")
+        self.start()
+        response = self.request(self.repo("readonly"), "execute", code="return typeof cgrx.browser")
+        self.assertEqual(response["result"]["structuredContent"]["result"], "undefined")
+
     def test_share_and_refresh(self):
         a,b = self.repo("a"),self.repo("b")
         owner = self.start()

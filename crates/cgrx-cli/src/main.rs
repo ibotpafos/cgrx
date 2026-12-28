@@ -1,4 +1,6 @@
 mod code_mode_bridge;
+#[cfg(target_os = "macos")]
+mod computer;
 mod mcp_backend;
 mod multi_repo;
 mod resources;
@@ -38,7 +40,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, ui, or bench"
+            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, ui, computer, or bench"
                 .to_owned(),
         );
     };
@@ -93,6 +95,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "skill" => skill::run(&args[1..])?,
         "rules" => rules::run(&args[1..])?,
         "usage-report" => usage_report(&args[1..])?,
+        #[cfg(target_os = "macos")]
+        "computer" => computer::serve(&args[1..])?,
         "ui" => {
             if !matches!(args.len(), 3 | 5 | 7) || !Path::new(&args[1]).is_absolute() {
                 return Err("ui requires /absolute/venv/bin/python /absolute/frames [--freefall-frame name | --repo /absolute/root [--socket /absolute/socket]]".into());

@@ -1,4 +1,6 @@
 """Local read-only MCP for explicit snapshots. Embedded by the CGRX CLI."""
+from __future__ import annotations
+
 import base64
 import hashlib
 import io
@@ -10,11 +12,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from freefall_observation import freefall_gate, freefall_observe
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from mcp.server.fastmcp import FastMCP, Context
-from PIL import Image, ImageChops
+if sys.argv[1:2] != ["--computer"]:
+    from freefall_observation import freefall_gate, freefall_observe
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from mcp.server.fastmcp import FastMCP, Context
+    from PIL import Image, ImageChops
 
 MAX_BYTES = 16 << 20
 MAX_PIXELS = 12_000_000
@@ -101,7 +104,8 @@ async def graph_session(_server):
     params = StdioServerParameters(command=os.environ["CGRX_UI_BINARY"], args=args)
     async with stdio_client(params) as streams, ClientSession(*streams) as graph:
         await graph.initialize()
-        yield graph
+        native = any(tool.name == "execute" for tool in (await graph.list_tools()).tools)
+        yield graph, native
 
 
 def source_line(relative, offset, name):
@@ -132,12 +136,17 @@ async def ui_find_source(ctx: Context, origin: str, component: str = "", marker:
         raise ValueError("Invalid path filter")
     if not component and not marker:
         return dict(status="unresolved", matches=[], reason="no_identifiers")
-    graph = ctx.request_context.lifespan_context
-    reply = await graph.call_tool("search_graph", dict(repo=str(repo), query=component or marker,
-                                  limit=50, include_body=bool(marker)))
-    if reply.isError or not reply.structuredContent:
+    graph, native = ctx.request_context.lifespan_context
+    query = dict(query=component or marker, limit=50, include_body=bool(marker))
+    if native:
+        reply = await graph.call_tool("execute", dict(repo=str(repo), input=query,
+                                      code="await cgrx.search_graph(input)", budget=8000))
+    else:
+        reply = await graph.call_tool("search_graph", dict(repo=str(repo), **query))
+    payload = reply.structuredContent or {}
+    result = payload.get("result") if native else payload
+    if reply.isError or not result or "page" not in result:
         raise ValueError("CGRX graph lookup failed")
-    result = reply.structuredContent
     if "matches" not in result:
         rows = [dict(zip(result["cols"], row, strict=True)) for row in result["rows"]]
         for row in rows:
@@ -177,7 +186,45 @@ class Snapshot:
         return dict(mode="dry-run", jpeg=base64.b64encode(data).decode("ascii"))
 
 
-if __name__ == "__main__":
+def computer(pid, adapter):
+    import json
+    import subprocess
+    import tempfile
+
+    global directory, freefall_gate, Image, ImageChops
+    with tempfile.TemporaryDirectory(prefix="cgrx-window-") as folder:
+        directory = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+        with subprocess.Popen([adapter, pid, folder],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              env={"PATH": "/usr/bin:/bin"}) as worker:
+            try:
+                for line in sys.stdin:
+                    request = json.loads(line)
+                    worker.stdin.write(line)
+                    worker.stdin.flush()
+                    response = worker.stdout.readline()
+                    if not response:
+                        sys.exit("Window worker exited")
+                    result = json.loads(response)
+                    if "error" not in result:
+                        if request.get("delta"):
+                            try:
+                                from freefall_observation import freefall_gate
+                                from PIL import Image, ImageChops
+                                result["delta"] = ui_compare("before.jpg", "current.jpg")
+                            except ValueError:
+                                result = {"error": "Actions completed but window comparison failed"}
+                        if request.get("frame") and "error" not in result:
+                            result["frame"] = str(Path(folder) / "current.jpg")
+                    print(json.dumps(result), flush=True)
+            finally:
+                worker.stdin.close()
+                os.close(directory)
+
+
+if __name__ == "__main__" and sys.argv[1] == "--computer":
+    computer(*sys.argv[2:])
+elif __name__ == "__main__":
     root = Path(sys.argv[1])
     if not root.is_absolute():
         sys.exit("Use an absolute snapshot directory")
