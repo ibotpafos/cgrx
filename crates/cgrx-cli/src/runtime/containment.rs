@@ -38,7 +38,7 @@ pub(super) fn syntax_containment_arcs_for(
     path_hashes: &BTreeMap<String, Hash32>,
     include: impl Fn(&str) -> bool,
 ) -> Vec<StoredArc> {
-    let mut identity_counts = BTreeMap::<u64, usize>::new();
+    let mut identity_counts = std::collections::HashMap::<u64, usize>::new();
     let mut symbols_by_path = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     for document in documents
         .iter()
@@ -81,6 +81,12 @@ pub(super) fn syntax_containment_arcs_for(
             )
         });
 
+        if symbols
+            .windows(2)
+            .all(|pair| pair[0].body_end <= pair[1].body_start)
+        {
+            continue;
+        }
         let mut groups = Vec::<BodyGroup>::new();
         for (index, symbol) in symbols.iter().enumerate() {
             if let Some(group) = groups.last_mut()

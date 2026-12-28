@@ -39,9 +39,23 @@ pub struct ToolError {
     pub data: Option<Value>,
 }
 
+pub type PendingRead = Box<dyn FnOnce() -> Result<ToolOutcome, ToolError>>;
+
 /// Bridge from the QuickJS REPL to the underlying CGRX server/router/daemon.
 pub trait ToolDispatcher {
     fn config(&self) -> &DispatcherConfig;
+    /// Monotonic interval spent opening a managed index on this request's route.
+    fn last_index_open(&self) -> Option<(std::time::Instant, std::time::Instant)> {
+        None
+    }
+    fn queue_read(
+        &mut self,
+        _name: &str,
+        _args: &Value,
+        _skip_refresh: bool,
+    ) -> Option<PendingRead> {
+        None
+    }
     fn call_underlying_tool(
         &mut self,
         name: &str,
@@ -284,9 +298,19 @@ impl CodeModeSession {
         let mut payload = json!({
             "result": outcome.result,
             "calls": outcome.calls,
-            "partial": outcome.partial,
+            "partial": !outcome.reasons.is_empty(),
             "vars": outcome.vars,
         });
+        if !outcome.reasons.is_empty() {
+            payload["next_action"] = json!(if outcome.reasons.contains("tool_error") {
+                "inspect_errors"
+            } else if outcome.reasons.len() == 1 && outcome.reasons.contains("pagination") {
+                "fetch_next_page"
+            } else {
+                "narrow_scope"
+            });
+            payload["reasons"] = json!(outcome.reasons);
+        }
         if !outcome.logs.is_empty() {
             payload["logs"] = json!(outcome.logs);
         }
@@ -354,7 +378,7 @@ pub fn advertised_tools_schema(multi_repo: bool) -> Vec<Value> {
     vec![
         json!({
             "name": "execute",
-            "description": "Run JavaScript in a stateful session REPL with cgrx.* helpers (e.g. `const s = await cgrx.status({brief:true}); const g = await cgrx.search({query:'foo'}); ({freshness:s.freshness, hits:g.matches.length})`). Variables persist across calls; supports Promise.all, .nothrow(), console.log, and cgrx.help().",
+            "description": "Run JavaScript in a stateful session REPL with cgrx.* helpers (e.g. `const s = await cgrx.status({brief:true}); const g = await cgrx.search({query:'foo'}); ({freshness:s.freshness, hits:(g.rows ?? g.matches).length})`). Variables persist across calls; supports Promise.all, .nothrow(), console.log, and cgrx.help().",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -402,6 +426,16 @@ mod tests {
     impl ToolDispatcher for MockDispatcher {
         fn config(&self) -> &DispatcherConfig {
             &self.config
+        }
+        fn queue_read(&mut self, name: &str, args: &Value, _: bool) -> Option<PendingRead> {
+            self.call_log.push((format!("queued:{name}"), args.clone()));
+            let repo = args["repo"].clone();
+            Some(Box::new(move || {
+                Ok(ToolOutcome {
+                    data: json!({"repo":repo}),
+                    partial: false,
+                })
+            }))
         }
         fn call_underlying_tool(
             &mut self,
@@ -510,6 +544,43 @@ mod tests {
         assert_eq!(t2["result"]["memRepo"], "@shared");
         assert_eq!(t2["result"]["otherRepo"], "/work/lib");
         assert_eq!(t2["partial"], true);
+        assert_eq!(t2["reasons"], json!(["tool_error"]));
+        assert_eq!(t2["next_action"], "inspect_errors");
+        let invalid = run_exec(
+            &mut session,
+            &mut disp,
+            json!({"code":
+                "await cgrx.search('invalid').nothrow()"
+            }),
+        );
+        assert_eq!(invalid["reasons"], json!(["tool_error"]));
+        assert_eq!(invalid["errors"][0]["code"], "cgrx.invalid_arguments");
+
+        disp.call_log.clear();
+        let pair = run_exec(
+            &mut session,
+            &mut disp,
+            json!({"code":
+                "(await Promise.all([cgrx.at('/b').status({}),cgrx.at('/a').status({})])).map(x=>x.repo)"
+            }),
+        );
+        assert_eq!(pair["result"], json!(["/b", "/a"]));
+        assert_eq!(
+            disp.call_log.iter().map(|x| &x.0).collect::<Vec<_>>(),
+            ["queued:status", "queued:status"]
+        );
+        disp.call_log.clear();
+        run_exec(
+            &mut session,
+            &mut disp,
+            json!({"code":
+                "await Promise.all([cgrx.at('/b').status({}),cgrx.at('/a').memory.record({fact:'ordered'})])"
+            }),
+        );
+        assert_eq!(
+            disp.call_log.iter().map(|x| &x.0).collect::<Vec<_>>(),
+            ["status", "memory_record"]
+        );
 
         // Turn 3: reset clears variables
         let t3 = run_exec(&mut session, &mut disp, json!({ "reset": true }));

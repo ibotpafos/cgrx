@@ -22,6 +22,80 @@ enum Packet<'a> {
     Failure(&'a str, usize, usize),
 }
 
+pub(super) fn reference_hints(
+    root: &super::StoredDocument,
+    index: usize,
+    documents: &[&super::StoredDocument],
+    references: &mut Vec<Value>,
+    limit: usize,
+) -> bool {
+    let mut truncated = false;
+    let name = root
+        .qualified_name
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or_default();
+    if name.len() < 3 {
+        return false;
+    }
+    let mut remaining = 2_000_000usize;
+    // Scan the defining module before unrelated paths consume the
+    // budget. syntax_documents has already enforced path scope.
+    // Both the normalized store and its BTreeMap index order paths.
+    // Seek into the module without allocating two repository-sized lists.
+    let prefix = root.path.rfind('/').map_or("", |end| &root.path[..=end]);
+    let start = documents.partition_point(|doc| doc.path.as_str() < prefix);
+    let (before, tail) = documents.split_at(start);
+    let (module, after) = tail.split_at(tail.partition_point(|doc| doc.path.starts_with(prefix)));
+    let direct = |path: &str| path.strip_prefix(prefix).is_some_and(|p| !p.contains('/'));
+    let ordered = module
+        .iter()
+        .filter(|doc| direct(&doc.path))
+        .chain(module.iter().filter(|doc| !direct(&doc.path)))
+        .chain(before)
+        .chain(after);
+    for doc in ordered.copied() {
+        if remaining == 0 || references.len() >= limit {
+            truncated = true;
+            break;
+        }
+        if doc.node_id == root.node_id
+            || test_document(doc)
+            || doc.qualified_name == root.qualified_name
+        {
+            continue;
+        }
+        let body = if doc.search_text.is_empty() {
+            doc.text.as_str()
+        } else {
+            doc.search_text.as_str()
+        };
+        if body.len() > remaining {
+            truncated = true;
+            continue;
+        }
+        remaining -= body.len();
+        let mut basis = None;
+        for (i, _) in body.match_indices(name) {
+            let identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+            if !body[..i].ends_with(identifier) && !body[i + name.len()..].starts_with(identifier) {
+                if body[i + name.len()..].trim_start().starts_with('(') {
+                    basis = Some("call_syntax");
+                    break;
+                }
+                basis = Some("identifier_only");
+            }
+        }
+        if let Some(basis) = basis {
+            references.push(
+                json!({"definition":index,"symbol":doc.qualified_name,"path":doc.path,
+                        "start":doc.span_start,"basis":basis,"confidence":"unverified"}),
+            );
+        }
+    }
+    truncated
+}
+
 impl Runtime {
     pub fn implementation_examples(
         &self,
@@ -403,62 +477,7 @@ impl Runtime {
                 {
                     continue;
                 }
-                let name = root
-                    .qualified_name
-                    .rsplit(['.', ':'])
-                    .next()
-                    .unwrap_or_default();
-                if name.len() < 3 {
-                    continue;
-                }
-                let mut remaining = 2_000_000usize;
-                // Scan the defining module before unrelated paths consume the
-                // budget. syntax_documents has already enforced path scope.
-                // Both the normalized store and its BTreeMap index order paths.
-                // Seek into the module without allocating two repository-sized lists.
-                let prefix = root.path.rfind('/').map_or("", |end| &root.path[..=end]);
-                let start = documents.partition_point(|doc| doc.path.as_str() < prefix);
-                let (before, tail) = documents.split_at(start);
-                let (module, after) =
-                    tail.split_at(tail.partition_point(|doc| doc.path.starts_with(prefix)));
-                let direct =
-                    |path: &str| path.strip_prefix(prefix).is_some_and(|p| !p.contains('/'));
-                let ordered = module
-                    .iter()
-                    .filter(|doc| direct(&doc.path))
-                    .chain(module.iter().filter(|doc| !direct(&doc.path)))
-                    .chain(before)
-                    .chain(after);
-                for doc in ordered.copied() {
-                    if remaining == 0 || references.len() == 3 {
-                        truncated = true;
-                        break;
-                    }
-                    if doc.node_id == root.node_id
-                        || test_document(doc)
-                        || doc.qualified_name == root.qualified_name
-                    {
-                        continue;
-                    }
-                    let body = if doc.search_text.is_empty() {
-                        doc.text.as_str()
-                    } else {
-                        doc.search_text.as_str()
-                    };
-                    if body.len() > remaining {
-                        truncated = true;
-                        continue;
-                    }
-                    remaining -= body.len();
-                    if body.match_indices(name).any(|(i, _)| {
-                        let identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-                        !body[..i].ends_with(identifier)
-                            && !body[i + name.len()..].starts_with(identifier)
-                    }) {
-                        references.push(json!({"definition":index,"symbol":doc.qualified_name,"path":doc.path,
-                        "start":doc.span_start,"basis":"identifier_only","confidence":"unverified"}));
-                    }
-                }
+                truncated |= reference_hints(root, index, &documents, &mut references, 3);
             }
         }
         let mut packet = json!({"snapshot":self.snapshot(),"definitions":definitions,"callers":callers,"dependencies":dependencies,

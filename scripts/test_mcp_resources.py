@@ -25,13 +25,13 @@ def records(value):
 
 
 class Client:
-    def __init__(self, fixture, flags=(), semantic=False, extra_env=None):
+    def __init__(self, fixture, flags=(), semantic=False, extra_env=None, command=None):
         env = dict(os.environ, CGRX_MEMORY_EMBEDDINGS="on" if semantic else "off",
                    CGRX_RESOURCE_DIR=str(fixture / "slots"))
         env.pop("CGRX_USAGE_LOG", None)
         env.update(extra_env or {})
         self.child = subprocess.Popen(
-            [str(BINARY), "serve", "--multi-repo", "--response-profile", "full", *flags],
+            command or [str(BINARY), "serve", "--multi-repo", "--response-profile", "full", *flags],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, env=env)
         self.selector = selectors.DefaultSelector()
@@ -398,6 +398,63 @@ class ResourceTests(unittest.TestCase):
                             and "403" in c["check"] for c in
                             client.tool("generate_test_plan", self.a)["cases"]))
         self.assertFalse(marker.exists())
+
+    def test_review_change_pages_are_snapshot_bound(self):
+        source = self.a / "more.rs"
+        source.write_text("".join(f"fn added{i}() {{}}\n" for i in range(5)))
+        client = self.client()
+        first = client.tool("review_change", self.a, limit=2)
+        self.assertEqual(first["total_changes"], 5)
+        cursor = first["next_cursor"]
+        invalid = client.raw_tool("review_change", self.a, cursor="wrong")
+        self.assertTrue("error" in invalid or invalid["result"].get("isError"))
+        other = client.raw_tool("review_change", self.b, cursor=cursor)
+        self.assertTrue("error" in other or other["result"].get("isError"))
+        second = client.tool("review_change", self.a, limit=2, cursor=cursor)
+        last = client.tool("review_change", self.a, limit=2, cursor=second["next_cursor"])
+        self.assertIsNone(last["next_cursor"])
+        rows = first["changes"] + second["changes"] + last["changes"]
+        self.assertEqual([r["symbol"] for r in rows], [f"added{i}" for i in range(5)])
+        source.write_text("fn newer() {}\n")
+        stale = client.raw_tool("review_change", self.a, cursor=cursor)
+        self.assertTrue("error" in stale or stale["result"].get("isError"))
+
+    def test_review_change_historical_scope_and_file_coverage(self):
+        client = self.client()
+        def commit():
+            subprocess.run(["git","add","."],cwd=self.a,check=True)
+            subprocess.run(["git","-c","user.name=Test","-c","user.email=test@example.invalid",
+                            "commit","-qm","fixture"],cwd=self.a,check=True)
+        (self.a / "guide.md").write_text("# Test\n")
+        (self.a / "style.css").write_text(".demo {}\n")
+        (self.a / "main.rs").write_text("fn Same() -> u32 { 112 }\n")
+        commit()
+        result = client.tool("review_change", self.a, base="HEAD~1")
+        self.assertEqual(result["baseline_scope"], "changed_paths")
+        wrong_base = client.tool("review_change", self.a)
+        self.assertEqual(wrong_base["status"], "no_changes")
+        self.assertEqual(result["changes"][0]["change"], "modified")
+        self.assertEqual({f["path"] for f in result["file_changes"]}, {"guide.md", "style.css"})
+        self.assertTrue(all(f["added"] == 1 for f in result["file_changes"]))
+        self.assertEqual(result["unindexed_changed_paths"], [])
+        self.assertEqual(set(result["changed_paths"]), {"guide.md", "style.css", "main.rs"})
+        (self.a / "style.css").write_text(".demo { color: red }\n")
+        live = client.tool("review_change", self.a)
+        self.assertEqual(live["changed_paths"], ["style.css"])
+        self.assertEqual(live["file_changes"][0]["deleted"], 1)
+        (self.a / "style.css").unlink()
+        deleted = client.tool("review_change", self.a)
+        self.assertEqual(deleted["file_changes"][0]["deleted"], 1)
+        self.assertIn("style.css", deleted["changed_paths"])
+        (self.a / "main.rs").write_text("fn replacement() {}\n")
+        result = client.tool("review_change", self.a, base="HEAD~1")
+        self.assertEqual(result["baseline_scope"], "full")
+        self.assertIn("removed", [r["change"] for r in result["changes"]])
+
+    def test_review_change_parser_gap_reports_ranges(self):
+        (self.a / "broken.ts").write_text("export function broken( {\n")
+        result = self.client().tool("review_change", self.a)
+        self.assertEqual(result["parser_error_ranges"][0]["path"], "broken.ts")
 
     def test_review_change_reciprocal_calls_require_both_edges(self):
         (self.a / "a.ts").write_text(

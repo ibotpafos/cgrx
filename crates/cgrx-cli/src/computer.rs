@@ -141,7 +141,7 @@ pub(crate) fn enable(config: &DispatcherConfig, tools: &mut Vec<Value>) {
     tool["inputSchema"]["properties"]["pid"] = json!({"type":"integer","minimum":1,"description":"PID of the authorized macOS application"});
     tool["inputSchema"]["properties"]["app"] = json!({"type":"string"});
     tool["description"] = json!(format!(
-        "Use cgrx.desktop.app(nameOrPid).run(steps, options) or pass exactly one of pid or app. Up to four apps. [['close']] releases a worker. {}",
+        "Use cgrx.desktop.app(nameOrPid).window(id) for local inspect(), readParameters(), findControl(name), setParameter(name,value), verify(name,value), undoParameter(), diff(), analyzeRegion(options), learnWindow(options), analyzeAudio(options), batch(requests). Prefer compact local results to screenshots. For low-level steps use .app(nameOrPid).run(steps, options) or pass exactly one of pid or app. For Logic Pro use cgrx.logic.windows() then cgrx.logic.bind(id,title).status(). Up to four apps. [['close']] releases a worker. {}",
         tool["description"].as_str().unwrap()
     ));
     tools.push(tool);
@@ -223,6 +223,21 @@ pub(crate) fn dispatch(
     fields.remove("repo");
     fields.remove("pid");
     fields.remove("app");
+    let target = if args.pointer("/steps/0/0").and_then(Value::as_str) == Some("logic") {
+        let request = args
+            .pointer("/steps/0/1")
+            .and_then(Value::as_str)
+            .filter(|s| {
+                s.len() <= 4096
+                    && target == "app:com.apple.logic10"
+                    && args == json!({"steps":[["logic",s]]})
+            })
+            .ok_or_else(|| failed("Invalid Logic request"))?;
+        args = serde_json::from_str(request).map_err(|_| failed("Invalid Logic JSON"))?;
+        "logic".to_owned()
+    } else {
+        target
+    };
     let existing = workers.iter().position(|w| w.target == target);
     if args == json!({"steps":[["close"]]}) {
         if let Some(i) = existing {
@@ -250,6 +265,12 @@ pub(crate) fn dispatch(
 }
 
 fn start(config: DispatcherConfig, pid: &str, python: &str) -> Result<Computer, String> {
+    if pid == "logic" {
+        let path = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("cgrx-logic");
+        return spawn(config, pid, Command::new(path).env_clear());
+    }
     let adapter = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("cgrx-freefall");

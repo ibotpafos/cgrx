@@ -61,15 +61,15 @@ pub struct RiskBaseline {
     symbols: BTreeMap<u64, RiskSymbol>,
     edges: Vec<StoredArc>,
     by_path: BTreeMap<String, Vec<u64>>,
-    incoming: BTreeMap<u64, Vec<usize>>,
     coverage: CoverageGapIndex,
     traversal_truncated: bool,
-    partial: bool,
-    partial_reason: Option<String>,
+    symbols_truncated: bool,
+    edges_truncated: bool,
 }
 
 struct RiskSymbol {
-    id: u64,
+    incoming: Vec<usize>,
+    incoming_truncated: bool,
     path: String,
     symbol: String,
     span: ByteRange,
@@ -129,52 +129,54 @@ impl RiskBaseline {
         // Call-site records are not retained in the baseline. Charge only
         // definitions and proven edges against its storage limits.
         let mut by_path = BTreeMap::<String, Vec<u64>>::new();
-        let mut incoming = BTreeMap::<u64, Vec<usize>>::new();
-        for (i, edge) in edges.iter().take(config.max_edges).enumerate() {
-            incoming.entry(edge.target).or_default().push(i);
+        let symbols_truncated = stored
+            .documents
+            .iter()
+            .filter(|d| d.provenance == "SYNTAX")
+            .nth(config.max_documents)
+            .is_some();
+        let mut symbols: BTreeMap<_, _> = risk_documents(&stored.documents, config.max_documents)
+            .filter(|d| d.provenance == "SYNTAX")
+            .map(|d| {
+                by_path
+                    .entry(d.path.to_string())
+                    .or_default()
+                    .push(d.node_id);
+                (
+                    d.node_id,
+                    RiskSymbol {
+                        incoming: Vec::new(),
+                        incoming_truncated: false,
+                        path: d.path.to_string(),
+                        symbol: d.qualified_name.to_string(),
+                        span: ByteRange::new(d.span_start, d.span_end),
+                        body_hash: body_hash(d),
+                        header: impact::header(d),
+                    },
+                )
+            })
+            .collect();
+        // A focused review needs historical callers only for removed targets.
+        // Remember omissions per target without retaining extra edge proofs.
+        for (i, edge) in edges.iter().enumerate() {
+            if let Some(target) = symbols.get_mut(&edge.target) {
+                if i < config.max_edges {
+                    target.incoming.push(i);
+                } else {
+                    target.incoming_truncated = true;
+                }
+            }
         }
-        let partial = edges.len() > config.max_edges
-            || stored
-                .documents
-                .iter()
-                .filter(|d| d.provenance == "SYNTAX")
-                .nth(config.max_documents)
-                .is_some();
-        let partial_reason = if partial {
-            Some("SCAN_BUDGET_EXCEEDED".to_owned())
-        } else {
-            None
-        };
         RiskBaseline {
             snapshot: stored.snapshot.clone(),
             path_hashes: stored.path_hashes.clone(),
-            symbols: risk_documents(&stored.documents, config.max_documents)
-                .filter(|d| d.provenance == "SYNTAX")
-                .map(|d| {
-                    by_path
-                        .entry(d.path.to_string())
-                        .or_default()
-                        .push(d.node_id);
-                    (
-                        d.node_id,
-                        RiskSymbol {
-                            id: d.node_id,
-                            path: d.path.to_string(),
-                            symbol: d.qualified_name.to_string(),
-                            span: ByteRange::new(d.span_start, d.span_end),
-                            body_hash: body_hash(d),
-                            header: impact::header(d),
-                        },
-                    )
-                })
-                .collect(),
+            symbols,
+            symbols_truncated,
+            edges_truncated: edges.len() > config.max_edges,
             edges: edges.into_iter().take(config.max_edges).cloned().collect(),
             by_path,
-            incoming,
             coverage: CoverageGapIndex::new(&stored.coverage),
             traversal_truncated: stored.coverage.traversal_truncated,
-            partial,
-            partial_reason,
         }
     }
 }
@@ -199,8 +201,44 @@ impl Runtime {
         revision: &str,
     ) -> Result<RiskBaseline, RuntimeError> {
         let revision = Self::resolve_commit(root, revision)?;
-        let stored = index_helpers::committed_index(root, &revision)?;
+        let stored = index_helpers::committed_index(root, &revision, None)?;
         Ok(RiskBaseline::from_stored(&stored))
+    }
+
+    /// Old caller proofs are needed only for removals. Never publish or cache
+    /// this path-limited baseline as a full historical graph.
+    pub fn review_historical_paths(
+        &self,
+        root: &Path,
+        revision: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Option<Value>, RuntimeError> {
+        let revision = Self::resolve_commit(root, revision)?;
+        let status = self.worktree_status(root)?;
+        if refresh_status(&status)?.0 != self.base_snapshot.repo_revision {
+            return Err(RuntimeError::new(
+                "revision_changed",
+                "HEAD changed during review",
+            ));
+        }
+        let paths = historical_paths(root, &revision, &status)?;
+        let stored = index_helpers::committed_index(root, &revision, Some(&paths))?;
+        let baseline = RiskBaseline::from_stored(&stored);
+        if baseline.symbols_truncated
+            || baseline.symbols.values().any(|old| {
+                scan_helpers::matching_symbols(&self.stored, &old.symbol, Some(&old.path))
+                    .is_empty()
+            })
+        {
+            return Ok(None);
+        }
+        let report = self.scan_changes(&baseline, root, limit, None, Some(&paths), cursor)?;
+        let mut report = self.enrich_review(root, limit, report)?;
+        report["baseline_scope"] = json!("changed_paths");
+        report["baseline_cache_hit"] = json!(false);
+        report["analysis_cache_hit"] = json!(false);
+        Ok(Some(report))
     }
 
     pub fn scan_risks(
@@ -222,7 +260,7 @@ impl Runtime {
         limit: usize,
         runs: &[TestRunRecord],
     ) -> Result<Value, RuntimeError> {
-        self.scan_changes(baseline, root, limit, Some(runs), None)
+        self.scan_changes(baseline, root, limit, Some(runs), None, None)
     }
 
     pub fn analyze_change_impact(
@@ -231,7 +269,7 @@ impl Runtime {
         root: &Path,
         limit: usize,
     ) -> Result<Value, RuntimeError> {
-        self.scan_changes(baseline, root, limit, None, None)
+        self.scan_changes(baseline, root, limit, None, None, None)
     }
 
     /// MCP calls this immediately after refresh. Reuse that Git observation
@@ -243,6 +281,17 @@ impl Runtime {
         limit: usize,
         review: bool,
     ) -> Result<Value, RuntimeError> {
+        self.refreshed_analysis_page(baseline, root, limit, review, None)
+    }
+
+    pub fn refreshed_analysis_page(
+        &mut self,
+        baseline: &RiskBaseline,
+        root: &Path,
+        limit: usize,
+        review: bool,
+        cursor: Option<&str>,
+    ) -> Result<Value, RuntimeError> {
         let scan = self
             .untracked_scan_cache
             .as_ref()
@@ -250,7 +299,8 @@ impl Runtime {
         // All impact sections are capped independently. Reuse a complete
         // report across limits only when every section still fits.
         let hit = scan.and_then(|s| s.analysis.as_ref()).filter(|entry| {
-            (1..=50).contains(&limit)
+            cursor.is_none()
+                && (1..=50).contains(&limit)
                 && entry.as_object().is_some_and(|sections| {
                     sections
                         .values()
@@ -262,10 +312,17 @@ impl Runtime {
         let mut report = if let Some(entry) = hit {
             entry.clone()
         } else {
-            let report =
-                self.scan_changes(baseline, root, limit, None, scan.map(|s| &s.discovered))?;
+            let report = self.scan_changes(
+                baseline,
+                root,
+                limit,
+                None,
+                scan.map(|s| &s.discovered),
+                cursor,
+            )?;
             // Never pin transient verification failures or unindexed inputs.
-            if scan.is_some()
+            if cursor.is_none()
+                && scan.is_some()
                 && report["unindexed_changed_path_count"] == 0
                 && report["coverage_gaps"]
                     .as_array()
@@ -279,6 +336,7 @@ impl Runtime {
         };
         if review {
             report = self.enrich_review(root, limit, report)?;
+            report["baseline_scope"] = json!("full");
         }
         report["analysis_cache_hit"] = json!(reused);
         Ok(report)
@@ -291,6 +349,7 @@ impl Runtime {
         limit: usize,
         runs: Option<&[TestRunRecord]>,
         refreshed: Option<&BTreeSet<String>>,
+        cursor: Option<&str>,
     ) -> Result<Value, RuntimeError> {
         if !(1..=50).contains(&limit) {
             return Err(RuntimeError::new(
@@ -300,7 +359,7 @@ impl Runtime {
         }
         let mut changed = changed_paths(&baseline.path_hashes, &self.stored.path_hashes);
         let config = RuntimeConfig::default();
-        let mut partial_reason: Option<String> = baseline.partial_reason.clone();
+        let mut partial_reason = None;
         let mut gaps = BTreeSet::<(String, String)>::new();
         // The graph only hashes registered language packs. Git may report edits
         // to other first-party sources (for example C++ or Swift) that would
@@ -319,34 +378,8 @@ impl Runtime {
                 "watched HEAD changed; retry after refresh",
             ));
         }
-        if baseline.revision() != self.base_snapshot.repo_revision {
-            // HEAD-relative status also lists edits that undo a committed
-            // change back to the historical base. Only keep its untracked
-            // entries; tracked paths must come from the selected-base diff.
-            worktree_paths = status
-                .split(|byte| *byte == 0)
-                .filter_map(|record| record.strip_prefix(b"? "))
-                .map(|path| String::from_utf8_lossy(path).into_owned())
-                .collect();
-            let paths = git_bytes(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-only",
-                    "-z",
-                    "--no-renames",
-                    baseline.revision(),
-                    "--",
-                ],
-            )?;
-            worktree_paths.extend(
-                paths
-                    .split(|byte| *byte == 0)
-                    .filter(|path| !path.is_empty())
-                    .map(|path| String::from_utf8_lossy(path).into_owned()),
-            );
+        if refreshed.is_none() && baseline.revision() != self.base_snapshot.repo_revision {
+            worktree_paths = historical_paths(root, baseline.revision(), &status)?;
         }
         // Hash deltas also contain ignored resolution inputs and synthetic
         // blockers. Only Git can establish membership in the selected diff.
@@ -377,6 +410,7 @@ impl Runtime {
         // Impact consumers come from live incoming edges. Only removed
         // definitions need historical callers and their retained call sites.
         let focused = runs.is_none();
+        let mut missing_edges = !focused && baseline.edges_truncated;
         let mut paths = changed.clone();
         let mut selected = Vec::new();
         if focused {
@@ -386,7 +420,8 @@ impl Runtime {
                 {
                     continue;
                 }
-                for &i in baseline.incoming.get(&old.id).into_iter().flatten() {
+                missing_edges |= old.incoming_truncated;
+                for &i in &old.incoming {
                     let edge = &baseline.edges[i];
                     if let Some(caller) = baseline.symbols.get(&edge.source) {
                         paths.insert(caller.path.clone());
@@ -422,18 +457,16 @@ impl Runtime {
             self.stored.documents.len() > config.max_documents
                 || self.stored.arcs.len() > config.max_edges
         };
-        let mut partial = baseline.partial || budget_exceeded;
-        if budget_exceeded {
-            partial_reason = Some("SCAN_BUDGET_EXCEEDED".to_owned());
-        }
+        let mut partial = baseline.symbols_truncated || missing_edges || budget_exceeded;
         if partial {
+            partial_reason = Some("SCAN_BUDGET_EXCEEDED".to_owned());
             gaps.insert((".".to_owned(), "SCAN_BUDGET_EXCEEDED".to_owned()));
         }
         if baseline.snapshot.repo_revision == super::git_helpers::UNBORN_REVISION {
-            partial = true;
-            if !budget_exceeded && !baseline.partial {
+            if !partial {
                 partial_reason = Some("NO_COMMITTED_BASELINE".to_owned());
             }
+            partial = true;
             gaps.insert((".".to_owned(), "NO_COMMITTED_BASELINE".to_owned()));
         }
         if baseline.traversal_truncated || self.stored.coverage.traversal_truncated {
@@ -662,6 +695,29 @@ impl Runtime {
             gaps.insert((".".to_owned(), "RESULT_LIMIT".to_owned()));
         }
         let Some(runs) = runs else {
+            let key = blake3::hash(
+                &serde_json::to_vec(&(
+                    root.to_string_lossy(),
+                    baseline.revision(),
+                    self.snapshot(),
+                ))
+                .unwrap(),
+            )
+            .to_hex();
+            let offset = match cursor {
+                None => 0,
+                Some(token) => token
+                    .split_once(':')
+                    .filter(|(id, _)| *id == key.as_str())
+                    .and_then(|(_, n)| n.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        RuntimeError::new(
+                            "cgrx.invalid_arguments",
+                            "invalid or stale review cursor",
+                        )
+                    })?,
+            };
             let mut result = impact::summarize(
                 &self.stored,
                 baseline,
@@ -673,9 +729,19 @@ impl Runtime {
                     gaps: &mut gaps,
                     coverage: &current_gap_index,
                     budget_exceeded,
+                    offset,
                 },
                 limit,
             );
+            let total = result["total_changes"].as_u64().unwrap() as usize;
+            if offset > 0 && offset >= total {
+                return Err(RuntimeError::new(
+                    "cgrx.invalid_arguments",
+                    "review cursor outside change set",
+                ));
+            }
+            let end = offset + result["changes"].as_array().unwrap().len();
+            result["next_cursor"] = json!((end < total).then(|| format!("{key}:{end}")));
             let truncated = result["truncated"] == true
                 || changed.len() > limit
                 || unindexed_changed_paths.len() > limit
@@ -747,6 +813,34 @@ impl Runtime {
             json!({"snapshot":self.snapshot(),"base_revision":baseline.snapshot.repo_revision,"mode":"changes","findings":findings,"impacts":impacts,"verification_plan":verification_plan,"change_plan":change_plan,"partial":partial,"partial_reason":partial_reason,"coverage_gaps":gap_rows,"coverage_gap_count":gap_count,"coverage_gaps_truncated":gap_count>20,"inspected_base_edges":inspected,"changed_paths":changed.iter().take(20).collect::<Vec<_>>(),"changed_path_count":changed.len(),"unindexed_changed_paths":unindexed_changed_paths.iter().take(20).collect::<Vec<_>>(),"unindexed_changed_path_count":unindexed_changed_paths.len(),"evidence_bytes":EVIDENCE_BYTES-evidence.bytes_left,"limitations":["Candidates, not confirmed bugs; no whole-program absence proof.","Unindexed worktree paths are live Git observations, not snapshot-bound graph evidence; inspect them directly.",baseline_limitation,"Cycles, architecture rules and data-flow bugs are not covered by this first slice."]}),
         )
     }
+}
+
+fn historical_paths(
+    root: &Path,
+    revision: &str,
+    status: &[u8],
+) -> Result<BTreeSet<String>, RuntimeError> {
+    // HEAD-relative edits can undo a committed change. Keep only untracked
+    // entries from status and ask Git for tracked paths at the selected base.
+    let paths = git_bytes(
+        root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            revision,
+            "--",
+        ],
+    )?;
+    Ok(status
+        .split(|b| *b == 0)
+        .filter_map(|s| s.strip_prefix(b"? "))
+        .chain(paths.split(|b| *b == 0).filter(|s| !s.is_empty()))
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
 }
 
 fn all_scope() -> Scope {

@@ -112,7 +112,7 @@ use serde_json::{Value, json};
 // by 16 for a new policy: PHP/JavaScript offsets must never overlap an older
 // policy family.
 const EXTRACTION_REVISION: u32 =
-    285 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
+    301 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
         2
     } else {
         0
@@ -133,6 +133,14 @@ const UNTRACKED_SCAN_ENTRY_LIMIT: usize = 8192;
 /// Per-file read bound for indexing (parity with AST search). A larger file
 /// is excluded from the index instead of being loaded whole into memory.
 const MAX_INDEXED_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+// Keep file identities for review without claiming symbol coverage.
+fn file_only_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("md" | "css")
+    )
+}
 
 fn readable_indexed_file(absolute: &Path) -> bool {
     fs::metadata(absolute).is_ok_and(|m| m.is_file() && m.len() <= MAX_INDEXED_SOURCE_BYTES)
@@ -431,7 +439,8 @@ struct StoredDocumentWire {
     go_package: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+// Field order is the canonical edge order used for serialization and deduplication.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct StoredArc {
     source: u64,
     target: u64,
@@ -471,9 +480,15 @@ struct StoredIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scip_input_hash: Option<Hash32>,
     path_hashes: BTreeMap<String, Hash32>,
-    #[serde(deserialize_with = "memory_snapshot::documents")]
+    #[serde(
+        deserialize_with = "memory_snapshot::documents",
+        serialize_with = "index_helpers::serialize_rows"
+    )]
     documents: Vec<StoredDocument>,
-    #[serde(deserialize_with = "memory_snapshot::arcs")]
+    #[serde(
+        deserialize_with = "memory_snapshot::arcs",
+        serialize_with = "index_helpers::serialize_rows"
+    )]
     arcs: Vec<StoredArc>,
     #[serde(skip)]
     query_index: scan_helpers::QueryIndex,
@@ -1095,7 +1110,27 @@ impl Runtime {
             }
             if pack_for_path(&relative_path).is_none() {
                 self.source_fingerprints.remove(&relative);
-                let exists = root.join(&relative_path).exists();
+                let absolute = root.join(&relative_path);
+                let exists = absolute.exists();
+                if file_only_path(&relative_path) {
+                    let hash = if !absolute.is_symlink() && readable_indexed_file(&absolute) {
+                        let source = fs::read(&absolute)
+                            .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
+                        Some(Hash32(*blake3::hash(&source).as_bytes()))
+                    } else {
+                        None
+                    };
+                    if self.stored.path_hashes.get(&relative) != hash.as_ref() {
+                        let path = relative.clone();
+                        edits.push(Box::new(move |stored| {
+                            if let Some(hash) = hash {
+                                stored.path_hashes.insert(path, hash);
+                            } else {
+                                stored.path_hashes.remove(&path);
+                            }
+                        }));
+                    }
+                }
                 if exists != self.stored.coverage.excluded_paths.contains(&relative) {
                     edits.push(Box::new(move |stored| {
                         if exists {
@@ -1380,6 +1415,7 @@ impl Runtime {
         expected_hash: Hash32,
     ) -> Result<IndexReport, RuntimeError> {
         index_helpers::index_source(root, state, true, Some(scip_index), Some(expected_hash))
+            .map(|(report, _)| report)
     }
 
     fn index_source(
@@ -1389,6 +1425,32 @@ impl Runtime {
         scip_index: Option<&Path>,
     ) -> Result<IndexReport, RuntimeError> {
         index_helpers::index_source(root, state, committed_head, scip_index, None)
+            .map(|(report, _)| report)
+    }
+
+    /// Keep a just-built graph after verified publication. Existing generations
+    /// still go through the full reader and proof reconstruction.
+    pub fn index_and_open_committed_head(
+        root: &Path,
+        state: &Path,
+        scip_index: Option<&Path>,
+        expected_hash: Option<Hash32>,
+    ) -> Result<Self, RuntimeError> {
+        let (_, built) = index_helpers::index_source(root, state, true, scip_index, expected_hash)?;
+        let Some(mut stored) = built else {
+            return Self::open(state);
+        };
+        // build_source_index already resolved imports and checked proof gaps.
+        // Legacy edges and experimental PHP still require reconstruction.
+        if cgrx_languages::EXPERIMENTAL_PHP_ENABLED
+            || stored.arcs.iter().any(|a| a.evidence.is_none())
+        {
+            normalize_stored(&mut stored);
+        } else {
+            scan_helpers::normalize_documents(&mut stored);
+            scan_helpers::rebuild_query_index(&mut stored);
+        }
+        Ok(Self::from_verified_index(state, stored))
     }
 
     pub fn open(state: &Path) -> Result<Self, RuntimeError> {

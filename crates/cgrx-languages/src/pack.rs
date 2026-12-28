@@ -533,8 +533,74 @@ impl Drop for DepthGuard {
     }
 }
 
-/// Iterative pre-order walk: explicit stack so pathologically nested trees
-/// cannot overflow the call stack (an abort, unlike a panic, is uncatchable).
+#[test]
+fn cursor_walk_preserves_order_and_error_boundaries() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .unwrap();
+    let source = b"const a = 1; } const b = f(2);";
+    let tree = parser.parse(source, None).unwrap();
+    let root = tree.root_node();
+    assert!(root.has_error());
+    let mut expected = Vec::new();
+    let mut pending = vec![(root, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        expected.push((node, depth));
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev().map(|n| (n, depth + 1)));
+    }
+    let mut actual = Vec::new();
+    preorder(root, |n, d| {
+        actual.push((n, d));
+        true
+    });
+    assert_eq!(actual, expected);
+    let mut named = Vec::new();
+    visit(root, &mut |node| named.push(node));
+    assert_eq!(
+        named,
+        expected
+            .iter()
+            .filter_map(|(n, _)| n.is_named().then_some(*n))
+            .collect::<Vec<_>>()
+    );
+    let mut out = Extraction::default();
+    let mut classified = Vec::new();
+    walk_with(root, source, &mut out, false, &mut |n, _, _| {
+        classified.push(n)
+    });
+    assert!(!out.parser_error_ranges.is_empty());
+    assert_eq!(
+        classified,
+        expected
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !std::iter::successors(Some(*n), |node| node.parent())
+                .any(|p| p.is_error() || p.is_missing()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Reuse one cursor even for deeply nested trees. Return false to skip a subtree.
+fn preorder<'tree>(root: Node<'tree>, mut enter: impl FnMut(Node<'tree>, usize) -> bool) {
+    let mut cursor = root.walk();
+    let mut depth = 0;
+    loop {
+        if enter(cursor.node(), depth) && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 pub(crate) fn walk_with<'tree>(
     root: Node<'tree>,
     source: &[u8],
@@ -542,10 +608,13 @@ pub(crate) fn walk_with<'tree>(
     inside_error: bool,
     classify: &mut impl FnMut(Node<'tree>, &[u8], &mut Extraction),
 ) {
-    let mut stack = vec![(root, inside_error)];
-    while let Some((node, inside_error)) = stack.pop() {
-        let covered_by_error = inside_error || node.is_error() || node.is_missing();
+    let mut error_depth = None;
+    preorder(root, |node, depth| {
+        if error_depth.is_some_and(|start| depth <= start) {
+            error_depth = None;
+        }
         if node.is_error() || node.is_missing() {
+            error_depth.get_or_insert(depth);
             let span = Span::from(node);
             extraction.parser_error_ranges.push(span);
             extraction.unresolved.push(Unresolved {
@@ -554,28 +623,22 @@ pub(crate) fn walk_with<'tree>(
                 text: text(node, source),
             });
         }
-        if !covered_by_error {
+        if !inside_error && error_depth.is_none() {
             classify(node, source, extraction);
         }
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push((child, covered_by_error));
-        }
-    }
+        true
+    });
 }
 
 /// Iterative pre-order visit over named children (shared by all packs).
 pub(crate) fn visit<'tree>(root: Node<'tree>, apply: &mut impl FnMut(Node<'tree>)) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        apply(node);
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.named_children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(child);
+    preorder(root, |node, depth| {
+        if depth != 0 && !node.is_named() {
+            return false;
         }
-    }
+        apply(node);
+        true
+    });
 }
 
 pub(crate) fn has_ancestor(mut node: Node<'_>, kind: &str) -> bool {

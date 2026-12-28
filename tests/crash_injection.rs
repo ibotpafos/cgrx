@@ -146,6 +146,27 @@ fn crash_validation_child() {
 }
 
 #[test]
+fn each_publication_boundary_keeps_a_complete_generation() {
+    let template = fixture("boundaries");
+    build(&template, 1, None).unwrap();
+    for event in injection_events() {
+        let root = fixture("boundary");
+        clone_template(&template, &root);
+        assert_eq!(
+            run_helper("crash_trial_child", &root, Some(&event)).code(),
+            Some(CHILD_EXIT),
+            "{event:?}"
+        );
+        assert!(
+            run_helper("crash_validation_child", &root, None).success(),
+            "{event:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    fs::remove_dir_all(template).unwrap();
+}
+
+#[test]
 #[ignore = "10,000 deterministic subprocess crash trials"]
 fn ten_thousand_subprocess_crash_trials_publish_only_complete_generations() {
     let trials: usize = std::env::var("CGRX_CRASH_POINTS")

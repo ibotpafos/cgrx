@@ -18,8 +18,13 @@ for module in FreefallCore FreefallClient; do
         -emit-module-path "$build/$module.swiftmodule" -o "$build/lib$module.a" \
         "${sources[@]}"
 done
+cp "$(dirname "$0")/computer.swift" "$build/main.swift"
 swiftc -O -swift-version 5 -I "$build" -L "$build" -lFreefallClient -lFreefallCore \
-    "$(dirname "$0")/computer.swift" -o "$build/cgrx-freefall"
+    "$build/main.swift" "$(dirname "$0")"/{local,vision,dsp}.swift -o "$build/cgrx-freefall"
 install -d "$2"
+swiftc -O -parse-as-library "$(dirname "$0")/logic.swift" "$(dirname "$0")/logic_ax.swift" -o "$build/cgrx-logic"
+swiftc -O -parse-as-library "$(dirname "$0")"/{au,dsp}.swift -o "$build/cgrx-au"
+install -m 755 "$build/cgrx-au" "$2/cgrx-au"
+install -m 755 "$build/cgrx-logic" "$2/cgrx-logic"
 install -m 755 "$build/cgrx-freefall" "$2/cgrx-freefall"
 install -m 644 "$build/LICENSE" "$2/freefall-MIT.txt"

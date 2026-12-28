@@ -11,8 +11,49 @@ use cgrx_languages::pack_for_path;
 
 use cgrx_cgcr::CoverageMetadata;
 
-use super::arc_resolution::{go_module_name, rebuild_arcs_with_cargo};
-use super::extraction::extract_sources_parallel;
+// Preserve the ordered JSON array and bound temporary row buffers per batch.
+pub(super) fn serialize_rows<T: serde::Serialize + Sync, S: serde::Serializer>(
+    rows: &[T],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use rayon::prelude::*;
+    use serde::Serialize;
+    use serde::ser::{Error, SerializeSeq};
+    const BATCH: usize = 8192;
+    if rows.len() < BATCH {
+        return rows.serialize(serializer);
+    }
+    let pool = super::extraction::worker_pool().map_err(S::Error::custom)?;
+    let mut seq = serializer.serialize_seq(Some(rows.len()))?;
+    for batch in rows.chunks(BATCH) {
+        let encoded = pool
+            .install(|| {
+                batch
+                    .par_iter()
+                    .map(serde_json::value::to_raw_value)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(S::Error::custom)?;
+        for row in encoded {
+            seq.serialize_element(&row)?;
+        }
+    }
+    seq.end()
+}
+
+#[test]
+fn parallel_rows_preserve_json_order_and_escaping_across_batches() {
+    #[derive(serde::Serialize)]
+    struct Rows(#[serde(serialize_with = "serialize_rows")] Vec<(usize, &'static str)>);
+    let rows = Rows((0..17000).map(|i| (i, "кириллица\n\"")).collect());
+    assert_eq!(
+        serde_json::to_vec(&rows).unwrap(),
+        serde_json::to_vec(&rows.0).unwrap()
+    );
+}
+
+use super::arc_resolution::{go_module_name, rebuild_with_paths};
+use super::extraction::{extract_sources_parallel, worker_pool};
 use super::git_helpers::{
     GitBlobBatch, UNBORN_REVISION, managed_base_revision, parse_committed_tree,
 };
@@ -80,7 +121,7 @@ pub(super) fn index_source(
     committed_head: bool,
     scip_index: Option<&Path>,
     expected_scip_hash: Option<Hash32>,
-) -> Result<IndexReport, RuntimeError> {
+) -> Result<(IndexReport, Option<StoredIndex>), RuntimeError> {
     let root = root
         .canonicalize()
         .map_err(|error| RuntimeError::new("root", error.to_string()))?;
@@ -160,7 +201,7 @@ pub(super) fn index_source(
     };
     if let Some(report) = open_current_report(state, &snapshot) {
         check_input()?;
-        return Ok(report);
+        return Ok((report, None));
     }
     let mut stored = build_source_index(
         &root,
@@ -168,6 +209,7 @@ pub(super) fn index_source(
         committed_head,
         scip_bytes.as_deref(),
         scip_input_hash,
+        None,
     )?;
     rebuild_similarity_index(&mut stored);
     let nodes = serde_json::to_vec(&stored)
@@ -188,43 +230,57 @@ pub(super) fn index_source(
             store_writer_error(code, error)
         }
     };
-    match GenerationWriter::begin(state, snapshot.clone()) {
-        Ok(mut writer) => {
-            for (name, bytes) in segments {
-                writer
-                    .write_segment(name, bytes)
-                    .map_err(|error| RuntimeError::new("store_write", error.to_string()))?;
-            }
-            writer
-                .validate()
-                .map_err(|error| RuntimeError::new("store_validate", error.to_string()))?;
-            writer
-                .publish_if(check_input)
-                .map_err(|error| publication_error("store_publish", error))?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            GenerationWriter::reactivate_if(state, &snapshot, &segments, check_input)
-                .map_err(|error| publication_error("store_reactivate", error))?;
-        }
-        Err(error) => return Err(store_writer_error("store_begin", error)),
-    }
-    Ok(IndexReport {
-        snapshot,
+    let report = IndexReport {
+        snapshot: snapshot.clone(),
         index_input_bytes: stored.index_input_bytes,
         indexed_files: stored.indexed_files,
         scip_edges: stored.scip_edges,
+    };
+    // Report-only indexing can release the graph while its serialized bytes
+    // are published. Join before returning, including on publication errors.
+    let mut retained = Some(stored);
+    let pool = worker_pool()?;
+    pool.in_place_scope(|scope| {
+        if !committed_head {
+            let discard = retained.take();
+            scope.spawn(move |_| drop(discard));
+        }
+        match GenerationWriter::begin(state, snapshot.clone()) {
+            Ok(mut writer) => {
+                for (name, bytes) in segments {
+                    pool.install(|| writer.write_segment(name, bytes))
+                        .map_err(|error| RuntimeError::new("store_write", error.to_string()))?;
+                }
+                writer
+                    .validate()
+                    .map_err(|error| RuntimeError::new("store_validate", error.to_string()))?;
+                writer
+                    .publish_if(check_input)
+                    .map_err(|error| publication_error("store_publish", error))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                GenerationWriter::reactivate_if(state, &snapshot, &segments, check_input)
+                    .map_err(|error| publication_error("store_reactivate", error))?;
+            }
+            Err(error) => return Err(store_writer_error("store_begin", error)),
+        }
+        Ok((report, retained))
     })
 }
 
 /// Build an isolated historical graph from immutable Git blobs. This neither
 /// checks out files nor publishes to the live HEAD index or project memory.
-pub(super) fn committed_index(root: &Path, revision: &str) -> Result<StoredIndex, RuntimeError> {
+pub(super) fn committed_index(
+    root: &Path,
+    revision: &str,
+    paths: Option<&std::collections::BTreeSet<String>>,
+) -> Result<StoredIndex, RuntimeError> {
     let snapshot = RepoSnapshot {
         repo_revision: revision.to_owned(),
         working_tree_digest: Hash32(*blake3::hash(&[]).as_bytes()),
         graph_generation: generation_id_with_semantic(revision, None),
     };
-    let mut stored = build_source_index(root, snapshot, true, None, None)?;
+    let mut stored = build_source_index(root, snapshot, true, None, None, paths)?;
     super::scan_helpers::normalize_stored(&mut stored);
     Ok(stored)
 }
@@ -235,6 +291,7 @@ fn build_source_index(
     committed_head: bool,
     scip_bytes: Option<&[u8]>,
     scip_input_hash: Option<Hash32>,
+    selected: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<StoredIndex, RuntimeError> {
     let revision = &snapshot.repo_revision;
     let unborn = revision == UNBORN_REVISION;
@@ -244,7 +301,11 @@ fn build_source_index(
         BTreeMap::new()
     };
     let mut paths: Vec<_> = if committed_head {
-        committed_objects.keys().cloned().collect()
+        committed_objects
+            .keys()
+            .filter(|p| selected.is_none_or(|set| set.contains(*p)))
+            .cloned()
+            .collect()
     } else {
         git_bytes(root, &["ls-files", "-z"])?
             .split(|byte| *byte == 0)
@@ -282,7 +343,12 @@ fn build_source_index(
             .is_some_and(|name| name == "go.mod");
         let is_cargo = relative_path.file_name().is_some_and(|n| n == "Cargo.toml");
         let is_ts_inventory = is_ts_inventory_path(relative_path);
-        if pack_for_path(relative_path).is_none() && !is_go_module && !is_cargo && !is_ts_inventory
+        let file_only = super::file_only_path(relative_path);
+        if pack_for_path(relative_path).is_none()
+            && !is_go_module
+            && !is_cargo
+            && !is_ts_inventory
+            && !file_only
         {
             excluded_paths.push(relative);
             continue;
@@ -304,6 +370,10 @@ fn build_source_index(
             }
         } else {
             let absolute = root.join(relative_path);
+            if file_only && (absolute.is_symlink() || !super::readable_indexed_file(&absolute)) {
+                excluded_paths.push(relative);
+                continue;
+            }
             let metadata = fs::metadata(&absolute)
                 .map_err(|error| RuntimeError::new("source_read", error.to_string()))?;
             if metadata.len() > super::MAX_INDEXED_SOURCE_BYTES {
@@ -313,6 +383,11 @@ fn build_source_index(
             fs::read(&absolute)
                 .map_err(|error| RuntimeError::new("source_read", error.to_string()))?
         };
+        if file_only {
+            path_hashes.insert(relative.clone(), Hash32(*blake3::hash(&source).as_bytes()));
+            excluded_paths.push(relative);
+            continue;
+        }
         if is_cargo {
             let directory = relative_path
                 .parent()
@@ -421,15 +496,18 @@ fn build_source_index(
         );
         ts_resolution_configs = collected;
     }
-    documents.sort_by(|left, right| {
-        (&left.path, left.span_start, left.node_id).cmp(&(
-            &right.path,
-            right.span_start,
-            right.node_id,
-        ))
+    use rayon::prelude::*;
+    worker_pool()?.install(|| {
+        documents.par_sort_by(|left, right| {
+            (&left.path, left.span_start, left.node_id).cmp(&(
+                &right.path,
+                right.span_start,
+                right.node_id,
+            ))
+        })
     });
     documents.dedup_by_key(|document| document.node_id);
-    let mut arcs = rebuild_arcs_with_cargo(
+    let mut arcs = rebuild_with_paths(
         &documents,
         &path_hashes,
         &go_modules,
@@ -437,6 +515,8 @@ fn build_source_index(
         &rust_files,
         &ts_files,
         &ts_resolution_configs,
+        &mut Default::default(),
+        true,
     );
     let scip_edges = if let Some(bytes) = scip_bytes {
         let imported = super::scip_resolution::resolve(bytes, &sources, &documents, &path_hashes)?;
@@ -451,7 +531,7 @@ fn build_source_index(
         &documents,
         &path_hashes,
     ));
-    arcs.sort_by_key(|arc| (arc.source, arc.target, arc.kind, arc.evidence.clone()));
+    arcs.sort_unstable();
     arcs.dedup();
 
     parser_error_ranges.sort();

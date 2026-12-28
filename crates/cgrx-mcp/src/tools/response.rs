@@ -926,6 +926,11 @@ pub(super) fn compact_usages(value: &Value) -> Value {
             .expect("column array")
             .extend([json!("source_ref"), json!("via_ref")]);
     }
+    for key in ["reference_hints", "hints_truncated"] {
+        if let Some(hints) = value.get(key) {
+            compact[key] = hints.clone();
+        }
+    }
     insert_more_when_true(&mut compact, value.get("truncated"));
     compact
 }

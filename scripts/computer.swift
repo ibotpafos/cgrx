@@ -64,14 +64,14 @@ let initial = owner.windows.first { !sharingIndicator($0) }
 
 var selected: (node: AXNode, id: Int, size: CGSize)?
 
-func available() throws -> [(AXNode, Int)] {
+func available(only requested: Int? = nil) throws -> [(AXNode, Int)] {
     guard AXIsProcessTrusted(), let identity,
         ProcessIdentity.stillBound(identity, current: ProcessIdentity.of(pid)),
         target?.isHidden == false
     else { throw Failure("Application unavailable") }
     return owner.windows.compactMap { win in
-        guard win.pid == pid, !sharingIndicator(win), win.attr("AXMinimized") as? Bool != true,
-            let id = try? windowID(win)
+        guard win.pid == pid, win.attr("AXMinimized") as? Bool != true,
+            let id = try? windowID(win), requested == nil || requested == id, !sharingIndicator(win)
         else { return nil }
         return (win, id)
     }
@@ -79,7 +79,7 @@ func available() throws -> [(AXNode, Int)] {
 
 func window(captured: Int? = nil) throws -> AXNode {
     if let selected {
-        guard captured == nil, let match = try available().first(where: { $0.1 == selected.id }),
+        guard captured == nil, let match = try available(only: selected.id).first,
             CFEqual(match.0.element, selected.node.element), match.0.frame?.size == selected.size
         else { throw Failure("Selected window changed or closed") }
         return match.0
@@ -335,22 +335,7 @@ func coordinateAction(_ step: [String], win: AXNode, speed: String) async throws
 }
 
 func controls(_ win: AXNode, secure: ((AXNode) -> Void)? = nil) throws -> [(String, String, AXNode)] {
-    var pending = [win]
-    var found = [(String, String, AXNode)]()
-    var visited = 0
-    while let element = pending.popLast() {
-        visited += 1
-        guard visited <= 512 else { throw Failure("Window exceeds 512 elements") }
-        let role = element.role
-        guard element.pid == pid else { continue }
-        if element.isSecure {
-            secure?(element)
-            continue
-        }
-        if visited > 1, let name = label(element) { found.append((role, name, element)) }
-        pending.append(contentsOf: element.children.reversed())
-    }
-    return found
+    try scanAX(win, secure: secure).map { ($0.role, $0.name, $0.node) }
 }
 
 typealias Control = (String, String, AXNode)
@@ -363,10 +348,14 @@ var serial = 0
 
 func invalidate() {
     cache = nil
+    clearLocalTree()
 }
 
 func observeControls() {
-    guard AXObserverCreate(pid, { _, _, _, _ in invalidate() }, &observer) == .success, let observer else {
+    guard AXObserverCreate(pid, { _, element, notification, _ in
+        cache = nil
+        localTreeChanged(element, notification as String)
+    }, &observer) == .success, let observer else {
         return
     }
     for event in [
@@ -544,6 +533,7 @@ func targetFolder(_ win: AXNode) throws -> URL {
 
 // Audio callbacks and finalization share the main queue.
 final class AppAudio: NSObject, SCStreamOutput {
+    var continuity = AudioContinuity()
     var file: AVAudioFile?
     var failure: String?
     var frames = 0
@@ -561,13 +551,14 @@ final class AppAudio: NSObject, SCStreamOutput {
         guard status == noErr else { failure = "Audio copy failed: \(status)"; return }
         do {
             try file.write(from: buffer)
+            continuity.add(start: sample.presentationTimeStamp.seconds, frames: Int(count))
             frames += Int(count)
         } catch { failure = "Audio write failed" }
     }
 }
 
 @MainActor
-func listen(_ ms: Int) async throws -> String {
+func listen(_ ms: Int, destination: URL? = nil, output: AppAudio = AppAudio()) async throws -> String {
     guard let selected, ScreenCapturer.hasPermission else { throw Failure("Select window and allow screen recording") }
     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     guard let display = content.displays.first,
@@ -582,8 +573,7 @@ func listen(_ ms: Int) async throws -> String {
     config.channelCount = 2
     let filter = SCContentFilter(display: display, including: [source], exceptingWindows: [])
     let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-    let output = AppAudio()
-    let url = URL(fileURLWithPath: folder).appendingPathComponent("current.wav")
+    let url = destination ?? URL(fileURLWithPath: folder).appendingPathComponent("current.wav")
     let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
         AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 24]
     output.file = try AVAudioFile(forWriting: url, settings: settings)
@@ -624,7 +614,7 @@ func run(_ line: String) async throws -> [String: Any] {
     }
     let named = ["chooseSaved": 2, "remember": 4, "forget": 2, "moveSaved": 2, "clickSaved": 2]
     let counts = [
-        "targets": 1, "waitTitle": 2, "listen": 2,
+        "targets": 1, "waitTitle": 2, "listen": 2, "local": 2,
         "text": 2, "waitMs": 2, "move": 3, "rightAt": 3, "drag": 5, "scrollAt": 5, "inspect": 3, "windows": 1,
         "window": 2, "focus": 1, "key": 2, "clickAt": 3, "doubleAt": 3, "list": 1, "refs": 1, "next": 1, "mark": 3,
         "wait": 3, "point": 2, "click": 2, "type": 3, "set": 3, "expect": 3, "scroll": 3,
@@ -645,6 +635,11 @@ func run(_ line: String) async throws -> [String: Any] {
         }
     }
     var reply: [String: Any] = ["done": steps.count]
+    let local = steps.contains { $0[0] == "local" }
+    if local {
+        guard steps[0][0] == "window", steps.dropFirst().allSatisfy({ $0[0] == "local" }),
+              steps.count <= 17, !frame, !delta, args["watch"] == nil else { throw Failure("Invalid local batch") }
+    }
     try checkStop()
     if steps == [["windows"]] {
         guard !frame, !delta, args["watch"] == nil else { throw Failure("List windows without capture") }
@@ -665,14 +660,25 @@ func run(_ line: String) async throws -> [String: Any] {
     else { throw Failure("Select window first") }
     if steps[0][0] == "window" {
         stopCapture(clear: true)
-        invalidate()
+        cache = nil
+        if !local { clearLocalTree() }
         references.removeAll()
+        let previous = selected
         selected = nil
-        guard let id = Int(steps[0][1]), let match = try available().first(where: { $0.1 == id }),
+        guard let id = Int(steps[0][1]) else { throw Failure("Unknown window") }
+        var candidate = try available(only: id).first
+        if candidate == nil, local, let previous, previous.id == id {
+            recordWindowRetry()
+            try await Task.sleep(nanoseconds: 12_000_000)
+            try checkStop()
+            if let retry = try available(only:id).first, CFEqual(retry.0.element,previous.node.element),
+               retry.0.frame?.size == previous.size { candidate = retry }
+        }
+        guard let match = candidate,
             let size = match.0.frame?.size
         else { throw Failure("Unknown window") }
         selected = (match.0, id, size)
-        if let bounds = match.0.frame {
+        if !local, let bounds = match.0.frame {
             pointer.level = NSWindow.Level(rawValue: try surfaces().first { $0.id == id }?.level ?? 0)
             trackPointer(id, in: bounds)
         }
@@ -753,6 +759,11 @@ func run(_ line: String) async throws -> [String: Any] {
         try await checkMask()
         if selected == nil { try await beginCapture() }
         if delta { try await save("before.jpg") }
+    }
+    if local {
+        reply["local"] = try await localBatch(Array(steps.dropFirst()), image: selectedImage)
+        if let active = recentTransport() { reply["logicTransportActive"] = active }
+        return reply
     }
     var referenceImage: CGImage?
     for (index, step) in steps.enumerated() {

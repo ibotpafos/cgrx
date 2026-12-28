@@ -962,7 +962,12 @@ fn file_facts(root: Node<'_>, source: &[u8]) -> RustFileFacts {
     facts
         .module_aliases
         .retain(|(alias, _)| counts.get(alias) == Some(&1));
-    collect_root_calls(root, root, source, &mut facts);
+    collect_root_calls(
+        root,
+        root,
+        root.has_error() || source.contains(&b'#'),
+        &mut facts,
+    );
     facts.blocked_names.sort();
     facts.blocked_names.dedup();
     facts
@@ -1105,12 +1110,17 @@ fn import_bindings(node: Node<'_>, source: &[u8], facts: &mut RustFileFacts) {
     }
 }
 
-fn collect_root_calls(node: Node<'_>, root: Node<'_>, source: &[u8], facts: &mut RustFileFacts) {
+fn collect_root_calls(
+    node: Node<'_>,
+    root: Node<'_>,
+    has_attributes: bool,
+    facts: &mut RustFileFacts,
+) {
     let _depth_guard = crate::pack::DepthGuard::enter();
     if _depth_guard.exceeded() {
         return;
     }
-    if node != root && (node.kind() == "mod_item" || attributed(node)) {
+    if node != root && (node.kind() == "mod_item" || (has_attributes && attributed(node))) {
         return;
     }
     if matches!(node.kind(), "function_item" | "impl_item")
@@ -1126,16 +1136,17 @@ fn collect_root_calls(node: Node<'_>, root: Node<'_>, source: &[u8], facts: &mut
     }
     // Namespace-changing constructs in a function are conservatively excluded
     // for the whole file; built-in expression macros do not supply path proof.
-    if node.parent().is_some_and(|p| p != root)
-        && matches!(node.kind(), "use_declaration" | "extern_crate_declaration")
+    if matches!(node.kind(), "use_declaration" | "extern_crate_declaration")
+        && node.parent().is_some_and(|p| p != root)
     {
         facts.blocked = true;
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_root_calls(child, root, source, facts);
+    if node.named_child_count() != 0 {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            collect_root_calls(child, root, has_attributes, facts);
+        }
     }
-    let _ = source;
 }
 
 fn has_namespace_expansion(node: Node<'_>) -> bool {
@@ -1153,6 +1164,9 @@ fn has_namespace_expansion(node: Node<'_>) -> bool {
             | "trait_item"
     ) {
         return true;
+    }
+    if node.named_child_count() == 0 {
+        return false;
     }
     let mut cursor = node.walk();
     node.named_children(&mut cursor)

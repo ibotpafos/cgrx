@@ -797,7 +797,7 @@ impl super::Runtime {
                 })
             })
             .collect();
-        Ok(json!({
+        let mut result = json!({
             "snapshot":self.stored.snapshot,
             "target":{"node_id":root.node_id,"symbol_ref":self.symbol_reference(root),"symbol":root.qualified_name,"path":root.path,"span":{"start":root.span_start,"end":root.span_end}},
             "depth":depth,
@@ -805,7 +805,24 @@ impl super::Runtime {
             "total":total,
             "truncated":total > limit,
             "coverage_gap_count":coverage_gap_count(&scoped.coverage(&self.stored.coverage))
-        }))
+        });
+        if !rows.iter().any(|row| row["relation"] == "CALLS") && total < limit {
+            let mut hints = Vec::new();
+            let truncated = super::task_context::reference_hints(
+                root,
+                0,
+                &scoped.syntax_documents(&self.stored),
+                &mut hints,
+                (limit - total).min(3),
+            );
+            if !hints.is_empty() {
+                result["reference_hints"] = json!(hints);
+            }
+            if truncated {
+                result["hints_truncated"] = json!(true);
+            }
+        }
+        Ok(result)
     }
 
     pub fn get_code_snippet(

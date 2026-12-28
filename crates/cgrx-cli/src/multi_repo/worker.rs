@@ -18,6 +18,17 @@ const READY: &str = "ready";
 pub(super) const SNAPSHOT: &str = "snapshot";
 const BUSY: &str = "busy";
 const TRIM: &str = "trim";
+pub(super) const PINNED: &str = "pinned\t";
+
+// Registered routers share a process and a single retention budget.
+type Owners = std::collections::BTreeMap<u32, Option<Instant>>;
+pub(super) fn owners() -> std::sync::MutexGuard<'static, Owners> {
+    static OWNERS: std::sync::Mutex<Owners> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 const TRIMMED: &str = "trimmed";
 
 /// Generous bound on one worker reply: first indexing of a huge repository
@@ -58,8 +69,16 @@ impl Worker {
         state: &Path,
         toolset: Toolset,
         profile: ResponseProfile,
+        registered: bool,
     ) -> Result<Self, String> {
-        Self::spawn(Self::command(root, state, toolset, profile))
+        Self::spawn(
+            Self::command(root, state, toolset, profile).map(|mut command| {
+                if registered {
+                    command.arg("registered");
+                }
+                command
+            }),
+        )
     }
 
     pub(super) fn start_snapshot(
@@ -74,6 +93,9 @@ impl Worker {
                 command
             }),
         )
+        .inspect(|worker| {
+            owners().insert(worker.pid(), None);
+        })
     }
 
     fn spawn(command: io::Result<Command>) -> Result<Self, String> {
@@ -109,7 +131,10 @@ impl Worker {
         };
         let ready = worker.read_line().map_err(|error| error.to_string())?;
         match ready.trim_end() {
-            READY => Ok(worker),
+            READY => {
+                owners().insert(worker.pid(), Some(Instant::now()));
+                Ok(worker)
+            }
             BUSY => Err("store_busy: index publication in progress".to_owned()),
             _ => Err("repository worker did not open a graph".to_owned()),
         }
@@ -171,6 +196,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        owners().remove(&self.pid());
         drop(self.input.take());
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -248,7 +274,8 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     {
         return serve_snapshot(Path::new(root), Path::new(state));
     }
-    let [root, state, toolset, profile] = args else {
+    let registered = args.len() == 5 && args[4] == "registered";
+    let [root, state, toolset, profile] = (if registered { &args[..4] } else { args }) else {
         return Err("invalid repository worker arguments".to_owned());
     };
     let root = Path::new(root);
@@ -258,7 +285,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
     cgrx_store::configure_memory_model_worker(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut stdout = io::stdout().lock();
-    let runtime = match open_managed_runtime(root, state) {
+    let mut runtime = match open_managed_runtime(root, state) {
         Ok(runtime) => runtime,
         Err(error) => {
             let reply = if error.starts_with("store_busy:") {
@@ -271,6 +298,9 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
     };
+    if registered {
+        runtime.defer_similarity();
+    }
     let mut server = Server::with_backend(RuntimeMcpBackend::managed(
         runtime,
         root.to_path_buf(),
@@ -302,7 +332,9 @@ pub(crate) fn serve(args: &[String]) -> Result<(), String> {
             stdout.flush().map_err(|e| e.to_string())?;
             continue;
         }
-        let response = server.dispatch_line(&line);
+        server.set_skip_refresh(line.starts_with(PINNED));
+        let response = server.dispatch_line(line.strip_prefix(PINNED).unwrap_or(&line));
+        server.set_skip_refresh(false);
         let released = u8::from(cgrx_store::release_memory_model());
         writeln!(stdout, "{released}\t{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;

@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use cgrx_core::Hash32;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const REQUIRED_SEGMENTS: [&str; 3] = ["nodes.seg", "edges.seg", "terms.fst"];
@@ -26,63 +27,76 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 /// Write bytes to disk, compressing with zstd if above threshold.
 /// A 4-byte magic header identifies compressed segments.
-pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<blake3::Hash> {
     let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    if bytes.len() >= COMPRESS_THRESHOLD {
-        let compressed = zstd::encode_all(bytes, 3).map_err(io::Error::other)?;
-        if compressed.len() < bytes.len() {
+    let reserved = bytes.starts_with(COMPRESSED_MAGIC);
+    if bytes.len() >= COMPRESS_THRESHOLD || reserved {
+        // Standard zstd readers concatenate frames. Check each against its
+        // input in parallel, then commit the frames in their original order.
+        let frames = bytes
+            .par_chunks(2 * 1024 * 1024)
+            .map(|chunk| {
+                let frame = zstd::bulk::compress(chunk, 1)?;
+                if zstd::bulk::decompress(&frame, chunk.len())? != chunk {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "segment encoding mismatch",
+                    ));
+                }
+                Ok(frame.into_boxed_slice())
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if reserved || frames.iter().map(|frame| frame.len()).sum::<usize>() < bytes.len() {
+            let mut digest = blake3::Hasher::new();
             file.write_all(COMPRESSED_MAGIC)?;
-            file.write_all(&compressed)?;
+            digest.update(COMPRESSED_MAGIC);
+            for frame in frames {
+                file.write_all(&frame)?;
+                digest.update(&frame);
+            }
             file.sync_all()?;
-            return Ok(());
+            return Ok(digest.finalize());
         }
     }
     file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Read bytes from disk, decompressing if the file starts with the magic header.
-pub(crate) fn read_decompressed(path: &Path) -> io::Result<Vec<u8>> {
-    read_decompressed_limited(path, u64::MAX)
+    file.sync_all()?;
+    Ok(blake3::hash(bytes))
 }
 
 /// Bounded read: decompression never allocates past `max_len`. A crafted
 /// segment must fail the manifest size check without expanding unboundedly
 /// in memory first (zstd bombs expand ~1000x their on-disk size).
 pub(crate) fn read_decompressed_limited(path: &Path, max_len: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    decode_into(path, max_len, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn decode_into(path: &Path, max_len: u64, out: &mut impl Write) -> io::Result<u64> {
     let mut file = File::open(path)?;
     let mut header = [0u8; 4];
     let header_read = file.read(&mut header)?;
     let limit = max_len.saturating_add(1);
-    let mut bytes = Vec::new();
-    if header_read == 4 && header == *COMPRESSED_MAGIC {
-        zstd::Decoder::new(file)
+    let size = if header_read == 4 && header == *COMPRESSED_MAGIC {
+        let mut reader = zstd::Decoder::new(file)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-            .take(limit)
-            .read_to_end(&mut bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            .take(limit);
+        io::copy(&mut reader, out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     } else {
-        bytes.extend_from_slice(&header[..header_read]);
-        file.take(limit.saturating_sub(header_read as u64))
-            .read_to_end(&mut bytes)?;
-    }
-    if bytes.len() as u64 > max_len {
+        out.write_all(&header[..header_read])?;
+        header_read as u64
+            + io::copy(
+                &mut file.take(limit.saturating_sub(header_read as u64)),
+                out,
+            )?
+    };
+    if size > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "segment exceeds expected size",
         ));
     }
-    Ok(bytes)
-}
-
-/// Inspect a segment file: read it, decompress if needed, and return manifest.
-pub(crate) fn inspect(path: &Path, name: &str) -> io::Result<SegmentManifest> {
-    let bytes = read_decompressed(path)?;
-    Ok(SegmentManifest {
-        name: name.to_owned(),
-        size: bytes.len() as u64,
-        hash: Hash32(*blake3::hash(&bytes).as_bytes()),
-    })
+    Ok(size)
 }
 
 pub(crate) fn read_verified(path: &Path, expected: &SegmentManifest) -> io::Result<Vec<u8>> {
@@ -96,6 +110,19 @@ pub(crate) fn read_verified(path: &Path, expected: &SegmentManifest) -> io::Resu
     Ok(bytes)
 }
 
+/// Validate without allocating another copy of a large uncompressed graph.
+pub(crate) fn verify(path: &Path, expected: &SegmentManifest) -> io::Result<()> {
+    let mut digest = blake3::Hasher::new();
+    let size = decode_into(path, expected.size, &mut digest)?;
+    if size != expected.size || digest.finalize().as_bytes() != &expected.hash.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("segment validation failed: {}", expected.name),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
@@ -104,6 +131,21 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn segments_round_trip_across_frames_and_reserved_prefix() {
+        let path = std::env::temp_dir().join(format!("cgrx-frames-{}", std::process::id()));
+        let mut large = vec![b'x'; 5 * 1024 * 1024];
+        large[3 * 1024 * 1024] = b'y';
+        for bytes in [large, b"CZSTraw".to_vec()] {
+            write_synced(&path, &bytes).unwrap();
+            let result = read_decompressed_limited(&path, bytes.len() as u64);
+            let limited = read_decompressed_limited(&path, bytes.len() as u64 - 1);
+            fs::remove_file(&path).unwrap();
+            assert!(result.unwrap() == bytes);
+            assert_eq!(limited.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     #[test]
     fn zstd_expansion_beyond_manifest_size_is_rejected_without_full_decode() {

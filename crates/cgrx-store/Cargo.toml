@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 blake3.workspace = true
 zstd = "0.14.0"
+rayon = "=1.12.0"
 cgrx-core.workspace = true
 cgrx-languages.workspace = true
 serde.workspace = true

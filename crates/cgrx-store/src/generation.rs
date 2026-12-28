@@ -126,6 +126,8 @@ pub struct GenerationWriter {
     temporary: PathBuf,
     final_path: PathBuf,
     snapshot: RepoSnapshot,
+    segments: Vec<SegmentManifest>,
+    written: Vec<(String, blake3::Hash)>,
     validated: bool,
     crash_injection: Option<CrashInjection>,
     _writer_lock: WriterLock,
@@ -157,6 +159,8 @@ impl GenerationWriter {
             temporary,
             final_path,
             snapshot,
+            segments: Vec::new(),
+            written: Vec::new(),
             validated: false,
             crash_injection: None,
             _writer_lock: writer_lock,
@@ -170,15 +174,42 @@ impl GenerationWriter {
                 format!("unsupported segment name: {name}"),
             ));
         }
-        segment::write_synced(&self.temporary.join(name), bytes)?;
+        let digest = segment::write_synced(&self.temporary.join(name), bytes)?;
+        self.written.push((name.to_owned(), digest));
+        self.segments.push(SegmentManifest {
+            name: name.to_owned(),
+            size: bytes.len() as u64,
+            hash: cgrx_core::Hash32(*blake3::hash(bytes).as_bytes()),
+        });
         self.validated = false;
+        Ok(())
+    }
+
+    // The encoder already checked the decoded data against the input.
+    fn verify_written(&self) -> io::Result<()> {
+        for (name, expected) in &self.written {
+            let mut file = File::open(self.temporary.join(name))?;
+            let mut digest = blake3::Hasher::new();
+            io::copy(&mut file, &mut digest)?;
+            if digest.finalize() != *expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "generation changed after write",
+                ));
+            }
+        }
         Ok(())
     }
 
     pub fn validate(&mut self) -> io::Result<()> {
         let mut segments = Vec::with_capacity(REQUIRED_SEGMENTS.len());
         for name in REQUIRED_SEGMENTS {
-            segments.push(segment::inspect(&self.temporary.join(name), name)?);
+            let entry = self
+                .segments
+                .iter()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing segment"))?;
+            segments.push(entry.clone());
         }
         let manifest = GenerationManifest {
             schema_version: SCHEMA_VERSION,
@@ -187,8 +218,15 @@ impl GenerationWriter {
             segments,
         };
         let bytes = serde_json::to_vec(&manifest).map_err(invalid_data)?;
-        segment::write_synced(&self.temporary.join("manifest.json"), &bytes)?;
-        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation), None)?;
+        let digest = segment::write_synced(&self.temporary.join("manifest.json"), &bytes)?;
+        self.written.push(("manifest.json".to_owned(), digest));
+        self.verify_written()?;
+        if read_manifest(&self.temporary, Some(self.snapshot.graph_generation))? != manifest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest mismatch",
+            ));
+        }
         self.validated = true;
         Ok(())
     }
@@ -227,7 +265,7 @@ impl GenerationWriter {
         self.crash_at(CrashSite::ManifestFsynced, None);
         segment::sync_dir(&self.temporary)?;
         self.crash_at(CrashSite::GenerationTempDirectoryFsynced, None);
-        validate_generation_dir(&self.temporary, Some(self.snapshot.graph_generation), None)?;
+        self.verify_written()?;
         self.crash_at(CrashSite::GenerationValidated, None);
 
         fs::rename(&self.temporary, &self.final_path)?;
@@ -506,11 +544,7 @@ impl GenerationReader {
     }
 }
 
-fn validate_generation_dir(
-    path: &Path,
-    expected_generation: Option<u64>,
-    retain: Option<&str>,
-) -> io::Result<(GenerationManifest, Option<Vec<u8>>)> {
+fn read_manifest(path: &Path, expected_generation: Option<u64>) -> io::Result<GenerationManifest> {
     // The manifest is a few small entries; never read an unbounded one into
     // memory before parsing (a crafted multi-GB manifest is not evidence).
     const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -535,6 +569,15 @@ fn validate_generation_dir(
             "invalid generation manifest",
         ));
     }
+    Ok(manifest)
+}
+
+fn validate_generation_dir(
+    path: &Path,
+    expected_generation: Option<u64>,
+    retain: Option<&str>,
+) -> io::Result<(GenerationManifest, Option<Vec<u8>>)> {
+    let manifest = read_manifest(path, expected_generation)?;
     let mut retained = None;
     for name in REQUIRED_SEGMENTS {
         let entry = manifest
@@ -542,9 +585,10 @@ fn validate_generation_dir(
             .iter()
             .find(|entry| entry.name == name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing segment"))?;
-        let bytes = segment::read_verified(&path.join(name), entry)?;
         if retain == Some(name) {
-            retained = Some(bytes);
+            retained = Some(segment::read_verified(&path.join(name), entry)?);
+        } else {
+            segment::verify(&path.join(name), entry)?;
         }
     }
     Ok((manifest, retained))

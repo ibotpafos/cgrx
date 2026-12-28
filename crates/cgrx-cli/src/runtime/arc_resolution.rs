@@ -4,7 +4,7 @@
 //! function) and related helper functions for Go module resolution,
 //! call target splitting, and qualifier matching.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use cgrx_core::{ByteRange, ConfidenceClass, EdgeEvidence, Hash32, RelationKind, ResolverClass};
@@ -34,7 +34,7 @@ fn typescript_path(path: &str) -> bool {
 fn append_reference_arcs(
     documents: &[StoredDocument],
     path_hashes: &BTreeMap<String, Hash32>,
-    by_name: &BTreeMap<&str, Vec<&StoredDocument>>,
+    by_name: &HashMap<&str, Vec<&StoredDocument>>,
     arcs: &mut Vec<StoredArc>,
 ) {
     // Create References arcs from reference documents to their targets
@@ -86,7 +86,7 @@ fn append_import_arcs(
     documents: &[StoredDocument],
     path_hashes: &BTreeMap<String, Hash32>,
     syntax_by_path: &BTreeMap<&str, Vec<&StoredDocument>>,
-    by_name: &BTreeMap<&str, Vec<&StoredDocument>>,
+    by_name: &HashMap<&str, Vec<&StoredDocument>>,
     arcs: &mut Vec<StoredArc>,
 ) {
     // Create IMPORTS arcs from import documents to their targets
@@ -232,6 +232,7 @@ pub(super) fn rebuild_arcs_with_cargo(
         ts_files,
         ts_resolution_configs,
         &mut Default::default(),
+        false,
     )
 }
 
@@ -245,6 +246,7 @@ pub(super) fn rebuild_with_paths(
     ts_files: &BTreeMap<String, StoredTsFileFacts>,
     ts_resolution_configs: &BTreeMap<String, TsResolutionConfig>,
     paths: &mut super::ts_helpers::ModulePaths,
+    freshly_extracted: bool,
 ) -> Vec<StoredArc> {
     let cargo = crate::cargo_roots::CargoRoots::new(cargo_manifests, rust_files);
     let ts_inventory = super::ts_helpers::ts_current_inventory(ts_files, path_hashes);
@@ -261,7 +263,7 @@ pub(super) fn rebuild_with_paths(
             })
             .portable_for(dependencies)
     };
-    let mut by_name = BTreeMap::<&str, Vec<&StoredDocument>>::new();
+    let mut by_name = HashMap::<&str, Vec<&StoredDocument>>::new();
     let mut syntax_by_path = BTreeMap::<&str, Vec<&StoredDocument>>::new();
     // Only exact-proof files need this auxiliary identity lookup. Do not
     // allocate an additional symbol index for TS-dominant repositories.
@@ -341,27 +343,33 @@ pub(super) fn rebuild_with_paths(
     } else {
         BTreeMap::new()
     };
-    let rust_valid_calls: BTreeSet<_> = documents
-        .iter()
-        .filter(|document| document.provenance == "SYNTAX" && document.path.ends_with(".rs"))
-        .flat_map(|source| {
-            let path = Path::new(&source.path);
-            pack_for_path(path)
-                .and_then(|pack| pack.extract(path, source.search_text.as_bytes()).ok())
-                .into_iter()
-                .flat_map(|extraction| extraction.edges)
-                .filter(|edge| edge.relation == LanguageRelation::Calls)
-                .map(|edge| {
-                    (
-                        source.path.clone(),
-                        edge.span.start.saturating_add(source.body_start),
-                        edge.span.end.saturating_add(source.body_start),
-                        edge.target,
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    // The full-source Rust extractor already rejected shadowed calls. Only
+    // reconstructed graphs can contain older call records needing revalidation.
+    let rust_valid_calls: BTreeSet<_> = (if freshly_extracted {
+        &[][..]
+    } else {
+        documents
+    })
+    .iter()
+    .filter(|document| document.provenance == "SYNTAX" && document.path.ends_with(".rs"))
+    .flat_map(|source| {
+        let path = Path::new(&source.path);
+        pack_for_path(path)
+            .and_then(|pack| pack.extract(path, source.search_text.as_bytes()).ok())
+            .into_iter()
+            .flat_map(|extraction| extraction.edges)
+            .filter(|edge| edge.relation == LanguageRelation::Calls)
+            .map(|edge| {
+                (
+                    source.path.clone(),
+                    edge.span.start.saturating_add(source.body_start),
+                    edge.span.end.saturating_add(source.body_start),
+                    edge.target,
+                )
+            })
+            .collect::<Vec<_>>()
+    })
+    .collect();
     let mut arcs = php_resolution::rebuild(documents, path_hashes);
     if cgrx_languages::EXPERIMENTAL_JAVASCRIPT_ENABLED {
         arcs.extend(super::javascript_resolution::rebuild(
@@ -397,7 +405,8 @@ pub(super) fn rebuild_with_paths(
                 )
             })
             .copied();
-        if call.path.ends_with(".rs")
+        if !freshly_extracted
+            && call.path.ends_with(".rs")
             && !call.semantic_tags.iter().any(|tag| {
                 matches!(
                     tag.as_str(),

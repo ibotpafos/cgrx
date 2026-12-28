@@ -68,7 +68,10 @@ pub(super) fn model_visible_schema() -> Value {
     let mut tools = json!([
         {"name":"prepare_task_context","inputSchema":context_schema},
         {"name":"find_implementation_examples","inputSchema":task_schema},
-        {"name":"review_change","inputSchema":review_schema},
+        {"name":"review_change","inputSchema":{"type":"object","additionalProperties":false,"properties":{
+            "limit":review_schema["properties"]["limit"],
+            "cursor":{"type":"string","maxLength":96,"description":"next_cursor from the same base and snapshot. Pages changed symbols."}
+        }}},
         {"name":"generate_test_plan","inputSchema":review_schema},
         {"name":"prepare_change_plan","inputSchema":task_schema},
         {"name":"prepare_edit_bundle","inputSchema":edit_schema},
@@ -120,7 +123,8 @@ pub(super) fn model_visible_schema() -> Value {
                     | "generate_test_plan"
             )
         ) {
-            tool["inputSchema"]["properties"]["base"] = json!({"type":"string","minLength":1,"maxLength":1024,"description":"Default HEAD."});
+            tool["inputSchema"]["properties"]["base"] =
+                json!({"type":"string","minLength":1,"maxLength":1024,"default":"HEAD"});
         }
         if tool["name"] == "trace_path" {
             tool["inputSchema"]["properties"]["direction"] = json!({"enum":["callers","callees","both","incoming","outgoing"],"description":"incoming=callers; outgoing=callees."});

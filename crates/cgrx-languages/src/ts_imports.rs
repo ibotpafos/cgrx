@@ -423,12 +423,27 @@ pub fn static_modules(path: &str, source: &[u8]) -> Option<BTreeSet<String>> {
     complete.then_some(modules)
 }
 
+/// Extract runtime symbols and import facts from the same syntax tree.
+pub fn extract_with_facts(
+    path: &str,
+    source: &[u8],
+) -> Result<(crate::Extraction, TsFileFacts), crate::ExtractError> {
+    let tree = super::TYPESCRIPT.parse_tree(std::path::Path::new(path), source)?;
+    Ok((
+        super::TYPESCRIPT.extract_tree(&tree, source),
+        TsFileFacts::from_tree(tree.root_node(), source),
+    ))
+}
+
 impl TsFileFacts {
     pub fn parse(path: &str, source: &[u8]) -> Self {
         let Some(tree) = parse_tree(path, source) else {
             return Self::default();
         };
-        let root = tree.root_node();
+        Self::from_tree(tree.root_node(), source)
+    }
+
+    fn from_tree(root: Node<'_>, source: &[u8]) -> Self {
         let mut facts = Self {
             valid: !root.has_error(),
             declaration_facts: Some(super::ts_declarations::DeclarationFacts::from_tree(

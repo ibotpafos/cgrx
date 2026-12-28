@@ -78,6 +78,15 @@ where
 pub struct MemorySnapshotReader(Runtime);
 
 impl MemorySnapshotReader {
+    /// Generation zero pins a revision only, including a verified unborn HEAD.
+    pub fn checkpoint(root: &Path) -> Result<RepoSnapshot, RuntimeError> {
+        Ok(RepoSnapshot {
+            repo_revision: super::git_helpers::managed_base_revision(root)?,
+            working_tree_digest: cgrx_core::Hash32([0; 32]),
+            graph_generation: 0,
+        })
+    }
+
     pub fn open(state: &Path) -> Result<Self, RuntimeError> {
         let mut stored = Runtime::read_verified_index(state, true)?;
         stored.arcs.clear();

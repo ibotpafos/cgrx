@@ -117,6 +117,22 @@ pub trait ToolBackend: Send + Sync {
             "risk scan requires a managed repository backend",
         ))
     }
+    fn scan_risks_page(
+        &mut self,
+        mode: &str,
+        limit: usize,
+        runs: Option<Value>,
+        base: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, BackendError> {
+        if cursor.is_some() {
+            return Err(BackendError::new(
+                "cgrx.invalid_arguments",
+                "backend does not support review cursors",
+            ));
+        }
+        self.scan_risks(mode, limit, runs, base)
+    }
     fn snapshot(&self) -> &RepoSnapshot;
     fn orient(&mut self, query: QueryRequest) -> Result<Value, BackendError>;
     fn prepare_fix(
@@ -821,6 +837,15 @@ impl Server {
                     ));
                 }
                 let review = call.name == "review_change";
+                let cursor = if review {
+                    arguments
+                        .as_object_mut()
+                        .and_then(|o| o.remove("cursor"))
+                        .map(from_value::<String>)
+                        .transpose()?
+                } else {
+                    None
+                };
                 let tests = call.name == "generate_test_plan";
                 let impact = review || tests || call.name == "analyze_change_impact";
                 if impact && (arguments.get("runs").is_some() || arguments.get("mode").is_some()) {
@@ -875,7 +900,7 @@ impl Server {
                 if validate {
                     backend.validate_change(args.base.as_deref(), run, incremental)
                 } else {
-                    backend.scan_risks(
+                    backend.scan_risks_page(
                         if tests {
                             "test_plan"
                         } else if review {
@@ -888,6 +913,7 @@ impl Server {
                         limit,
                         args.runs,
                         args.base.as_deref(),
+                        cursor.as_deref(),
                     )
                 }
                 .map_err(backend_error)?

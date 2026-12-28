@@ -14,7 +14,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 mod core;
 
 fn private(path: &Path) -> io::Result<()> {
@@ -38,6 +38,31 @@ fn private(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn doctor(path: &str) -> Result<(), String> {
+    let inspect = || -> io::Result<Value> {
+        use std::io::{BufRead, Read};
+        private(Path::new(path))?;
+        let mut stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        writeln!(
+            stream,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"cgrx/core","params":{}})
+        )?;
+        let mut line = String::new();
+        BufReader::new(stream)
+            .take(4 * 1024 * 1024)
+            .read_line(&mut line)?;
+        let mut reply: Value = serde_json::from_str(&line)?;
+        if !reply["result"]["projects"].is_array() {
+            return Err(io::Error::other("daemon diagnostics unavailable"));
+        }
+        Ok(reply["result"].take())
+    };
+    println!("{}", inspect().map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 pub(in crate::multi_repo) fn client(path: &Path) -> io::Result<()> {
     private(path)?;
     let mut socket = UnixStream::connect(path)?;
@@ -54,20 +79,25 @@ pub(crate) fn connect(path: &str) -> Result<(), String> {
     client(Path::new(path)).map_err(|e| e.to_string())
 }
 
+type OpenInterval = Option<(Instant, Instant)>;
+type Reply = (String, OpenInterval);
+
 struct Request {
     client: u64,
     line: String,
     skip_refresh: bool,
-    reply: mpsc::SyncSender<String>,
+    reply: mpsc::SyncSender<Reply>,
 }
 
 enum Event {
     Frame(Request),
+    Brief(Request, mpsc::SyncSender<()>),
     Wake,
     Stopped,
 }
 
 struct Routes {
+    memory: Vec<mpsc::SyncSender<Event>>,
     projects: Vec<(Option<PathBuf>, mpsc::SyncSender<Event>)>,
     handshake: std::sync::Mutex<Router>,
     mode: McpMode,
@@ -87,7 +117,7 @@ impl Routes {
                     reply,
                 }))
                 .ok()?;
-            rx.recv().ok()
+            rx.recv().ok().map(|(line, _)| line)
         };
         let Ok(request) = serde_json::from_str::<cgrx_mcp::JsonRpcRequest>(&line) else {
             return ask(0, line);
@@ -113,23 +143,69 @@ impl Routes {
         ) {
             return Some(self.handshake.lock().ok()?.dispatch(&line));
         }
-        if self.projects.len() == 1 {
-            return ask(0, line);
+        if request.method == "tools/call"
+            && (super::checkpoint(&request.params)
+                || (request.params["name"] == "status"
+                    && request.params["arguments"]["brief"] == true))
+        {
+            return self
+                .enqueue(client, serde_json::from_str(&line).ok()?, false)?
+                .recv()
+                .ok()
+                .map(|(line, _)| line);
         }
         if request.method == "cgrx/core" && request.jsonrpc == "2.0" && request.id.is_some() {
-            let mut merged =
-                serde_json::from_str::<serde_json::Value>(&ask(0, line.clone())?).ok()?;
-            for index in 1..self.projects.len() {
-                let mut part =
-                    serde_json::from_str::<serde_json::Value>(&ask(index, line.clone())?).ok()?;
-                let result = &mut merged["result"];
-                result["projects"]
-                    .as_array_mut()?
-                    .append(part["result"]["projects"].as_array_mut()?);
+            let deadline = Instant::now() + Duration::from_millis(150);
+            let mut pending = Vec::new();
+            let mut busy = Vec::new();
+            for (root, tx) in &self.projects {
+                let (reply, rx) = mpsc::sync_channel(1);
+                let event = Event::Frame(Request {
+                    client,
+                    line: line.clone(),
+                    skip_refresh: false,
+                    reply,
+                });
+                match tx.try_send(event) {
+                    Ok(()) => pending.push((root, rx)),
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        busy.push(json!({"root":root,"queue":"full"}))
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return None,
+                }
+            }
+            let mut result =
+                json!({"projects":[],"workers":[],"reclaimed":0,"pid":std::process::id()});
+            for (root, rx) in pending {
+                let (line, _) =
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(reply) => reply,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            busy.push(json!({"root":root,"queue":"waiting"}));
+                            continue;
+                        }
+                    };
+                let mut part = serde_json::from_str::<Value>(&line).ok()?;
+                for key in ["workers", "projects"] {
+                    result[key]
+                        .as_array_mut()?
+                        .append(part["result"][key].as_array_mut()?);
+                }
+                for key in ["budget_bytes", "footprint_bytes"] {
+                    result[key] = part["result"][key].take();
+                }
                 result["reclaimed"] =
                     json!(result["reclaimed"].as_u64()? + part["result"]["reclaimed"].as_u64()?);
             }
-            return Some(merged.to_string());
+            if !busy.is_empty() {
+                result["partial"] = json!(true);
+                result["busy"] = json!(busy);
+            }
+            return Some(json!({"jsonrpc":"2.0","id":request.id,"result":result}).to_string());
+        }
+        if self.projects.len() == 1 {
+            return ask(0, line);
         }
         let index = request
             .params
@@ -147,44 +223,122 @@ impl Routes {
         ask(index, line)
     }
 
-    fn call_classic(&self, client: u64, line: String, skip_refresh: bool) -> Option<String> {
-        let ask = |index: usize, line: String| {
-            let (reply, rx) = mpsc::sync_channel(1);
-            self.projects[index]
-                .1
-                .send(Event::Frame(Request {
-                    client,
-                    line,
-                    skip_refresh,
-                    reply,
-                }))
-                .ok()?;
-            rx.recv().ok()
+    fn enqueue(
+        &self,
+        client: u64,
+        frame: Value,
+        skip_refresh: bool,
+    ) -> Option<mpsc::Receiver<Reply>> {
+        let index = if self.projects.len() == 1 {
+            0
+        } else {
+            frame
+                .pointer("/params/arguments/repo")
+                .and_then(Value::as_str)
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| {
+                    self.projects
+                        .iter()
+                        .position(|(root, _)| root.as_ref() == Some(&p))
+                })
+                .unwrap_or(0)
         };
-        if self.projects.len() == 1 {
-            return ask(0, line);
+        let (reply, rx) = mpsc::sync_channel(1);
+        let sender = if super::checkpoint(&frame["params"]) {
+            &self.memory[index]
+        } else {
+            &self.projects[index].1
+        };
+        let request = Request {
+            client,
+            line: frame.to_string(),
+            skip_refresh,
+            reply,
+        };
+        if frame["params"]["name"] == "status"
+            && frame["params"]["arguments"]["brief"] == true
+            && frame["jsonrpc"] == "2.0"
+            && frame.get("id").is_some()
+        {
+            // A rendezvous prevents timed-out probes from starting a late refresh.
+            let (start, accepted) = mpsc::sync_channel(0);
+            let queue = match sender.try_send(Event::Brief(request, start)) {
+                Err(mpsc::TrySendError::Disconnected(_)) => return None,
+                Err(mpsc::TrySendError::Full(_)) => "full",
+                Ok(()) => match accepted.recv_timeout(Duration::from_millis(150)) {
+                    Ok(()) => return Some(rx),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => "waiting",
+                },
+            };
+            let mut error = cgrx_mcp::JsonRpcError::typed(
+                -32020,
+                "cgrx.resource_busy",
+                "project owner busy; retry brief status after indexing",
+            );
+            let data = error.data.as_mut()?;
+            data["request_started"] = json!(false);
+            data["queue"] = json!(queue);
+            let response = JsonRpcResponse::error(frame["id"].clone(), error);
+            let (reply, rx) = mpsc::sync_channel(1);
+            reply
+                .send((serde_json::to_string(&response).ok()?, None))
+                .ok()?;
+            return Some(rx);
         }
-        let index = serde_json::from_str::<cgrx_mcp::JsonRpcRequest>(&line)
-            .ok()
-            .and_then(|req| {
-                req.params
-                    .pointer("/arguments/repo")
-                    .and_then(|r| r.as_str())
-                    .map(Path::new)
-                    .filter(|p| p.is_absolute())
-                    .and_then(|p| p.canonicalize().ok())
-                    .and_then(|p| {
-                        self.projects
-                            .iter()
-                            .position(|(root, _)| root.as_ref() == Some(&p))
-                    })
-            })
-            .unwrap_or(0);
-        ask(index, line)
+        sender.send(Event::Frame(request)).ok()?;
+        Some(rx)
     }
 }
 
+#[test]
+fn busy_owner_bounds_diagnostics_and_brief_status_but_accepts_checkpoints() {
+    let template = configured(&[], true).unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (memory, checkpoints) = mpsc::sync_channel(1);
+    let routes = Routes {
+        memory: vec![memory],
+        projects: vec![(None, tx)],
+        mode: template.mode,
+        dispatcher_config: template.dispatcher_config(),
+        underlying_tools: template.classic_tools_schema(),
+        handshake: std::sync::Mutex::new(template),
+    };
+    let start = Instant::now();
+    let call = |method: &str, params: Value| {
+        let frame = json!({"jsonrpc":"2.0","id":9,"method":method,"params":params});
+        serde_json::from_str::<Value>(&routes.call(1, frame.to_string()).unwrap()).unwrap()
+    };
+    let report = call("cgrx/core", json!({}));
+    assert_eq!(report["result"]["busy"][0]["queue"], "waiting");
+    let status = call(
+        "tools/call",
+        json!({"name":"status","arguments":{"brief":true}}),
+    );
+    assert_eq!(status["error"]["data"]["code"], "cgrx.resource_busy");
+    assert_eq!(status["error"]["data"]["request_started"], false);
+    assert_eq!(status["error"]["data"]["queue"], "full");
+    assert!(matches!(rx.try_recv(), Ok(Event::Frame(_))));
+    let status = call(
+        "tools/call",
+        json!({"name":"status","arguments":{"brief":true}}),
+    );
+    assert_eq!(status["error"]["data"]["queue"], "waiting");
+    let Event::Brief(_, start_signal) = rx.try_recv().unwrap() else {
+        panic!("expected a queued brief status");
+    };
+    assert!(start_signal.send(()).is_err());
+    let frame = json!({"params":{"name":"memory_recall","arguments":{
+        "task_id":"task","memory_kind":"working","include_code":false}}});
+    let _reply = routes.enqueue(1, frame, false).unwrap();
+    assert!(matches!(checkpoints.try_recv(), Ok(Event::Frame(_))));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
 struct DaemonClientDispatcher<'a> {
+    last_open: std::rc::Rc<std::cell::Cell<OpenInterval>>,
     client: u64,
     routes: &'a Routes,
     next_id: u64,
@@ -195,6 +349,9 @@ struct DaemonClientDispatcher<'a> {
 }
 
 impl ToolDispatcher for DaemonClientDispatcher<'_> {
+    fn last_index_open(&self) -> OpenInterval {
+        self.last_open.get()
+    }
     fn config(&self) -> &DispatcherConfig {
         &self.routes.dispatcher_config
     }
@@ -215,28 +372,54 @@ impl ToolDispatcher for DaemonClientDispatcher<'_> {
         }
         #[cfg(target_os = "macos")]
         if name == "computer" {
-            return crate::computer::dispatch(
+            let mut outcome = crate::computer::dispatch(
                 self.computer,
                 &self.routes.dispatcher_config,
                 arguments,
-            );
+            )?;
+            if let Some(data) = outcome.data.as_object_mut()
+                && let Some(Value::Bool(active)) = data.remove("logicTransportActive")
+            {
+                core::transport(active);
+            }
+            return Ok(outcome);
         }
+        self.submit(name, &arguments, skip_refresh)()
+    }
+
+    fn queue_read(
+        &mut self,
+        name: &str,
+        args: &Value,
+        skip_refresh: bool,
+    ) -> Option<cgrx_code_mode::PendingRead> {
+        (self.routes.projects.len() > 1).then(|| self.submit(name, args, skip_refresh))
+    }
+}
+
+impl DaemonClientDispatcher<'_> {
+    fn submit(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        skip_refresh: bool,
+    ) -> cgrx_code_mode::PendingRead {
         self.next_id += 1;
         let frame = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_id,
-            "method": "tools/call",
+            "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
             "params": { "name": name, "arguments": arguments }
         });
-        let reply = self
-            .routes
-            .call_classic(self.client, frame.to_string(), skip_refresh)
-            .ok_or_else(|| ToolError {
+        let rx = self.routes.enqueue(self.client, frame, skip_refresh);
+        let last_open = self.last_open.clone();
+        Box::new(move || {
+            let (reply, open) = rx.and_then(|rx| rx.recv().ok()).ok_or_else(|| ToolError {
                 code: "cgrx.daemon_disconnected".to_owned(),
                 message: "daemon project owner stopped responding".to_owned(),
                 data: None,
             })?;
-        code_mode_bridge::parse_classic_tool_response(&reply)
+            last_open.set(open);
+            code_mode_bridge::parse_classic_tool_response(&reply)
+        })
     }
 }
 
@@ -276,6 +459,7 @@ fn handle(mut stream: UnixStream, client: u64, routes: Arc<Routes>) -> io::Resul
             Ok(line) => {
                 if let Some(code_session) = session.as_mut() {
                     let mut dispatcher = DaemonClientDispatcher {
+                        last_open: Default::default(),
                         client,
                         routes: &routes,
                         next_id: 0,
@@ -331,10 +515,23 @@ fn bind(path: &Path) -> io::Result<(UnixListener, File)> {
 }
 
 pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
+    // macOS reads the allocator policy before main. Like the isolated worker,
+    // give back temporary graph pages instead of retaining them between calls.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("MallocSpaceEfficient").is_none() {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        return Err(std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("MallocSpaceEfficient", "1")
+            .exec()
+            .to_string());
+    }
     let (registry, options) = core::arguments(args)?;
     let template = configured(&options, true)?;
     let roots = core::Core::roots(registry, &template)?;
     let mut projects = Vec::new();
+    let mut memory = Vec::new();
     let mut owners = Vec::new();
     for i in 0..roots.len().max(1) {
         let root = roots.get(i).cloned();
@@ -345,11 +542,18 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
         };
         let mut router = Router::new(capacity, template.response_profile, template.toolset);
         router.limits = template.limits;
-        router.registered = root.is_some();
+        router.registered = root.clone();
         let (tx, rx) = mpsc::sync_channel(8);
         let core = core::Core::new(root.clone(), tx.clone())?;
         projects.push((root, tx));
         owners.push((router, core, rx));
+        // A slow graph refresh must not block an unrelated checkpoint.
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut lane = Router::new(1, template.response_profile, template.toolset);
+        lane.limits = template.limits;
+        lane.checkpoints_only = true;
+        owners.push((lane, core::Core::new(None, tx.clone())?, rx));
+        memory.push(tx);
     }
     let mode = template.mode;
     let dispatcher_config = template.dispatcher_config();
@@ -368,6 +572,7 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     }
     let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
     let routes = Arc::new(Routes {
+        memory,
         projects,
         handshake: std::sync::Mutex::new(template),
         mode,
@@ -411,26 +616,43 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
 fn run(mut router: Router, mut core: core::Core, rx: mpsc::Receiver<Event>) -> Result<(), String> {
     loop {
         router.reap_idle();
-        let wait = idle_wait(&router).into_iter().chain(core.wait()).min();
+        let tick = (router.registered.is_some()
+            && (!router.entries.is_empty()
+                || router.recall_reader.is_some()
+                || core.recoverable(&router)))
+        .then_some(Duration::from_secs(5));
+        let wait = idle_wait(&router)
+            .into_iter()
+            .chain(core.wait())
+            .chain(tick)
+            .min();
         let event = match wait {
             Some(wait) => rx.recv_timeout(wait),
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         match event {
             Ok(Event::Wake) => continue,
-            Ok(Event::Frame(request)) => {
+            Ok(event @ (Event::Frame(_) | Event::Brief(_, _))) => {
+                let request = match event {
+                    Event::Frame(request) => request,
+                    Event::Brief(request, start) if start.send(()).is_ok() => request,
+                    _ => continue,
+                };
                 router.client = request.client;
                 let response = core.inspect(&request.line, &router).unwrap_or_else(|| {
                     router.dispatch_with_pin(&request.line, request.skip_refresh)
                 });
                 router.complete_response();
-                let _ = request.reply.send(response);
+                let _ = request.reply.send((response, router.last_index_open));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if idle_wait(&router).is_some_and(|t| t.is_zero()) {
                     maintain(&mut router);
-                } else {
+                } else if core.wait().is_some_and(|delay| delay.is_zero()) {
                     core.run_one(&mut router);
+                } else {
+                    router.reclaim_over_budget();
+                    core.rewarm(&mut router);
                 }
             }
             Ok(Event::Stopped) | Err(mpsc::RecvTimeoutError::Disconnected) => {

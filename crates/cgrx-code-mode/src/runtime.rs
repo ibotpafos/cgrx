@@ -14,6 +14,7 @@ const HEAP_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const STACK_LIMIT_BYTES: usize = 512 * 1024;
 const CPU_LIMIT_MS: u64 = 500;
 const WALL_LIMIT: Duration = Duration::from_secs(45);
+const MAX_INDEX_WAIT: Duration = Duration::from_secs(120);
 const MAX_CALLS_PER_TURN: usize = 24;
 const MAX_STEPS_PER_TURN: usize = 64;
 const MAX_INTERMEDIATE_BYTES: usize = 4 * 1024 * 1024;
@@ -21,12 +22,60 @@ const MAX_RESULT_CHARS: usize = 512 * 1024;
 const MAX_CONSOLE_LOGS: usize = 32;
 const MAX_CONSOLE_BYTES: usize = 16 * 1024;
 
+struct TurnDeadline {
+    deadline: Instant,
+    hard_limit: Instant,
+}
+
+impl TurnDeadline {
+    fn new(start: Instant) -> Self {
+        let deadline = start + WALL_LIMIT;
+        Self {
+            deadline,
+            hard_limit: deadline + MAX_INDEX_WAIT,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now > self.deadline
+    }
+
+    fn account_open(&mut self, wait: Instant, now: Instant, open: Option<(Instant, Instant)>) {
+        if let Some((start, end)) = open {
+            // Receive windows are disjoint even when queued indexes open in parallel.
+            let blocked = end.min(now).saturating_duration_since(start.max(wait));
+            self.deadline = (self.deadline + blocked).min(self.hard_limit);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_open_extends_only_the_blocked_interval_and_has_a_turn_cap() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let mut budget = TurnDeadline::new(start);
+    budget.account_open(at(0), at(46), None);
+    assert!(budget.expired(at(46)));
+    budget.account_open(at(0), at(72), Some((at(2), at(70))));
+    assert!(!budget.expired(at(72)));
+    assert!(budget.expired(at(114)));
+    // Two queued reads opened concurrently. Only the second wait's tail counts.
+    budget.account_open(at(72), at(85), Some((at(1), at(80))));
+    assert!(!budget.expired(at(120)));
+    assert!(budget.expired(at(122)));
+    budget.account_open(at(85), at(90), Some((at(10), at(70))));
+    assert!(budget.expired(at(122)));
+    budget.account_open(at(90), at(200), Some((at(90), at(200))));
+    assert!(budget.expired(at(166)));
+}
+
 #[derive(Debug)]
 pub struct TurnOutcome {
     pub result: Value,
     pub logs: Vec<String>,
     pub calls: usize,
-    pub partial: bool,
+    pub reasons: BTreeSet<&'static str>,
     pub vars: Vec<String>,
     pub errors: Vec<Value>,
 }
@@ -143,6 +192,9 @@ impl ReplRuntime {
             .collect();
         let describe_json = serde_json::to_string(&describe_map).unwrap();
 
+        let logic = include_str!("logic.js");
+        let desktop = include_str!("desktop.js");
+        let workflows = include_str!("workflows.js");
         let bootstrap = format!(
             r#"(function() {{
   "use strict";
@@ -243,14 +295,10 @@ impl ReplRuntime {
     }}
     obj.memory = makeMemoryProxy(repoOverride);
     obj.sharedMemory = makeMemoryProxy("@shared");
+    {workflows}
     if (obj.computer && METHODS.length > 1) {{
-      obj.desktop = Object.freeze({{ app(target) {{
-        const address = typeof target === "string" ? {{app: target}} : {{pid: target}};
-        return Object.freeze({{
-          run: (steps, options = {{}}) => obj.computer({{...options, ...address, steps}}),
-          close: () => obj.computer({{...address, steps: [["close"]]}})
-        }});
-      }} }});
+      {desktop}
+      {logic}
     }}
     obj.at = (repo) => {{
       if (typeof repo !== "string" || !repo.length) {{
@@ -364,6 +412,18 @@ impl ReplRuntime {
         );
 
         self.ctx.with(|ctx| {
+            let count = rquickjs::Function::new(ctx.clone(), |text: String| {
+                if text.len() > 262144 {
+                    return None;
+                }
+                cgrx_capsule::Tokenizer::o200k_base()
+                    .ok()
+                    .map(|t| t.count(&text))
+            })
+            .map_err(|e| e.to_string())?;
+            ctx.globals()
+                .set("__cgrx_count", count)
+                .map_err(|e| e.to_string())?;
             ctx.eval::<(), _>(bootstrap.as_str()).map_err(|e| {
                 let detail = format_js_exception(&ctx, e);
                 format!("code-mode bootstrap failed: {detail}")
@@ -383,10 +443,10 @@ impl ReplRuntime {
         let input_json = serde_json::to_string(input).map_err(|e| e.to_string())?;
 
         self.guard.reset_turn();
-        let wall_start = Instant::now();
+        let mut budget = TurnDeadline::new(Instant::now());
         let mut total_calls = 0usize;
         let mut total_intermediate_bytes = 0usize;
-        let mut partial = false;
+        let mut reasons = BTreeSet::new();
         let mut recorded_errors: Vec<Value> = Vec::new();
         // Track repos already refreshed during this atomic execute turn so
         // Promise.all / multi-step scripts avoid redundant git status spawns.
@@ -413,7 +473,7 @@ impl ReplRuntime {
 
         let mut pending_replies: Vec<Value> = Vec::new();
         for _step in 0..MAX_STEPS_PER_TURN {
-            if wall_start.elapsed() > WALL_LIMIT {
+            if budget.expired(Instant::now()) {
                 return Err("timed_out".to_owned());
             }
 
@@ -493,7 +553,7 @@ impl ReplRuntime {
                     result,
                     logs,
                     calls: total_calls,
-                    partial,
+                    reasons,
                     vars: self.vars(),
                     errors: recorded_errors,
                 });
@@ -517,30 +577,34 @@ impl ReplRuntime {
                 ));
             }
 
+            let mut calls = Vec::with_capacity(requests.len());
             for req in requests {
-                if wall_start.elapsed() > WALL_LIMIT {
+                if budget.expired(Instant::now()) {
                     return Err("timed_out".to_owned());
                 }
                 let req_id = req["id"].as_u64().unwrap_or(0);
                 let method = req["method"].as_str().unwrap_or("");
                 let repo_override = req["repoOverride"].as_str();
+                total_calls += 1;
                 let mut args_map = match req["args"].as_object() {
                     Some(map) => map.clone(),
                     None => {
+                        let error = json!({"code": "cgrx.invalid_arguments", "message": "arguments must be an object"});
+                        reasons.insert("tool_error");
+                        recorded_errors.push(error.clone());
                         pending_replies.push(json!({
                             "id": req_id,
                             "ok": false,
-                            "error": { "code": "cgrx.invalid_arguments", "message": "arguments must be an object" }
+                            "error": error
                         }));
                         continue;
                     }
                 };
 
-                total_calls += 1;
                 let spec = match catalog.validate_call(method, &args_map) {
                     Ok(spec) => spec,
                     Err(reason) => {
-                        partial = true;
+                        reasons.insert("tool_error");
                         let err_obj = json!({ "code": "cgrx.denied", "message": reason });
                         recorded_errors.push(err_obj.clone());
                         pending_replies
@@ -556,7 +620,7 @@ impl ReplRuntime {
                     if let Some(repo) = default_repo {
                         args_map.insert("repo".to_owned(), Value::String(repo.to_owned()));
                     } else {
-                        partial = true;
+                        reasons.insert("tool_error");
                         let err_obj = json!({
                             "code": "cgrx.missing_repo",
                             "message": "pass repo to execute or call cgrx.at('/abs/repo')"
@@ -575,13 +639,53 @@ impl ReplRuntime {
                     .to_owned();
                 let may_mutate_files = spec.conditional_effect
                     && args_map.get("run").and_then(Value::as_bool) == Some(true);
-                let skip_refresh = !may_mutate_files && refreshed_repos.contains(&repo_key);
-
-                match dispatcher.call_underlying_tool(
-                    &spec.name,
+                calls.push((
+                    req_id,
+                    spec,
                     Value::Object(args_map),
-                    skip_refresh,
-                ) {
+                    repo_key,
+                    may_mutate_files,
+                    None,
+                ));
+            }
+
+            // Only independent graph reads may be in flight together. Keep refresh pins,
+            // writes and conditional effects ordered for every other group.
+            let mut repos = BTreeSet::new();
+            if calls.len() > 1
+                && calls.iter().all(|(_, spec, _, repo, _, _)| {
+                    !spec.effect
+                        && !spec.conditional_effect
+                        && repos.insert(repo.clone())
+                        && matches!(
+                            spec.name.as_str(),
+                            "status"
+                                | "search_graph"
+                                | "get_outline"
+                                | "find_usages"
+                                | "trace_path"
+                                | "get_code_snippet"
+                        )
+                })
+            {
+                for (_, spec, args, repo, _, pending) in &mut calls {
+                    *pending =
+                        dispatcher.queue_read(&spec.name, args, refreshed_repos.contains(repo));
+                }
+            }
+
+            for (req_id, spec, args, repo_key, may_mutate_files, pending) in calls {
+                let wait = Instant::now();
+                if budget.expired(wait) {
+                    return Err("timed_out".to_owned());
+                }
+                let skip_refresh = !may_mutate_files && refreshed_repos.contains(&repo_key);
+                let result = match pending {
+                    Some(receive) => receive(),
+                    None => dispatcher.call_underlying_tool(&spec.name, args, skip_refresh),
+                };
+                budget.account_open(wait, Instant::now(), dispatcher.last_index_open());
+                match result {
                     Ok(outcome) => {
                         if may_mutate_files {
                             refreshed_repos.remove(&repo_key);
@@ -597,9 +701,7 @@ impl ReplRuntime {
                                 "intermediate_limit: aggregate tool payloads exceeded {MAX_INTERMEDIATE_BYTES} bytes"
                             ));
                         }
-                        if outcome.partial || detect_partial(&outcome.data) {
-                            partial = true;
-                        }
+                        collect_reasons(&outcome.data, outcome.partial, &mut reasons);
                         pending_replies.push(json!({
                             "id": req_id,
                             "ok": true,
@@ -611,7 +713,7 @@ impl ReplRuntime {
                         message,
                         data,
                     }) => {
-                        partial = true;
+                        reasons.insert("tool_error");
                         let mut err_obj = json!({ "code": code, "message": message });
                         if let Some(d) = data {
                             err_obj["data"] = d;
@@ -665,17 +767,22 @@ fn format_js_exception(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String 
     err.to_string()
 }
 
-fn detect_partial(data: &Value) -> bool {
-    data.get("partial").and_then(Value::as_bool) == Some(true)
-        || data.get("truncated").and_then(Value::as_bool) == Some(true)
-        || data.get("more").and_then(Value::as_bool) == Some(true)
-        || data.pointer("/page/has_more").and_then(Value::as_bool) == Some(true)
-        || data
-            .get("errors")
-            .and_then(Value::as_array)
-            .is_some_and(|e| !e.is_empty())
-        || matches!(
-            data.get("status").and_then(Value::as_str),
-            Some("inconclusive" | "partial")
-        )
+fn collect_reasons(data: &Value, partial: bool, reasons: &mut BTreeSet<&'static str>) {
+    if data.pointer("/page/has_more") == Some(&Value::Bool(true)) {
+        reasons.insert("pagination");
+    } else if data["truncated"] == true || data["more"] == true || data["hints_truncated"] == true {
+        reasons.insert("truncation");
+    }
+    if data["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        reasons.insert("tool_error");
+    }
+    if partial
+        || data["partial"] == true
+        || matches!(data["status"].as_str(), Some("inconclusive" | "partial"))
+    {
+        reasons.insert("incomplete");
+    }
 }

@@ -2906,6 +2906,7 @@ fn dense_multifile_call_graph_builds_under_seven_hundred_milliseconds() {
     let started = Instant::now();
     let report = Runtime::index(repository.path(), state.path()).expect("index dense graph");
     let elapsed = started.elapsed();
+    println!("dense_graph_index_ns={}", elapsed.as_nanos());
 
     assert_eq!(report.indexed_files, 500);
     assert!(

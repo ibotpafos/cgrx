@@ -39,6 +39,92 @@ fn literal_tests(root: &Path, path: &str) -> Vec<String> {
 }
 
 impl Runtime {
+    // Keep file-level Git evidence distinct from graph coverage. Untracked
+    // directories, binary blobs and parse failures cannot prove symbol changes.
+    fn review_file_coverage(
+        &self,
+        root: &Path,
+        report: &mut Value,
+        limit: usize,
+    ) -> Result<(), RuntimeError> {
+        let changed: BTreeSet<_> = report["changed_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut fallback: BTreeSet<_> = report["unindexed_changed_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|p| !p.ends_with('/'))
+            .collect();
+        fallback.extend(
+            changed
+                .iter()
+                .copied()
+                .filter(|p| super::super::file_only_path(Path::new(p))),
+        );
+        for path in &self.stored.coverage.excluded_paths {
+            if changed.contains(path.as_str()) {
+                fallback.insert(path);
+            }
+        }
+        let mut errors = Vec::new();
+        for r in &self.stored.coverage.parser_error_ranges {
+            if changed.contains(r.path.as_str()) {
+                fallback.insert(&r.path);
+                if errors.len() <= limit {
+                    errors.push(json!({"path":r.path,"start":r.start,"end":r.end}));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        let base = report["base_revision"].as_str().unwrap();
+        if !fallback.is_empty() && base != super::super::git_helpers::UNBORN_REVISION {
+            let stats = git_bytes(
+                root,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--numstat",
+                    "-z",
+                    base,
+                    "--",
+                ],
+            )?;
+            for record in stats.split(|b| *b == 0) {
+                let Ok(row) = std::str::from_utf8(record) else {
+                    continue;
+                };
+                let mut fields = row.splitn(3, '\t');
+                let (Some(added), Some(deleted), Some(path)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if fallback.contains(path) {
+                    files.push(json!({"path":path,"basis":"git_numstat","added":added.parse::<u64>().ok(),"deleted":deleted.parse::<u64>().ok()}));
+                    if files.len() > limit {
+                        break;
+                    }
+                }
+            }
+        }
+        if files.len() > limit || errors.len() > limit {
+            report["truncated"] = json!(true);
+            report["partial"] = json!(true);
+            files.truncate(limit);
+            errors.truncate(limit);
+        }
+        report["file_changes"] = json!(files);
+        report["parser_error_ranges"] = json!(errors);
+        Ok(())
+    }
+
     pub fn review_change(
         &self,
         baseline: &RiskBaseline,
@@ -55,6 +141,7 @@ impl Runtime {
         limit: usize,
         mut report: Value,
     ) -> Result<Value, RuntimeError> {
+        self.review_file_coverage(root, &mut report, limit)?;
         let stored = &*self.stored;
         let mut reader = EvidenceReader {
             root,

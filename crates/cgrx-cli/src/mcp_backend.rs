@@ -189,9 +189,9 @@ impl RuntimeMcpBackend {
                 let state = self.managed_state.as_ref().expect("managed state exists");
                 // An unchanged compiler artifact describes the old source
                 // snapshot. Rebuild native evidence until new SCIP arrives.
-                Runtime::index_committed_head(root, state).map_err(runtime_backend_error)?;
+                let mut next = Runtime::index_and_open_committed_head(root, state, None, None)
+                    .map_err(runtime_backend_error)?;
                 self.risk_baseline = None;
-                let mut next = Runtime::open(state).map_err(runtime_backend_error)?;
                 next.refresh(root).map_err(runtime_backend_error)?;
                 self.runtime.install_refreshed(next);
                 true
@@ -207,14 +207,9 @@ impl RuntimeMcpBackend {
             if publication_guard.is_none() {
                 publication_guard = Some(lock_publication(&self.runtime)?);
             }
-            Runtime::index_committed_head_with_scip_if_hash(
-                root,
-                state,
-                path,
-                current_scip_hash.expect("changed SCIP input has a hash"),
-            )
-            .map_err(runtime_backend_error)?;
-            let mut next = Runtime::open(state).map_err(runtime_backend_error)?;
+            let mut next =
+                Runtime::index_and_open_committed_head(root, state, Some(path), current_scip_hash)
+                    .map_err(runtime_backend_error)?;
             next.refresh(root).map_err(runtime_backend_error)?;
             self.runtime.install_refreshed(next);
             self.imported_scip_hash = self.runtime.scip_input_hash();
@@ -470,6 +465,17 @@ impl ToolBackend for RuntimeMcpBackend {
         runs: Option<Value>,
         base: Option<&str>,
     ) -> Result<Value, BackendError> {
+        self.scan_risks_page(mode, limit, runs, base, None)
+    }
+
+    fn scan_risks_page(
+        &mut self,
+        mode: &str,
+        limit: usize,
+        runs: Option<Value>,
+        base: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, BackendError> {
         self.refresh()?;
         let (Some(state), Some(root)) = (&self.managed_state, &self.watch_root) else {
             return Err(BackendError::new(
@@ -498,6 +504,14 @@ impl ToolBackend for RuntimeMcpBackend {
             }
             self.risk_baseline = Some(runtime.risk_baseline());
         } else if !cache_hit {
+            if mode == "review"
+                && let Some(result) = self
+                    .runtime
+                    .review_historical_paths(root, &revision, limit, cursor)
+                    .map_err(runtime_backend_error)?
+            {
+                return Ok(result);
+            }
             self.risk_baseline = Some(
                 Runtime::risk_baseline_at_commit(root, &revision).map_err(runtime_backend_error)?,
             );
@@ -506,7 +520,7 @@ impl ToolBackend for RuntimeMcpBackend {
         if matches!(mode, "impact" | "review" | "test_plan") {
             let mut result = self
                 .runtime
-                .refreshed_analysis(baseline, root, limit, mode != "impact")
+                .refreshed_analysis_page(baseline, root, limit, mode != "impact", cursor)
                 .map_err(runtime_backend_error)?;
             if mode == "test_plan" {
                 let mut preview = validation::validate(

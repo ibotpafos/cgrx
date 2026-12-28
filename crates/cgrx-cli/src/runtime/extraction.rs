@@ -359,11 +359,19 @@ fn append_implements_documents(
 
 pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPath, RuntimeError> {
     let relative_path = Path::new(relative);
-    let mut ts_file = matches!(
+    let pack = pack_for_source(relative_path, source)
+        .ok_or_else(|| RuntimeError::new("unsupported_path", relative.to_owned()))?;
+    let (extraction, mut ts_file) = if matches!(
         relative_path.extension().and_then(|value| value.to_str()),
         Some("ts" | "tsx")
-    )
-    .then(|| TsFileFacts::parse(relative, source));
+    ) {
+        cgrx_languages::ts_imports::extract_with_facts(relative, source)
+            .map(|(extraction, facts)| (extraction, Some(facts)))
+    } else {
+        pack.extract(relative_path, source)
+            .map(|extraction| (extraction, None))
+    }
+    .map_err(|error| RuntimeError::new("extract", error.to_string()))?;
     if cgrx_languages::EXPERIMENTAL_JAVASCRIPT_ENABLED
         && cgrx_languages::javascript::is_javascript_path(relative)
     {
@@ -374,11 +382,6 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
             ..TsFileFacts::default()
         });
     }
-    let pack = pack_for_source(relative_path, source)
-        .ok_or_else(|| RuntimeError::new("unsupported_path", relative.to_owned()))?;
-    let extraction = pack
-        .extract(relative_path, source)
-        .map_err(|error| RuntimeError::new("extract", error.to_string()))?;
     let go_package = extraction
         .package_span
         .and_then(|span| source.get(span.start..span.end))

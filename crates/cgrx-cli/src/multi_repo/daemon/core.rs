@@ -13,6 +13,16 @@ const QUIET: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(2);
 // Reserve admission for interactive work. Never wait here with a graph locked.
 static BACKGROUND: Mutex<()> = Mutex::new(());
+static TRANSPORT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn audio_busy(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn transport(active: bool) {
+    *TRANSPORT.lock().unwrap() = active.then(Instant::now);
+}
 
 fn load_per_cpu() -> Option<f64> {
     unsafe extern "C" {
@@ -196,11 +206,17 @@ impl Project {
             .map(|due| due.max(self.allowed))
     }
 
-    fn run(&mut self, router: &mut Router) {
+    fn run(&mut self, router: &mut Router, restoring: bool) {
         let now = Instant::now();
         {
             let mut s = self.signal.lock().unwrap();
             if s.due.is_none_or(|t| t.max(self.allowed) > now) {
+                return;
+            }
+            if audio_busy(*TRANSPORT.lock().unwrap(), now) {
+                self.pressure = "audio";
+                self.allowed = now + Duration::from_millis(500);
+                self.throttled += 1;
                 return;
             }
             self.load = load_per_cpu();
@@ -220,7 +236,7 @@ impl Project {
             s.due = None;
         }
         // Never reload an idle or pressure-evicted graph on a noisy file event.
-        if self.completed > 0 && !router.entries.contains_key(&self.root) {
+        if !restoring && self.completed > 0 && !router.entries.contains_key(&self.root) {
             self.deferred += 1;
             return;
         }
@@ -345,7 +361,43 @@ impl Core {
             .filter_map(|(i, p)| p.due().map(|d| (i, d)))
             .min_by_key(|(_, d)| *d)
         {
-            self.0[i].run(router);
+            self.0[i].run(router, false);
+        }
+    }
+    pub(super) fn recoverable(&self, router: &Router) -> bool {
+        router
+            .last_eviction
+            .as_ref()
+            .is_some_and(|(path, cause, size, at)| {
+                *cause == "memory_budget"
+                    && *size > 0
+                    && at.elapsed() < router.limits.idle
+                    && !router.entries.contains_key(path)
+                    && self.0.iter().any(|p| &p.root == path)
+            })
+    }
+
+    pub(super) fn rewarm(&mut self, router: &mut Router) {
+        if !self.recoverable(router) {
+            return;
+        }
+        let Some((path, _, size, at)) = &router.last_eviction else {
+            return;
+        };
+        // Avoid evict/reload loops and reserve space for foreground work.
+        if !can_restore(
+            at.elapsed(),
+            router.footprint(),
+            *size,
+            router.limits.memory_bytes,
+        ) || low_memory()
+            || router.entries.len() >= router.max_repos
+        {
+            return;
+        }
+        if let Some(project) = self.0.iter_mut().find(|p| p.root == *path) {
+            project.signal.lock().unwrap().due = Some(Instant::now());
+            project.run(router, true);
         }
     }
     pub(super) fn inspect(&self, line: &str, router: &Router) -> Option<String> {
@@ -360,6 +412,23 @@ impl Core {
         for project in &self.0 {
             let signal = project.signal.lock().unwrap();
             let entry = router.entries.get(&project.root);
+            let resident = entry
+                .and_then(|e| e.backend.worker_pid())
+                .and_then(resources::footprint_for);
+            let evicted = router
+                .last_eviction
+                .as_ref()
+                .filter(|(p, _, _, _)| p == &project.root)
+                .map(|(_, reason, _, _)| *reason);
+            let recommendation = if project.failed > 0 && project.retries > 0 {
+                "check_index_refresh"
+            } else if entry.is_none() && evicted == Some("memory_budget") {
+                "reduce_active_graphs_or_review_budget"
+            } else if matches!(project.pressure, "cpu" | "audio") {
+                "defer_background_indexing"
+            } else {
+                "none"
+            };
             let mode = match entry {
                 None => "idle",
                 Some(e) if e.last_used.elapsed() < Duration::from_secs(60) => "active",
@@ -367,18 +436,46 @@ impl Core {
             };
             rows.push(json!({
                 "root":project.root, "mode":mode, "resident":entry.is_some(),
+                "resident_bytes":resident,"last_eviction":evicted,"recommendation":recommendation,
+                "memory_store_bytes":project.root.join(".cgrx/memory/agent.mv2").symlink_metadata().ok().filter(|m|m.is_file()).map(|m|m.len()),
                 "pending":signal.due.is_some(), "events":signal.events, "watch_errors":signal.errors,
                 "pressure":project.pressure, "load_per_cpu":project.load,"throttled":project.throttled,
                 "completed":project.completed, "failed":project.failed, "deferred":project.deferred,
                 "elapsed_ms":project.elapsed_ms, "snapshot":project.snapshot
             }));
         }
+        let workers=router.entries.values().map(|e|json!({
+            "repo_id":e.repo_id,"resident_bytes":e.backend.worker_pid().and_then(resources::footprint_for),
+            "idle_seconds":e.last_used.elapsed().as_secs()
+        })).collect::<Vec<_>>();
         Some(
-            json!({"jsonrpc":"2.0","id":req.id?,"result":{"projects":rows,"pid":std::process::id(),
-            "budget_bytes":router.limits.memory_bytes,"reclaimed":router.reclaimed}})
+            json!({"jsonrpc":"2.0","id":req.id?,"result":{"projects":rows,"workers":workers,"pid":std::process::id(),
+            "footprint_bytes":router.footprint(),"budget_bytes":router.limits.memory_bytes,"reclaimed":router.reclaimed}})
             .to_string(),
         )
     }
+}
+
+fn can_restore(age: Duration, used: Option<u64>, size: u64, budget: u64) -> bool {
+    age >= Duration::from_secs(10)
+        && used.is_some_and(|n| n.saturating_add(size) <= budget / 10 * 8)
+}
+
+#[test]
+fn background_restore_reserves_headroom_and_waits_for_pressure_to_pass() {
+    let ready = Duration::from_secs(10);
+    assert!(!can_restore(QUIET, Some(300), 400, 1000));
+    assert!(!can_restore(ready, None, 400, 1000));
+    assert!(!can_restore(ready, Some(401), 400, 1000));
+    assert!(can_restore(ready, Some(400), 400, 1000));
+}
+
+#[test]
+fn transport_defers_only_recent_background_work() {
+    let start = Instant::now();
+    assert!(audio_busy(Some(start), start));
+    assert!(!audio_busy(Some(start), start + Duration::from_secs(4)));
+    assert!(!audio_busy(None, start));
 }
 
 #[test]

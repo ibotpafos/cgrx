@@ -46,14 +46,23 @@ cgrx daemon "$HOME/.cgrx-run/graph.sock" --registry "$HOME/projects.json" --memo
 is queued separately. Inspect the registry without forcing a graph refresh:
 
 ~~~sh
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cgrx/core","params":{}}' | cgrx connect "$HOME/.cgrx-run/graph.sock"
+cgrx doctor "$HOME/.cgrx-run/graph.sock" --json
 ~~~
 
 The daemon reports the last background snapshot, elapsed milliseconds, queued
 work, event counts, completed refreshes, failures, deferrals and watcher errors.
+The same data is available over JSON-RPC through `cgrx/core`. Each registered
+graph runs in a separate worker. `resident_bytes` measures that worker's
+physical footprint on macOS or RSS plus swap on Linux. An absent measurement
+is null. `footprint_bytes` includes the parent and tracked workers.
+`memory_store_bytes` is the file size on disk. Check `last_eviction` and
+`recommendation` before adjusting the soft budget.
 Check `resident` and `completed` together. An evicted project keeps historical
-counters. With multiple registered worktrees, the registry report gathers
-each owner's state in turn and may wait for a busy worktree. The report is
+counters. The registry asks all owners concurrently with one 150 ms deadline.
+A partial report sets `partial: true` and lists missing owners under `busy`.
+Each entry gives the registered root (null for the default queue) and a
+`queue` value of `full` or `waiting`. Counts cover responding owners only.
+Retry before inferring eviction or restarting a worker. The report is
 not atomic across projects. In a compact profile, the revision tag alone cannot prove freshness.
 Verify changes through normal lookups. A resident graph is reported active
 for the first minute after loading or client activity, then warm until eviction.
@@ -68,12 +77,30 @@ watcher error check the project directly and restart if events stop arriving.
 Foreground requests take priority over queued jobs. One background refresh
 at a time runs across all registered worktrees. Each worktree waits between updates according to the last
 job duration. Busy resource slots cause deferral. Failures use bounded
-retries. A refresh already running cannot be preempted. Expired or evicted
-projects stay idle until a client requests them. This limits repeated loads
-under pressure. The scheduler does not run tests, change source or call models
+retries. A refresh already running cannot be preempted. Idle and capacity
+evictions wait for a client. After a memory eviction the daemon can restore
+a graph after ten seconds, before the idle deadline, when its previous
+footprint fits within 80% of the shared budget alongside current allocations.
+The scheduler does not run tests, change source or call models
 on its own. Existing runtime indexing policies still apply.
 
 ### Adaptive scheduling
+
+On macOS a verified Logic toolbar sample with play or record active
+defers new registry refreshes across this daemon for three seconds.
+Further observed activity renews the interval. A stopped sample clears
+it. The scheduler checks pending work every 500 ms while deferred and
+reports pressure `audio`. It never starts monitoring Logic by itself.
+Running and foreground operations continue.
+
+The daemon routes exact working recalls (`task_id`, `memory_kind=working`,
+`include_code=false`, no query, id or history) and working writes without
+code references through a separate queue. These responses pin Git HEAD
+with generation zero and an all-zero digest. They provide no graph evidence.
+Request status separately when graph freshness matters. Working records
+receive embeddings on demand during semantic search. A retry of the same
+record at the same revision uses its canonical identity. After an uncertain
+write, recall the task and check its version before taking further action.
 
 The registry report shows the most recently sampled `load_per_cpu`, the
 selected `pressure` level and a cumulative `throttled` count. Load is the
@@ -99,13 +126,17 @@ standalone server and explicit quality checks retain their normal guarantees.
   After eviction the next call pays cold loading cost again.
 - Up to 16 connections can stay open. Each can have one request in progress.
   Use separate connections for parallel work. Each registered worktree has
-  one queue and one owner thread inside the daemon. A slow operation can
+  a graph queue and a separate working checkpoint queue. A slow operation can
   delay requests for that worktree. Other projects can proceed subject
   to shared admission and memory limits. Protocol discovery is independent.
   Unregistered paths use the first queue, which also owns any extra cache
-  slots. With no spare slots, an unregistered path can evict the graph in
+  slots. Capacity eviction prefers unregistered graphs. With no spare slots,
+  an unregistered path can evict the graph in
   that queue. Status retention counters refer to the serving queue.
-  Disconnecting does not cancel an already submitted operation.
+  Brief status waits up to 150 ms for an owner to accept the request. A full
+  queue or expired wait returns `cgrx.resource_busy` with `request_started=false`
+  and `queue`. Retry after indexing. An accepted status can still take time
+  to open or refresh the graph. Disconnecting does not cancel a started operation.
 - Pass absolute worktree roots on project calls. Verify `status.server.pid`
   is the owner's PID across clients. Check refreshed definitions after edits.
   When usage logging is enabled, router hits indicate graph reuse, not reuse
@@ -134,7 +165,7 @@ The helper is embedded. The scripts do not need to be on the client's PATH.
 Run the transport tests with
 
 ~~~sh
-CGRX_TEST_BINARY="$PWD/target/release/cgrx" python3 scripts/test_daemon.py
+CGRX_MCP_MODE=classic CGRX_TEST_BINARY="$PWD/target/release/cgrx" python3 scripts/test_daemon.py
 ~~~
 
 The optional UI tests also exercise a token-efficient daemon.

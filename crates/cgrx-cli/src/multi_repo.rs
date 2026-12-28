@@ -19,7 +19,7 @@ use cgrx_mcp::{
     resolve_response_profile, resolve_toolset,
 };
 #[cfg(unix)]
-pub(super) use daemon::{connect, daemon};
+pub(super) use daemon::{connect, daemon, doctor};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -55,6 +55,9 @@ impl EntryBackend {
                 server.set_skip_refresh(false);
                 Ok((serde_json::from_str(&out)?, false))
             }
+            Self::Worker(worker) if skip_refresh => {
+                worker.dispatch(&format!("{}{frame}", worker::PINNED))
+            }
             Self::Worker(worker) => worker.dispatch(frame),
         }
     }
@@ -76,8 +79,28 @@ struct Entry {
     last_used: Instant,
 }
 
+// Owners share the process footprint. Recheck retention after the last open
+// releases its parser, serialization and decompression buffers.
+static INDEX_OPENS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[test]
+fn sibling_open_defers_memory_reclamation_until_the_last_open_finishes() {
+    let mut router = Router::new(1, ResponseProfile::Full, Toolset::Full);
+    router.limits.memory_bytes = 0;
+    let opening = INDEX_OPENS.read().unwrap();
+    assert!(router.reclaim_guard().is_none());
+    drop(opening);
+    assert_eq!(
+        router.reclaim_guard().is_some(),
+        router.footprint().is_some_and(|n| n > 0)
+    );
+}
+
 struct Router {
-    registered: bool,
+    checkpoints_only: bool,
+    last_eviction: Option<(PathBuf, &'static str, u64, Instant)>,
+    last_index_open: Option<(Instant, Instant)>,
+    registered: Option<PathBuf>,
     bundles: bundles::Bundles,
     client: u64,
     transport: Server,
@@ -278,6 +301,9 @@ fn serve_stdio(router: &mut Router) -> Result<(), String> {
         next_id: u64,
     }
     impl ToolDispatcher for RouterDispatcher<'_> {
+        fn last_index_open(&self) -> Option<(Instant, Instant)> {
+            self.router.last_index_open
+        }
         fn config(&self) -> &DispatcherConfig {
             &self.config
         }
@@ -406,7 +432,9 @@ pub(super) fn recv_stdio_frame(
 impl Router {
     fn new(max_repos: usize, response_profile: ResponseProfile, toolset: Toolset) -> Self {
         Self {
-            registered: false,
+            last_eviction: None,
+            checkpoints_only: false,
+            registered: None,
             bundles: bundles::Bundles::configured(toolset),
             client: 0,
             transport: Server::new(RepoSnapshot {
@@ -416,6 +444,7 @@ impl Router {
             })
             .with_response_profile(response_profile)
             .with_toolset(toolset),
+            last_index_open: None,
             entries: BTreeMap::new(),
             recall_reader: None,
             max_repos,
@@ -462,8 +491,13 @@ impl Router {
             self.recall_reader = None;
         }
         let before = self.entries.len();
-        self.entries
-            .retain(|_, entry| entry.last_used.elapsed() < self.limits.idle);
+        self.entries.retain(|root, entry| {
+            if entry.last_used.elapsed() < self.limits.idle {
+                return true;
+            }
+            self.last_eviction = Some((root.clone(), "idle", 0, Instant::now()));
+            false
+        });
         if self.entries.len() < before {
             self.reclaimed += (before - self.entries.len()) as u64;
             if self.entries.is_empty() {
@@ -475,28 +509,29 @@ impl Router {
 
     fn footprint(&self) -> Option<u64> {
         let parent = resources::footprint_for(std::process::id())?;
-        Some(
-            self.entries
-                .values()
-                .filter_map(|entry| entry.backend.worker_pid())
-                .chain(
-                    self.recall_reader
-                        .as_ref()
-                        .map(|(_, worker, _)| worker.pid()),
-                )
-                .fold(parent, |total, pid| {
-                    total.saturating_add(resources::footprint_for(pid).unwrap_or(u64::MAX))
-                }),
-        )
+        Some(worker::owners().keys().fold(parent, |total, &pid| {
+            total.saturating_add(resources::footprint_for(pid).unwrap_or(0))
+        }))
     }
 
-    fn reclaim_over_budget(&mut self) {
+    fn reclaim_guard(&self) -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
         if self
             .footprint()
             .is_none_or(|bytes| bytes <= self.limits.memory_bytes)
         {
-            return;
+            return None;
         }
+        match INDEX_OPENS.try_write() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn reclaim_over_budget(&mut self) {
+        let Some(_guard) = self.reclaim_guard() else {
+            return;
+        };
         self.recall_reader = None;
         self.model_releases += u64::from(cgrx_store::release_memory_model());
         resources::relieve();
@@ -524,14 +559,31 @@ impl Router {
             .footprint()
             .is_some_and(|bytes| bytes > self.limits.memory_bytes)
         {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.accessed)
-                .map(|(p, _)| p.clone())
-            else {
+            // Only the owner of the globally oldest worker may evict it.
+            // Snapshot readers are accounted for but have no graph to evict.
+            let victim = if self.registered.is_some() {
+                let pid = worker::owners()
+                    .iter()
+                    .filter_map(|(&pid, t)| t.map(|time| (time, pid)))
+                    .min()
+                    .map(|(_, pid)| pid);
+                self.entries
+                    .iter()
+                    .find(|(_, e)| e.backend.worker_pid() == pid)
+            } else {
+                self.entries.iter().min_by_key(|(_, e)| e.accessed)
+            };
+            let Some((oldest, entry)) = victim else {
                 break;
             };
+            let oldest = oldest.clone();
+            let pid = entry.backend.worker_pid();
+            self.last_eviction = Some((
+                oldest.clone(),
+                "memory_budget",
+                pid.and_then(resources::footprint_for).unwrap_or(0),
+                Instant::now(),
+            ));
             self.entries.remove(&oldest);
             self.reclaimed += 1;
             resources::relieve();
@@ -583,6 +635,7 @@ impl Router {
 
     fn dispatch(&mut self, line: &str) -> String {
         let started = Instant::now();
+        self.last_index_open = None;
         self.response_repo = None;
         let Ok(mut request) = serde_json::from_str::<JsonRpcRequest>(line) else {
             return self.transport.dispatch_line(line);
@@ -676,7 +729,9 @@ impl Router {
         // Reuse one inference child throughout a tool call, including memory
         // backfill batches; reap it only after durable-write verification.
         self.model_releases += u64::from(cgrx_store::release_memory_model());
+        let reclaim = Instant::now();
         self.reclaim_over_budget();
+        let reclaim_us = reclaim.elapsed().as_micros();
         if name == "status"
             && let Some(result) = value.get_mut("result")
         {
@@ -716,7 +771,12 @@ impl Router {
             &value,
             started,
             (line.len(), text.len()),
-            admission_us,
+            [
+                admission_us,
+                self.last_index_open
+                    .map_or(0, |(a, b)| b.duration_since(a).as_micros()),
+                reclaim_us,
+            ],
         );
         drop(permit);
         text
@@ -765,6 +825,14 @@ impl Router {
             .clock
             .checked_add(1)
             .ok_or_else(|| error("cgrx.repository_unavailable", "session counter exhausted"))?;
+        if self.checkpoints_only && checkpoint(&request.params) {
+            validate_root(&root)?;
+            // Generation zero is a revision-only snapshot. No graph or code
+            // evidence is claimed for a task-scoped working checkpoint.
+            let snapshot = cgrx_cli::MemorySnapshotReader::checkpoint(&root)
+                .map_err(|_| error("cgrx.repository_unavailable", "cannot pin checkpoint HEAD"))?;
+            return self.memory_call(&root, &identity, request.id, name, args, snapshot);
+        }
         if !self.entries.contains_key(&root) {
             validate_root(&root)?;
             // Open before eviction: a failed load must not destroy usable entries.
@@ -779,30 +847,25 @@ impl Router {
             {
                 // Only the router runs inference and commits writes. A failed
                 // snapshot can therefore fall back without replaying a mutation.
-                let mut server = Server::new(snapshot)
-                    .with_toolset(self.toolset)
-                    .with_response_profile(self.response_profile);
-                server.attach_memory_store(&root);
-                let frame = json!({"jsonrpc":"2.0","id":request.id,
-                    "method":"tools/call","params":{"name":name,"arguments":args}});
-                let mut reply = serde_json::from_str(&server.dispatch_line(&frame.to_string()))
-                    .map_err(|_| error("cgrx.internal", "invalid memory response"))?;
-                decorate_response(&mut reply, &root, &identity, None);
-                return Ok(reply);
+                return self.memory_call(&root, &identity, request.id, name, args, snapshot);
             }
             self.recall_reader = None;
             *cache = "miss";
-            let backend = if !self.registered
-                && self.max_repos == 1
-                && worker::preferred(&state, self.limits.memory_bytes)
+            let _open = INDEX_OPENS.read().unwrap_or_else(|err| err.into_inner());
+            let opening = Instant::now();
+            let backend = if self.registered.is_some()
+                || (self.max_repos == 1 && worker::preferred(&state, self.limits.memory_bytes))
             {
-                worker::Worker::start(&root, &state, self.toolset, self.response_profile)
-                    .map(EntryBackend::Worker)
+                worker::Worker::start(
+                    &root,
+                    &state,
+                    self.toolset,
+                    self.response_profile,
+                    self.registered.is_some(),
+                )
+                .map(EntryBackend::Worker)
             } else {
-                open_managed_runtime(&root, &state).map(|mut runtime| {
-                    if self.registered {
-                        runtime.defer_similarity();
-                    }
+                open_managed_runtime(&root, &state).map(|runtime| {
                     let mut server = Server::with_backend(RuntimeMcpBackend::managed(
                         runtime,
                         root.clone(),
@@ -813,8 +876,9 @@ impl Router {
                     server.attach_memory_store(&root);
                     EntryBackend::Local(Box::new(server))
                 })
-            }
-            .map_err(|detail| {
+            };
+            self.last_index_open = Some((opening, Instant::now()));
+            let backend = backend.map_err(|detail| {
                 if detail.starts_with("store_busy:") {
                     return error(
                         "cgrx.store_busy",
@@ -830,9 +894,12 @@ impl Router {
                 let oldest = self
                     .entries
                     .iter()
-                    .min_by_key(|(_, e)| e.accessed)
+                    .min_by_key(|(path, e)| (Some(*path) == self.registered.as_ref(), e.accessed))
                     .map(|(p, _)| p.clone())
                     .expect("nonempty cache");
+                if self.registered.as_ref() == Some(&oldest) {
+                    self.last_eviction = Some((oldest.clone(), "capacity", 0, Instant::now()));
+                }
                 self.entries.remove(&oldest);
                 self.reclaimed += 1;
                 resources::relieve();
@@ -855,6 +922,11 @@ impl Router {
         let entry = self.entries.get_mut(&root).expect("entry loaded");
         entry.client = self.client;
         entry.accessed = self.clock;
+        if self.client != 0
+            && let Some(pid) = entry.backend.worker_pid()
+        {
+            worker::owners().insert(pid, Some(Instant::now()));
+        }
         if name == "expand" {
             let handle = args
                 .get("handle")
@@ -957,6 +1029,26 @@ impl Router {
         Ok(response)
     }
 
+    fn memory_call(
+        &self,
+        root: &Path,
+        identity: &str,
+        id: Option<Value>,
+        name: &str,
+        args: serde_json::Map<String, Value>,
+        snapshot: RepoSnapshot,
+    ) -> Result<Value, JsonRpcError> {
+        let mut server = Server::new(snapshot)
+            .with_toolset(self.toolset)
+            .with_response_profile(self.response_profile);
+        server.attach_memory_store(root);
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let mut reply = serde_json::from_str(&server.dispatch_line(&frame.to_string()))
+            .map_err(|_| error("cgrx.internal", "invalid memory response"))?;
+        decorate_response(&mut reply, root, identity, None);
+        Ok(reply)
+    }
+
     fn memory_snapshot(&mut self, root: &Path, state: &Path) -> Option<RepoSnapshot> {
         if self
             .recall_reader
@@ -1039,6 +1131,32 @@ impl Entry {
         }
         Ok(envelope[2].clone())
     }
+}
+
+fn checkpoint(params: &Value) -> bool {
+    let args = &params["arguments"];
+    if args["repo"] == SHARED_MEMORY_REPO {
+        return false;
+    }
+    let record = match params["name"].as_str() {
+        Some("memory_recall") => {
+            return args["task_id"].is_string()
+                && args["memory_kind"] == "working"
+                && args["include_code"] == false
+                && args.get("query").is_none()
+                && args.get("id").is_none()
+                && args["include_history"] != true;
+        }
+        Some("memory_record") => args,
+        Some("memory_update") => &args["record"],
+        _ => return false,
+    };
+    record["memory_kind"] == "working"
+        && record["task_id"].is_string()
+        && record["source_kind"] != "code"
+        && ["symbol", "symbol_ref", "path", "span"]
+            .iter()
+            .all(|k| record.get(k).is_none())
 }
 
 fn snapshot_memory(name: &str, args: &serde_json::Map<String, Value>) -> bool {
@@ -1126,7 +1244,7 @@ fn record_usage(
     response: &Value,
     started: Instant,
     (request_bytes, response_bytes): (usize, usize),
-    admission_us: u128,
+    [admission_us, open_us, reclaim_us]: [u128; 3],
 ) {
     let Ok(path) = std::env::var("CGRX_USAGE_LOG") else {
         return;
@@ -1181,6 +1299,7 @@ fn record_usage(
         "returned_tokens":response["result"]["_meta"]["returned_tokens"].as_u64(),
         "local_reads":response["result"]["_meta"]["local_reads"].as_u64(),
         "ok":ok,"latency_us":started.elapsed().as_micros(),"admission_us":admission_us,
+        "index_open_us":open_us,"reclaim_us":reclaim_us,
         "partial":partial,"empty":empty,"analysis_cache_hit":data["analysis_cache_hit"].as_bool(),
         "request_bytes":request_bytes,"response_bytes":response_bytes,
         "repo_revision":snapshot["repo_revision"].as_str().unwrap_or(""),"graph_generation":snapshot["graph_generation"].as_u64().unwrap_or(0),

@@ -175,9 +175,7 @@ pub(super) fn normalize(stored: &mut StoredIndex) {
                 && a.evidence.as_ref().is_none_or(|e| !e.path.ends_with(".py")))
     });
     stored.arcs.extend(arcs);
-    stored
-        .arcs
-        .sort_by_key(|a| (a.source, a.target, a.kind, a.evidence.clone()));
+    stored.arcs.sort_unstable();
     stored.arcs.dedup();
     stored
         .coverage

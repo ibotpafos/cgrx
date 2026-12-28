@@ -1,5 +1,82 @@
 # Native Code Mode for CGRX
 
+For native applications use the [local Freefall window API](ui-observation.md#local-window-api).
+It shares the existing computer opt-in, worker and access checks. Start with a
+specific parameter and keep repeated observations on the same connection.
+
+## Logic Pro on macOS
+
+### Local workflows
+
+Use `cgrx.workflow.run(name, args)` for the built-in scenarios. They run in
+the current Code Mode session and preserve normal tool access checks.
+
+- `context` accepts a task, optional paths and a token budget (default 2400).
+  Working memory is opt-in via `includeMemory:true`.
+- `review` pairs the graph review with a test plan for the same base and limit.
+  Keep the same workflow handle and pass `delta:true` to omit unchanged
+  arrays from the next response. Merge only the listed unchangedSections
+  from the previous result. This compresses results, not analysis work.
+  Check partial flags, warnings, coverage gaps and continuation cursors.
+- `tests` returns the test plan without running tests.
+- `checkpoint` takes the normal working record fields and `confirm:true`.
+  It reads back the ID, version, fact and source reference. Use `resume`
+  with task_id to inspect a previous or uncertain write. Never replay it blindly.
+- `transport` takes a confirmed Logic window ID in `id`. It reads the toolbar
+  without starting playback. `vocal-check` also requires the exact project
+  title in `title`, user permission for app audio and `authorizeAudio:true`.
+  The only window must be playing and not recording. The output covers the
+  entire app. Isolate vocals first if vocal-only metrics are required.
+
+```js
+const flow = cgrx.at(input.repo).workflow
+const context = await flow.run("context", {task:input.task, budget:1600})
+const measured = await flow.measure("status", {brief:true})
+return {contextTokens:flow.tokens(context), statusTokens:measured.resultTokens}
+```
+
+`measure` accepts canonical read-only methods. Counts use o200k_base on
+the arguments and result, excluding protocol wrappers and model context.
+`tokens` counts raw strings or JSON, returning null above 256 KiB.
+See [offline Audio Units](audio-tools.md) for a separate helper process.
+
+The full computer opt-in exposes `cgrx.logic`. Build both helpers with
+`scripts/build_freefall.sh`. Grant Accessibility to the host. Logic must
+already be open and frontmost. Use `await cgrx.logic.windows()` to identify
+the authorized project and bind its numeric ID and exact title.
+
+```js
+const project = cgrx.logic.bind(input.id, input.title)
+return await project.run({mixer: true, track: "Test", volume: -6})
+```
+
+Send a single desired state. The native worker validates all fields, then
+applies inspector, mixer, track, volume and plugin in that order. Omit
+unneeded fields. The reply contains only `done` and `changed` counts. A
+failure reports the current step. Earlier steps can persist. Inspect the
+state before retrying. The worker stays alive until an error, disconnect
+or `await cgrx.logic.close()`. Closing the worker leaves Logic open.
+
+Single operations include `mixer.open()`, `mixer.close()`, the same methods
+on `inspector`, `track.select(name)`, `track.volume(db)` and
+`plugin.open(name)`. The last two require one selected track. `status()`
+returns known panel states. `analyze()` summarizes accessible track rows
+and selected names without capturing audio.
+
+Experimental English AX layout. Panel state comes from the control bar.
+Track rows accept AXRow and Logic's AXLayoutItem. Use the complete
+Accessibility label such as `Track 2 “Audio Track”`. For a layout item the
+worker checks the visible focus button under the pointer target and sends
+a click directly to that Logic window. Offscreen or covered rows fail closed.
+Track rows require a unique exact name,
+AXSelected and a Volume slider. Volume requires matching numeric and displayed
+dB values within the slider range and −90 to +6 dB. Plug-ins require an
+existing exact-name button and a matching new window. Layouts hiding these
+controls, truncated window titles and other localizations may fail. Never
+infer coordinates from an error. Verify on a disposable project before use.
+The native adapter uses the private macOS _AXUIElementGetWindow symbol.
+The daemon test uses a separate in-memory UI and cannot operate Logic.
+
 ## Websites in isolated Chrome
 
 Use `cgrx.browser` for web pages and Freefall for native macOS controls.
@@ -121,7 +198,10 @@ MCP connection:
 - **Implicit or explicit return**: If the final statement is an expression (e.g.
   `({ freshness: s.freshness, count: hits.length })`), its value is returned automatically.
   Explicit `return ...;` is also supported.
-- **Parallelism**: Use `await Promise.all([...])` to batch independent CGRX calls in one turn.
+- **Parallelism**: Use `await Promise.all([...])` for independent reads. With a
+  [daemon registry](daemon.md#preload-and-watch-selected-projects), graph reads
+  on separate project queues can overlap. Same-project requests and batches
+  containing writes run in order.
 - **Catchable errors & `.nothrow()`**: Failed tool calls reject with `CgrxError({ code, message, data })`
   which can be caught with `try { ... } catch (e) { ... }`. Every call also exposes
   `.nothrow()`, returning `{ ok: true, value }` or `{ ok: false, error }`.
@@ -132,20 +212,21 @@ MCP connection:
 
 ### Example multi-turn session
 
-Turn 1 — status + parallel search & outline, returning only the distilled summary:
+Turn 1 — search for a symbol and inspect its file. Full responses use named objects.
+Compact profiles return `cols` and `rows`. Keep the conversion inside the REPL.
 
 ```json
 {
   "repo": "/work/app",
-  "code": "const [s, g] = await Promise.all([cgrx.status({brief:true}), cgrx.search({query:'Router', limit:20})]); const top = g.matches[0]; const o = top ? await cgrx.outline({path:top.path}) : null; ({ freshness: s.freshness, top: top?.symbol, path: top?.path, outlineCount: o?.symbols?.length ?? 0 })"
+  "code": "const [s, g] = await Promise.all([cgrx.status({brief:true}), cgrx.search({query:'Router', limit:20})]); const top = g.matches?.[0] ?? (g.rows?.length ? Object.fromEntries(g.cols.map((key,i) => [key,g.rows[0][i]])) : null); const o = top ? await cgrx.outline({path:top.path}) : null; ({ freshness:s.freshness, top:top?.symbol, path:top?.path, outlineCount:(o?.rows ?? o?.symbols ?? []).length })"
 }
 ```
 
-Turn 2 — reuse `top` from Turn 1, inspect usages with `.nothrow()`, and save a memory fact:
+Turn 2 — reuse `top` from Turn 1, count distinct direct callers on the returned page. A failed lookup returns its error code.
 
 ```json
 {
-  "code": "const u = await cgrx.usages({ symbol: top.symbol, path: top.path, limit: 20 }).nothrow(); ({ ok: u.ok, callers: u.ok ? u.value.usages.length : 0 })"
+  "code": "if (!top) return {ok:false, error:'no_match'}; const u = await cgrx.usages({symbol:top.symbol, path:top.path, symbol_ref:top.symbol_ref, depth:1, limit:20}).nothrow(); if (!u.ok) return {ok:false, error:u.error.code}; const v = u.value; const refs = v.rows ? v.rows.filter(r => r[v.cols.indexOf('relation')] === 'CALLS').map(r => r[v.cols.indexOf('source_ref')]) : v.usages.filter(x => x.relation === 'CALLS').map(x => x.source.symbol_ref); ({ok:true, callers:new Set(refs).size})"
 }
 ```
 
@@ -167,9 +248,33 @@ All tools enabled by `--toolset` (and permitted by `--read-only`) are exposed on
 - **In-REPL discovery**: `cgrx.help(query?)` and `cgrx.describe(method)` inspect available
   methods without an extra MCP round-trip.
 
-Inside Code Mode, underlying CGRX calls automatically default to `ResponseProfile::Full`
-so JavaScript always sees structured fields (`.matches`, `.symbols`, `.usages`, `.nodes`)
-rather than compact table encodings.
+### Reviewing a change
+
+Pass `next_cursor` back as `cursor` with the same base to page through
+`total_changes` changed symbols. Restart from the first page after an edit or
+a base revision change. Callers, test hints and findings can repeat between
+pages and have independent limits. Check `partial`, `truncated` and
+`coverage_gaps` even after the last symbol.
+
+```js
+const first = await cgrx.review_change({ base: "HEAD~2", limit: 50 });
+const second = first.next_cursor
+  ? await cgrx.review_change({ base: "HEAD~2", limit: 50, cursor: first.next_cursor })
+  : null;
+```
+
+`baseline_scope` reports `changed_paths` when the review can use live callers
+and read only changed historical files. Removals can require a `full` baseline.
+`file_changes` gives Git line counts for tracked files with gaps in symbol
+coverage. Markdown and CSS files have content hashes for change detection
+and remain excluded from symbol analysis. Binary counts are null.
+`parser_error_ranges` locates parse failures
+by byte offset. Untracked files have no Git diff statistics.
+
+Code Mode defaults to full responses. An explicit `--response-profile` or
+`CGRX_RESPONSE_PROFILE` takes precedence. For search, outline and usages,
+read the first page from `rows` using the matching `cols` names when present.
+Use `rows.length` for the page size. The total count can include later pages.
 
 ## Token budgets, pagination & partial honesty
 
@@ -182,6 +287,21 @@ rather than compact table encodings.
   `page.has_more`, `status: "inconclusive" | "partial"`, or errors, the outer response
   sets `partial: true` even if the JS script filtered the payload.
 
+Check `reasons` and `next_action` on incomplete results. A single turn can
+contain several reasons. Tool errors take priority. For a paged output, read
+the handle first and inspect the reassembled response for underlying reasons.
+
+| Reason | Next action | How to proceed |
+| --- | --- | --- |
+| `pagination` | `fetch_next_page` | Reuse the query, snapshot and next offset from the underlying page. |
+| `truncation` | `narrow_scope` | Reduce scope or adjust the underlying limit. |
+| `incomplete` | `narrow_scope` | Check the tool's gaps and status. |
+| `tool_error` | `inspect_errors` | Inspect the errors before retrying. Earlier writes may have succeeded. |
+| `output_budget` | `read_handle` | Resume at byte offset `next`. This leaves the underlying `partial` flag unchanged. |
+
+Run the [agent benchmark](benchmark-gate.md#native-agent-benchmark) to check
+retrieval, response costs and cross-project latency.
+
 ## Trust boundaries & limits
 
 - **Zero host escape**: QuickJS-NG runs with no filesystem, network, process, environment,
@@ -190,7 +310,11 @@ rather than compact table encodings.
 - **Resource limits**:
   - `32 MiB` guest heap, `512 KiB` guest stack
   - `500 ms` guest JS CPU time per turn (paused while Rust executes CGRX queries)
-  - `45 s` wall-clock timeout per turn
+  - `45 s` per turn, plus up to `120 s` total spent waiting for managed
+    indexes to open or build on a cold multi-repository router. Concurrent
+    opens count once. Warm queries and guest execution get no extra time.
+    The runtime checks the deadline between calls and async steps. An active
+    native call can finish later, and client timeouts still apply.
   - `32 KiB` program size, `64 KiB` `input` JSON size
   - `24` CGRX calls per turn, `4 MiB` aggregate intermediate payloads, `512 KiB` max result
 - **Daemon isolation**: In `cgrx daemon` mode, each `cgrx connect` client owns its own

@@ -265,6 +265,10 @@ errors even when the RPC itself succeeded. Empty counts refer to recognized
 primary arrays. Partial counts include explicit truncation and shortened definitions.
 Use each counter's `observed` denominator. Missing fields in old logs are unknown.
 Analysis cache hits are independent of repository routing hits.
+For calls lasting at least 500 ms, `slow_calls.by_phase` counts admission,
+index opening and reclamation when a measured phase accounts for at least
+half the latency. Other calls fall into `memory_other` or `other`, including
+older logs without detailed timings. Queue time before dispatch is excluded.
 
 CGRX ships the reusable `cgrx-code-discovery` skill instead of requiring a
 large permanent block in `AGENTS.md`. Install or update it with:

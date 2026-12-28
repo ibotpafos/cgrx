@@ -23,6 +23,59 @@ use crate::memory::{
 };
 
 const AGENT_SCHEMA: u32 = 2;
+#[cfg(unix)]
+const MAX_INDEXED_RECORDS: usize = 4096;
+
+// Each daemon owner serves one registered worktree. Keep only the latest
+// working records for its most recent store, never inferred scores or excerpts.
+#[cfg(unix)]
+#[derive(PartialEq)]
+struct StoreStamp(PathBuf, [(u64, u64, i64, i64, u64); 3]);
+
+#[cfg(unix)]
+impl StoreStamp {
+    fn read(store: &MemoryStore) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let stamp = |path: &Path| {
+            let m = path.symlink_metadata().ok()?;
+            (!m.is_symlink()).then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
+        };
+        let dir = store.root.join(".cgrx/memory");
+        Some(Self(
+            store.root.clone(),
+            [
+                stamp(&store.agent_path())?,
+                stamp(&dir)?,
+                stamp(&dir.join("decisions"))?,
+            ],
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct TaskIndex {
+    stamp: Option<StoreStamp>,
+    tasks: BTreeMap<String, Vec<AgentMemoryRecord>>,
+}
+
+#[cfg(unix)]
+thread_local! {
+    static TASKS: std::cell::RefCell<TaskIndex> = Default::default();
+}
+
+#[cfg(unix)]
+impl TaskIndex {
+    fn put(&mut self, record: &AgentMemoryRecord) {
+        if record.memory_kind == MemoryKind::Working
+            && let Some(task) = &record.task_id
+        {
+            let rows = self.tasks.entry(task.clone()).or_default();
+            rows.retain(|r| r.decision.id != record.decision.id);
+            rows.push(record.clone());
+        }
+    }
+}
 // A non-UTF-8 prefix keeps Memvid's document chunker from splitting the
 // structured envelope. Only the separately supplied retrieval text is searchable.
 const PAYLOAD_MAGIC: &[u8] = b"CGRX-MEMORY\xff\x02";
@@ -578,6 +631,7 @@ impl MemoryStore {
 
     fn publish(&self, record: AgentMemoryRecord) -> io::Result<AgentMemoryPublication> {
         if self.embeddings
+            && record.memory_kind != MemoryKind::Working
             && let Some(existing) = self
                 .all_agent_records()?
                 .into_iter()
@@ -586,7 +640,12 @@ impl MemoryStore {
             return duplicate_publication(&record, existing);
         }
         // Model preparation and inference happen before acquiring the repository writer lock.
-        let vector = self.vector(&indexed_text(&record), false)?;
+        // A semantic query backfills missing vectors through ensure_vectors.
+        let vector = if record.memory_kind == MemoryKind::Working {
+            None
+        } else {
+            self.vector(&indexed_text(&record), false)?
+        };
         let _lock = acquire_writer_lock(&self.root)?;
         let mut memory = self.open_agent_memory(&_lock)?;
         let versions = read_versions(&mut memory)?;
@@ -612,7 +671,7 @@ impl MemoryStore {
         validate_id(id)?;
         bounded_text(reason, "reason", 1024)?;
         let mut replacement = self.prepare(input, now)?;
-        if self.embeddings {
+        if self.embeddings && replacement.memory_kind != MemoryKind::Working {
             let current = self
                 .all_agent_records()?
                 .into_iter()
@@ -620,7 +679,11 @@ impl MemoryStore {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "memory not found"))?;
             check_version(current.version, expected_version)?;
         }
-        let vector = self.vector(&indexed_text(&replacement), false)?;
+        let vector = if replacement.memory_kind == MemoryKind::Working {
+            None
+        } else {
+            self.vector(&indexed_text(&replacement), false)?
+        };
         let _lock = acquire_writer_lock(&self.root)?;
         let mut memory = self.open_agent_memory(&_lock)?;
         let versions = read_versions(&mut memory)?;
@@ -746,6 +809,52 @@ impl MemoryStore {
             _ => None,
         };
         let _lock = acquire_writer_lock(&self.root)?;
+        #[cfg(unix)]
+        if query.memory_kind == Some(MemoryKind::Working)
+            && query.recall.query.is_none()
+            && query.id.is_none()
+            && let Some(task) = &query.task_id
+        {
+            let records = TASKS.with_borrow_mut(|index| -> io::Result<_> {
+                let stamp = StoreStamp::read(self);
+                if stamp.is_none() || stamp != index.stamp {
+                    let mut memory = self.open_agent_memory(&_lock)?;
+                    let rows = latest(&read_versions(&mut memory)?);
+                    drop(memory);
+                    index.tasks.clear();
+                    if rows.len() > MAX_INDEXED_RECORDS {
+                        index.stamp = None;
+                        return Ok(rows
+                            .into_values()
+                            .map(|(_, r)| r)
+                            .filter(|r| r.task_id.as_ref() == Some(task))
+                            .collect());
+                    }
+                    for (_, record) in rows.values() {
+                        index.put(record);
+                    }
+                    index.stamp = StoreStamp::read(self);
+                }
+                Ok(index.tasks.get(task).cloned().unwrap_or_default())
+            })?;
+            let mut sources = SourceFingerprints::default();
+            let results = records
+                .into_iter()
+                .filter(|r| query.matches(r))
+                .filter_map(|record| {
+                    let freshness = self.freshness(&record, &mut sources);
+                    (query.include_stale || freshness != MemoryFreshness::NeedsReview).then_some(
+                        AgentMemoryHit {
+                            record,
+                            freshness,
+                            score: 0.0,
+                            code: None,
+                        },
+                    )
+                })
+                .collect();
+            return self.finish_recall(query, results);
+        }
         let memory = self.open_agent_memory(&_lock)?;
         let mut memory = if query_vector.is_some() {
             self.ensure_vectors(memory, query, |text| {
@@ -805,8 +914,13 @@ impl MemoryStore {
         if !candidates.is_empty()
             && let Some(text) = query.recall.query.as_deref().filter(|_| query.id.is_none())
         {
+            const STOP_WORDS: &[&str] = &[
+                "the", "a", "an", "is", "of", "to", "in", "does", "where", "how", "и", "в", "на",
+                "как", "где", "для", "это",
+            ];
             let terms = text
                 .split_whitespace()
+                .filter(|term| !STOP_WORDS.contains(&term.to_lowercase().as_str()))
                 .map(|term| format!("\"{}\"", term.replace('\\', "\\\\").replace('"', "\\\"")))
                 .collect::<Vec<_>>()
                 .join(" OR ");
@@ -820,10 +934,12 @@ impl MemoryStore {
             }))
             .map_err(memvid_error)?;
             let mut seen = BTreeSet::new();
-            for (rank, hit) in memory
-                .search(request)
-                .map_err(memvid_backend_error)?
-                .hits
+            let lexical = if terms.is_empty() {
+                Vec::new()
+            } else {
+                memory.search(request).map_err(memvid_backend_error)?.hits
+            };
+            for (rank, hit) in lexical
                 .into_iter()
                 .filter(|hit| eligible.contains(&hit.frame_id))
                 .filter(|hit| seen.insert(hit.frame_id))
@@ -836,14 +952,22 @@ impl MemoryStore {
                     .search_vec(&vector, memory.frame_count().max(1))
                     .map_err(memvid_backend_error)?
                     .into_iter()
-                    .filter(|hit| eligible.contains(&hit.frame_id))
+                    // Normalized multilingual E5 L2 distance, calibrated against cross-language and unrelated fixtures.
+                    .filter(|hit| eligible.contains(&hit.frame_id) && hit.distance <= 0.67)
                     .enumerate()
                 {
                     *scores.entry(hit.frame_id).or_default() += 1.0 / (61 + rank) as f64;
                 }
             }
             // Exact source terms and punctuation remain searchable alongside BM25.
-            let needle = text.to_lowercase();
+            let needle = text.trim().to_lowercase();
+            let identifier = !needle.contains(char::is_whitespace)
+                && (needle.contains(['_', ':', '.'])
+                    || (needle.contains('-') && text.contains(char::is_uppercase))
+                    || text
+                        .chars()
+                        .zip(text.chars().skip(1))
+                        .any(|(a, b)| a.is_lowercase() && b.is_uppercase()));
             let words = |s: &str| {
                 s.split(|c: char| !c.is_alphanumeric() && c != '_')
                     .filter(|s| !s.is_empty())
@@ -851,9 +975,34 @@ impl MemoryStore {
                     .collect::<BTreeSet<_>>()
             };
             let terms = words(&needle);
+            let maintenance = |s: &str| {
+                [
+                    "disk cleanup",
+                    "cargo clean",
+                    "free disk space",
+                    "очистка диска",
+                    "очистка кеша",
+                ]
+                .iter()
+                .any(|phrase| s.contains(phrase))
+            };
+            let maintenance_query = maintenance(&needle);
             for (frame, hit) in &candidates {
-                let fact = hit.record.decision.fact.to_lowercase();
-                if fact.contains(&needle) {
+                let fact = if identifier && hit.record.code_link.is_some() {
+                    indexed_text(&hit.record).to_lowercase()
+                } else {
+                    hit.record.decision.fact.to_lowercase()
+                };
+                if identifier {
+                    let part = |c: char| c.is_alphanumeric() || c == '_';
+                    if !fact.match_indices(&needle).any(|(i, _)| {
+                        !fact[..i].ends_with(part) && !fact[i + needle.len()..].starts_with(part)
+                    }) {
+                        scores.remove(frame);
+                        continue;
+                    }
+                    *scores.entry(*frame).or_default() += 2.0 / 61.0;
+                } else if fact.contains(&needle) {
                     *scores.entry(*frame).or_default() += 1.0 / 61.0;
                 } else if terms.len() > 1
                     && let Some(score) = scores.get_mut(frame)
@@ -861,6 +1010,20 @@ impl MemoryStore {
                 {
                     // Half a retrieval channel for complete, non-contiguous matches.
                     *score += 0.5 / 61.0;
+                }
+                if query.memory_kind.is_none()
+                    && query.task_id.is_none()
+                    && let Some(score) = scores.get_mut(frame)
+                {
+                    // Legacy cleanup notes can be stored as durable facts.
+                    if !maintenance_query && maintenance(&fact) {
+                        *score *= 0.8;
+                    }
+                    *score *= match hit.record.memory_kind {
+                        MemoryKind::Semantic | MemoryKind::Procedural => 1.0,
+                        MemoryKind::Working => 0.92,
+                        MemoryKind::Episodic => 0.90,
+                    };
                 }
             }
             candidates.retain(|(frame, _)| scores.contains_key(frame));
@@ -870,6 +1033,14 @@ impl MemoryStore {
             hit.score = scores.get(&frame).copied().unwrap_or(0.0);
             results.push(hit);
         }
+        self.finish_recall(query, results)
+    }
+
+    fn finish_recall(
+        &self,
+        query: &AgentMemoryQuery,
+        mut results: Vec<AgentMemoryHit>,
+    ) -> io::Result<AgentMemoryRecall> {
         let newest_first = query.recall.query.is_none()
             && (query.updated_since_unix_nanos.is_some()
                 || query.updated_before_unix_nanos.is_some());
@@ -1099,6 +1270,8 @@ impl MemoryStore {
         pending: PendingAgentWrite<'_>,
         versions: &[(u64, AgentMemoryRecord)],
     ) -> io::Result<()> {
+        #[cfg(unix)]
+        let before = StoreStamp::read(self);
         if let Err(error) = append(&mut memory, record, vector.clone()) {
             if capacity_exceeded(&error).is_none() {
                 return Err(pending.uncertain(error));
@@ -1120,7 +1293,28 @@ impl MemoryStore {
                 return Err(pending.uncertain(error));
             }
         }
-        self.commit_agent_write(memory, pending)
+        self.commit_agent_write(memory, pending)?;
+        #[cfg(unix)]
+        TASKS.with_borrow_mut(|index| {
+            if before.is_some() && index.stamp == before {
+                if versions.len() >= MAX_INDEXED_RECORDS {
+                    *index = TaskIndex::default();
+                    return;
+                }
+                if let Some((_, old)) = versions
+                    .iter()
+                    .rev()
+                    .find(|(_, r)| r.decision.id == record.decision.id)
+                    && let Some(task) = &old.task_id
+                    && let Some(rows) = index.tasks.get_mut(task)
+                {
+                    rows.retain(|r| r.decision.id != record.decision.id);
+                }
+                index.put(record);
+                index.stamp = StoreStamp::read(self);
+            }
+        });
+        Ok(())
     }
 
     /// Reclaim fragmented index layouts within the SDK's existing capacity.
@@ -1520,10 +1714,19 @@ impl MemoryStore {
                 expected.extend(missing.iter().cloned());
                 drop(memory);
                 memory = self.edit_agent_copy(&expected, |memory| {
+                    // Keep the entire migration in the same commit, even if the
+                    // journal would normally auto-checkpoint partway through.
+                    memory
+                        .begin_batch(memvid_core::PutManyOpts {
+                            no_raw: false,
+                            enable_enrichment: false,
+                            ..Default::default()
+                        })
+                        .map_err(memvid_backend_error)?;
                     for record in &missing {
                         append(memory, record, None)?;
                     }
-                    Ok(())
+                    memory.end_batch().map_err(memvid_backend_error)
                 })?;
             }
             for (path, _) in legacy {
@@ -2617,6 +2820,38 @@ mod tests {
     }
 
     #[test]
+    fn working_index_tracks_writes_retries_and_forget() {
+        let f = Fixture::new();
+        let mut input = f.input("first checkpoint");
+        input.memory_kind = MemoryKind::Working;
+        input.task_id = Some("focused".into());
+        let mut q = f.query(None);
+        q.memory_kind = Some(MemoryKind::Working);
+        q.task_id = input.task_id.clone();
+        let id = f
+            .store
+            .agent_record(&input, NOW)
+            .unwrap()
+            .record
+            .decision
+            .id;
+        assert!(f.store.agent_record(&input, NOW + 1).unwrap().duplicate);
+        assert_eq!(f.store.agent_recall(&q).unwrap().results.len(), 1);
+        let other = MemoryStore::open_lexical(f.store.root()).unwrap();
+        input.decision.fact = "revised checkpoint".into();
+        other
+            .agent_update(&id, 1, &input, "revised", NOW + 2)
+            .unwrap();
+        q.recall.now_unix_nanos = NOW + 3;
+        assert_eq!(
+            f.store.agent_recall(&q).unwrap().results[0].record.version,
+            2
+        );
+        other.agent_forget(&id, 2).unwrap();
+        assert!(f.store.agent_recall(&q).unwrap().results.is_empty());
+    }
+
+    #[test]
     fn clean_reads_do_not_recommit_or_change_the_store() {
         let f = Fixture::new();
         let record = f
@@ -2822,6 +3057,57 @@ mod tests {
             assert_eq!(recalled.results[1].record, current);
             assert!(recalled.results[1].score < exact.results[0].score);
         }
+    }
+
+    #[test]
+    fn maintenance_matches_stay_available_without_displacing_a_decision() {
+        let f = Fixture::new();
+        let cleanup = f
+            .store
+            .agent_record(&f.input("QuickJS-NG disk cleanup"), NOW)
+            .unwrap();
+        let design = f
+            .store
+            .agent_record(
+                &f.input(
+                    "The sandbox uses the embedded QuickJS-NG runtime for isolated evaluation.",
+                ),
+                NOW,
+            )
+            .unwrap();
+        let hits = f.store.agent_recall(&f.query(Some("QuickJS-NG"))).unwrap();
+        assert_eq!(hits.results[0].record, design.record);
+        assert_eq!(hits.results[1].record, cleanup.record);
+        let explicit = f
+            .store
+            .agent_recall(&f.query(Some("disk cleanup")))
+            .unwrap();
+        assert_eq!(explicit.results[0].record, cleanup.record);
+    }
+
+    #[test]
+    fn technical_lookup_requires_a_whole_identifier_and_ranks_decisions_first() {
+        let f = Fixture::new();
+        f.store
+            .agent_record(&f.input("Cleaned QuickJS-NG_old disk cache."), NOW)
+            .unwrap();
+        let mut task = f.input("QuickJS-NG");
+        task.memory_kind = MemoryKind::Working;
+        task.task_id = Some("cleanup".to_owned());
+        f.store.agent_record(&task, NOW).unwrap();
+        let decision = f
+            .store
+            .agent_record(
+                &f.input("Embed QuickJS-NG for the JavaScript runtime."),
+                NOW,
+            )
+            .unwrap();
+        let found = f.store.agent_recall(&f.query(Some("QuickJS-NG"))).unwrap();
+        assert_eq!(found.results.len(), 2);
+        assert_eq!(found.results[0].record, decision.record);
+        let mut only_task = f.query(Some("QuickJS-NG"));
+        only_task.memory_kind = Some(MemoryKind::Working);
+        assert_eq!(f.store.agent_recall(&only_task).unwrap().results.len(), 1);
     }
 
     #[test]
@@ -3177,6 +3463,8 @@ mod tests {
         let written = f.store.agent_record(&input, NOW).unwrap();
         let reopened = MemoryStore::open_lexical(&f.root).unwrap();
         let found = reopened.agent_recall(&f.query(Some("parse"))).unwrap();
+        let by_path = reopened.agent_recall(&f.query(Some("src/lib.rs"))).unwrap();
+        assert_eq!(by_path.results.len(), 1);
         assert_eq!(
             found.results[0].record.decision.id,
             written.record.decision.id
@@ -4285,6 +4573,42 @@ mod tests {
         let history = f.store.agent_recall(&query).unwrap().results;
         assert_eq!(history.len(), 2);
         assert!(history.iter().any(|hit| hit.record == winners[0]));
+    }
+
+    #[test]
+    #[ignore = "requires locally cached multilingual E5 weights"]
+    fn technical_queries_abstain_on_unrelated_maintenance() {
+        let mut f = Fixture::new();
+        for fact in [
+            "Cleaned the local Cargo build cache to free disk space.",
+            "Removed unused worktrees from the development disk.",
+            "Invalidate the parser cache whenever a source file changes.",
+        ] {
+            f.store.agent_record(&f.input(fact), NOW).unwrap();
+        }
+        f.store.embeddings = true;
+        assert!(
+            f.store
+                .agent_recall(&f.query(Some("Where does the graph daemon listen?")))
+                .unwrap()
+                .results
+                .is_empty()
+        );
+        assert_eq!(
+            f.store
+                .agent_recall(&f.query(Some("Когда нужно сбрасывать кеш парсера?")))
+                .unwrap()
+                .results
+                .len(),
+            1
+        );
+        assert!(
+            f.store
+                .agent_recall(&f.query(Some("QuickJS-NG")))
+                .unwrap()
+                .results
+                .is_empty()
+        );
     }
 
     #[test]

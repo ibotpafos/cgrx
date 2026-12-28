@@ -463,6 +463,75 @@ mod proof_edge_tests {
     }
 
     #[test]
+    fn freshly_published_runtime_matches_verified_reopen() {
+        let (repo, _state, _runtime, _) = refresh_fixture("fresh-open");
+        let root = repo.path();
+        fs::write(root.join("lib.ts"), "export function f() { return 1 }").unwrap();
+        fs::write(
+            root.join("ui.tsx"),
+            "import { f } from './lib'; export function App(){ return <div>{f()}</div> }",
+        )
+        .unwrap();
+        fs::write(root.join("bad.ts"), "function broken( {").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "typescript"]);
+        let state = TestDirectory::new("fresh-open-index");
+        let mut fresh =
+            Runtime::index_and_open_committed_head(root, state.path(), None, None).unwrap();
+        let mut reopened = Runtime::open(state.path()).unwrap();
+        assert_eq!(&*fresh.stored, &*reopened.stored);
+        fs::write(root.join("lib.ts"), "export function changed() {}").unwrap();
+        assert!(fresh.refresh(root).unwrap());
+        assert!(reopened.refresh(root).unwrap());
+        assert_eq!(&*fresh.stored, &*reopened.stored);
+    }
+
+    #[test]
+    fn review_charges_only_required_historical_edges() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("review-budget");
+        let root = repo.path();
+        let edge = runtime
+            .stored
+            .arcs
+            .iter()
+            .find(|edge| edge.kind == RelationKind::Calls)
+            .unwrap()
+            .clone();
+        runtime.stored.arcs.extend(std::iter::repeat_n(
+            edge,
+            RuntimeConfig::default().max_edges + 1,
+        ));
+        rebuild_query_index(&mut runtime.stored);
+        let baseline = runtime.risk_baseline();
+        let report = runtime.review_change(&baseline, root, 10).unwrap();
+        assert_eq!(report["partial"], false, "{report}");
+        assert_eq!(
+            runtime.scan_risks(&baseline, root, 10).unwrap()["partial_reason"],
+            "SCAN_BUDGET_EXCEEDED"
+        );
+
+        fs::write(
+            root.join("calls.rs"),
+            b"fn target() { let x = 1; }\nfn caller() { target(); }\n",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        let report = runtime.review_change(&baseline, root, 10).unwrap();
+        assert_eq!(report["changed_path_count"], 1);
+        assert_eq!(report["partial"], false, "{report}");
+
+        fs::remove_file(root.join("impl.rs")).unwrap();
+        runtime.refresh(root).unwrap();
+        let report = runtime.review_change(&baseline, root, 10).unwrap();
+        assert_eq!(report["partial"], false, "{report}");
+
+        fs::remove_file(root.join("calls.rs")).unwrap();
+        runtime.refresh(root).unwrap();
+        let report = runtime.review_change(&baseline, root, 10).unwrap();
+        assert_eq!(report["partial_reason"], "SCAN_BUDGET_EXCEEDED");
+    }
+
+    #[test]
     fn large_missing_import_set_detects_one_new_ignored_file() {
         let (repo, _state, mut runtime, _) = refresh_fixture("many-imports");
         let root = repo.path();
@@ -2417,12 +2486,25 @@ mod proof_edge_tests {
             "{packet}"
         );
         assert_eq!(packet["reference_hints"].as_array().unwrap().len(), 1);
+        let usages = runtime
+            .find_usages("implementation", None, &proof_scope(), 1, 10)
+            .unwrap();
+        assert_eq!(usages["total"], 0);
+        assert_eq!(
+            usages["reference_hints"][0]["symbol"], "dispatch",
+            "{usages}"
+        );
+        assert_eq!(usages["reference_hints"][0]["basis"], "identifier_only");
         let mut scope = proof_scope();
         scope.exclude.push("calls.rs".into());
         let limited = runtime
             .prepare_task_context("implementation", &scope)
             .unwrap();
         assert!(limited["reference_hints"].is_null());
+        let scoped = runtime
+            .find_usages("implementation", None, &scope, 1, 10)
+            .unwrap();
+        assert!(scoped["reference_hints"].is_null());
         // Earlier paths in another module must not crowd out local references.
         fs::create_dir(repo.path().join("aaa")).unwrap();
         fs::write(
@@ -2685,7 +2767,7 @@ mod compact_storage_tests {
         );
         assert_eq!(
             EXTRACTION_REVISION,
-            285 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
+            301 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
                 2
             } else {
                 0

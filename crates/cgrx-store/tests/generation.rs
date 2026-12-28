@@ -174,6 +174,29 @@ fn reader_rejects_a_corrupt_manifest_before_segment_access() {
 }
 
 #[test]
+fn writer_detects_segment_replacement_before_validation_and_publication() {
+    for before_validation in [true, false] {
+        let root = fixture();
+        let mut writer = GenerationWriter::begin(&root, snapshot(41)).unwrap();
+        for (name, bytes) in original_segments() {
+            writer.write_segment(name, bytes).unwrap();
+        }
+        let path = root.join(".cgrx/generations/.0000000000000041.tmp/nodes.seg");
+        if before_validation {
+            fs::write(path, b"nodes-42").unwrap();
+            assert!(writer.validate().is_err());
+            drop(writer);
+        } else {
+            writer.validate().unwrap();
+            fs::write(path, b"nodes-42").unwrap();
+            assert!(writer.publish().is_err());
+        }
+        assert!(!root.join(".cgrx/CURRENT").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn writer_rejects_invalid_segment_names_and_incomplete_manifests() {
     let root = fixture();
     let mut writer = GenerationWriter::begin(&root, snapshot(9)).unwrap();

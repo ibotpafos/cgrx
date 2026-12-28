@@ -40,7 +40,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, memory, serve, search, orient, status, check-gates, schema, skill, usage-report, ui, computer, or bench"
+            "expected index, observe, memory, serve, search, orient, status, doctor, check-gates, schema, skill, usage-report, ui, computer, or bench"
                 .to_owned(),
         );
     };
@@ -57,6 +57,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "daemon" if args.len() >= 2 => multi_repo::daemon(&args[1], &args[2..])?,
         #[cfg(unix)]
         "connect" if args.len() == 2 => multi_repo::connect(&args[1])?,
+        #[cfg(unix)]
+        "doctor" if args.len() == 3 && args[2] == "--json" => multi_repo::doctor(&args[1])?,
         "--version" | "-V" => {
             if args.len() != 1 {
                 return Err("version accepts no arguments".to_owned());
@@ -330,6 +332,8 @@ struct UsageEvent {
     ok: bool,
     latency_us: u64,
     admission_us: Option<u64>,
+    index_open_us: Option<u64>,
+    reclaim_us: Option<u64>,
     empty: Option<bool>,
     partial: Option<bool>,
     analysis_cache_hit: Option<bool>,
@@ -687,6 +691,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
     let mut repositories = BTreeSet::new();
     let mut cache_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut error_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut slow = BTreeMap::<&str, u64>::new();
     for (event, _, _) in &events {
         if let Some(id) = &event.repo_id
             && id.len() == 64
@@ -700,6 +705,20 @@ fn usage_report(args: &[String]) -> Result<(), String> {
             .filter(|v| ["hit", "miss", "eviction", "none", "reopened"].contains(v))
             .unwrap_or("legacy");
         *cache_counts.entry(cache.to_owned()).or_default() += 1;
+        if event.latency_us >= 500_000 {
+            let cause = if event.admission_us.unwrap_or(0) >= event.latency_us / 2 {
+                "admission"
+            } else if event.index_open_us.unwrap_or(0) >= event.latency_us / 2 {
+                "index_open"
+            } else if event.reclaim_us.unwrap_or(0) >= event.latency_us / 2 {
+                "reclaim"
+            } else if event.tool.starts_with("memory_") {
+                "memory_other"
+            } else {
+                "other"
+            };
+            *slow.entry(cause).or_default() += 1;
+        }
         if let Some(code) = &event.error_code
             && valid_usage_error_code(code)
         {
@@ -766,6 +785,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
         "inputs":{"files":paths.len(),"include_probes":include_probes},
         "events":events.len(),
         "ignored_events":ignored_events,
+        "slow_calls":{"threshold_us":500000,"by_phase":slow},
         "routing":{"repositories":repositories.len(),"cache_counts":cache_counts,"error_counts":error_counts},
         "sessions":seen_sessions.len(),
         "totals":{
@@ -824,8 +844,8 @@ fn managed_runtime_orient(root: &Path, args: &[String]) -> Result<(), String> {
     match runtime.refresh(&root) {
         Ok(_) => {}
         Err(error) if error.code() == "revision_changed" => {
-            Runtime::index_committed_head(&root, &state).map_err(|error| error.to_string())?;
-            runtime = Runtime::open(&state).map_err(|error| error.to_string())?;
+            runtime = Runtime::index_and_open_committed_head(&root, &state, None, None)
+                .map_err(|error| error.to_string())?;
             runtime.refresh(&root).map_err(|error| error.to_string())?;
         }
         Err(error) => return Err(error.to_string()),
@@ -1112,14 +1132,12 @@ fn open_managed_runtime_with_scip(
     state: &Path,
     scip_index: Option<&Path>,
 ) -> Result<Runtime, String> {
-    let current = state.join(".cgrx/CURRENT");
-    if scip_index.is_some() || !current.is_file() {
-        if let Some(path) = scip_index {
-            Runtime::index_committed_head_with_scip(root, state, path)
-        } else {
-            Runtime::index_committed_head(root, state)
-        }
-        .map_err(|error| error.to_string())?;
+    let build = || {
+        Runtime::index_and_open_committed_head(root, state, scip_index, None)
+            .map_err(|error| error.to_string())
+    };
+    if scip_index.is_some() || !state.join(".cgrx/CURRENT").is_file() {
+        return build();
     }
     match Runtime::open(state) {
         Err(error)
@@ -1128,13 +1146,7 @@ fn open_managed_runtime_with_scip(
                 "extraction_revision" | "scip_resolution_revision"
             ) =>
         {
-            if let Some(path) = scip_index {
-                Runtime::index_committed_head_with_scip(root, state, path)
-            } else {
-                Runtime::index_committed_head(root, state)
-            }
-            .map_err(|error| error.to_string())?;
-            Runtime::open(state).map_err(|error| error.to_string())
+            build()
         }
         result => result.map_err(|error| error.to_string()),
     }

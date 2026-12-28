@@ -655,6 +655,7 @@ dependencies = [
  "fastembed",
  "libc",
  "memvid-core",
+ "rayon",
  "serde",
  "serde_json",
  "zstd 0.14.0",

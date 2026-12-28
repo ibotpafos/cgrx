@@ -178,7 +178,11 @@ fn wait_turn(started: Instant, timeout: Duration) -> io::Result<()> {
             "active request budget exhausted",
         ));
     };
-    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    // A second project often contends only for ticket registration. Back off for occupied slots.
+    let delay = started
+        .elapsed()
+        .clamp(Duration::from_micros(250), Duration::from_millis(10));
+    std::thread::sleep(remaining.min(delay));
     Ok(())
 }
 

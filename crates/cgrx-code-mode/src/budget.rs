@@ -125,6 +125,10 @@ impl Budgeter {
             if let Some(err) = &error {
                 part["error"] = err.clone();
             }
+            if next < source.len() {
+                part["reasons"] = json!(["output_budget"]);
+                part["next_action"] = json!("read_handle");
+            }
             let encoded = serde_json::to_string(&part).map_err(|e| e.to_string())?;
             if encoded.len() <= budget || self.count_tokens(&encoded)? <= budget {
                 return Ok(part);

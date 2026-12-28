@@ -506,10 +506,13 @@ fn is_structural_keyword(value: &str) -> bool {
 }
 
 fn is_callable_candidate(language: &str, source: &str) -> bool {
-    let tokens = normalized_tokens(source);
+    callable_tokens(language, source, &normalized_tokens(source))
+}
+
+fn callable_tokens(language: &str, source: &str, tokens: &[String]) -> bool {
     match language {
-        "rust" => has_block_after_keyword(&tokens, "fn"),
-        "go" => has_block_after_keyword(&tokens, "func"),
+        "rust" => has_block_after_keyword(tokens, "fn"),
+        "go" => has_block_after_keyword(tokens, "func"),
         "python" => tokens.iter().any(|token| token == "def"),
         "java" => source.contains('(') && source.contains('{'),
         "typescript" => {
@@ -540,7 +543,10 @@ pub(super) fn example_scorer(source: &str) -> impl Fn(&str) -> u16 + use<> {
 }
 
 fn fingerprint_text(source: &str) -> RefactorFingerprint {
-    let normalized = normalized_tokens(source);
+    fingerprint_tokens(&normalized_tokens(source))
+}
+
+fn fingerprint_tokens(normalized: &[String]) -> RefactorFingerprint {
     let shingles = normalized
         .windows(SHINGLE_WIDTH)
         .map(|window| window.join("\u{1f}"))
@@ -571,33 +577,32 @@ fn build_similarity_index_cancellable(
     if cancelled() {
         return None;
     }
-    let mut exact_groups = BTreeMap::<String, Vec<u64>>::new();
+    let mut exact_groups = std::collections::HashMap::<&str, Vec<u64>>::new();
     for document in &input.documents {
         if cancelled() {
             return None;
         }
         if let Some(fingerprint) = &document.semantic_fingerprint {
             exact_groups
-                .entry(fingerprint.clone())
+                .entry(fingerprint.as_str())
                 .or_default()
                 .push(document.node_id);
         }
     }
-    exact_groups.retain(|_, members| {
-        members.sort_unstable();
-        members.dedup();
-        members.len() > 1
-    });
-
-    let mut selected = input
-        .documents
-        .iter()
-        .filter_map(|document| {
-            let language = pack_for_path(Path::new(document.path.as_str()))?.id();
-            is_callable_candidate(language, &document.search_text).then_some((document, language))
+    let exact_groups = exact_groups
+        .into_iter()
+        .filter_map(|(fingerprint, mut members)| {
+            if members.len() < 2 {
+                return None;
+            }
+            members.sort_unstable();
+            members.dedup();
+            (members.len() > 1).then(|| (fingerprint.to_owned(), members))
         })
-        .collect::<Vec<_>>();
-    selected.sort_by_key(|(document, _)| {
+        .collect();
+
+    let mut selected = input.documents.iter().collect::<Vec<_>>();
+    selected.sort_by_key(|document| {
         (
             document.path.as_str(),
             document.span_start,
@@ -605,29 +610,46 @@ fn build_similarity_index_cancellable(
             document.node_id,
         )
     });
-    let documents_total = selected.len();
-    let documents_truncated = selected.len() > BACKGROUND_DOCUMENT_LIMIT;
-    selected.truncate(BACKGROUND_DOCUMENT_LIMIT);
-
-    let documents = selected
-        .iter()
-        .map(|(document, language)| SimilarityDocument {
+    let mut documents_total = 0;
+    let mut documents = Vec::new();
+    let mut fingerprints = Vec::new();
+    let mut fingerprint_ids = Vec::new();
+    // Share repeated normalized bodies without retaining a second unbounded token index.
+    let mut templates = BTreeMap::new();
+    for document in selected {
+        if cancelled() {
+            return None;
+        }
+        let Some(pack) = pack_for_path(Path::new(document.path.as_str())) else {
+            continue;
+        };
+        let language = pack.id();
+        let tokens = normalized_tokens(&document.search_text);
+        if !callable_tokens(language, &document.search_text, &tokens) {
+            continue;
+        }
+        documents_total += 1;
+        if documents_total > BACKGROUND_DOCUMENT_LIMIT {
+            continue;
+        }
+        documents.push(SimilarityDocument {
             node_id: document.node_id,
-            language: (*language).to_owned(),
-        })
-        .collect::<Vec<_>>();
-    let fingerprints = selected
-        .iter()
-        .map(|(document, language)| {
-            (!cancelled()).then(|| (*language, fingerprint_text(&document.search_text)))
-        })
-        .collect::<Option<Vec<_>>>()?;
-
-    if cancelled() {
-        return None;
+            language: language.to_owned(),
+        });
+        let key = (language, tokens);
+        let id = templates.get(&key).copied().unwrap_or(fingerprints.len());
+        if id == fingerprints.len() {
+            fingerprints.push((language, fingerprint_tokens(&key.1)));
+            if templates.len() < 1024 && key.1.len() <= 64 {
+                templates.insert(key, id);
+            }
+        }
+        fingerprint_ids.push(id);
     }
+    let documents_truncated = documents_total > BACKGROUND_DOCUMENT_LIMIT;
     let mut buckets = BTreeMap::<(&str, &str), Vec<usize>>::new();
-    for (index, (language, fingerprint)) in fingerprints.iter().enumerate() {
+    for (index, id) in fingerprint_ids.iter().enumerate() {
+        let (language, fingerprint) = &fingerprints[*id];
         if cancelled() {
             return None;
         }
@@ -675,13 +697,14 @@ fn build_similarity_index_cancellable(
         .iter()
         .enumerate()
         .map(|(index, document)| (document.node_id, index))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<std::collections::HashMap<_, _>>();
     let live_nodes = input
         .documents
         .iter()
         .map(|document| document.node_id)
-        .collect::<BTreeSet<_>>();
-    let mut functional_buckets = BTreeMap::<(&str, RelationKind, u64), Vec<usize>>::new();
+        .collect::<std::collections::HashSet<_>>();
+    let mut functional_buckets =
+        std::collections::HashMap::<(&str, RelationKind, u64), Vec<usize>>::new();
     for arc in &input.arcs {
         if cancelled() {
             return None;
@@ -711,7 +734,10 @@ fn build_similarity_index_cancellable(
             .or_default()
             .push(source_index);
     }
-    let mut ordered_functional_buckets = functional_buckets.into_iter().collect::<Vec<_>>();
+    let mut ordered_functional_buckets = functional_buckets
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+        .collect::<Vec<_>>();
     ordered_functional_buckets.sort_by(|left, right| {
         left.1
             .len()
@@ -745,13 +771,16 @@ fn build_similarity_index_cancellable(
     }
     let functional_inspected_pairs = raw_functional_pairs.len();
     let compact = compact_fingerprints(&fingerprints);
+    let score = |a: usize, b: usize| {
+        compact_similarity(&compact[fingerprint_ids[a]], &compact[fingerprint_ids[b]])
+    };
     let mut functional_pairs = raw_functional_pairs
         .into_iter()
         .map(|(left_index, right_index)| {
             (!cancelled()).then(|| SimilarityPair {
                 left_node_id: documents[left_index].node_id,
                 right_node_id: documents[right_index].node_id,
-                basis: compact_similarity(&compact[left_index], &compact[right_index]),
+                basis: score(left_index, right_index),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -763,7 +792,7 @@ fn build_similarity_index_cancellable(
             (!cancelled()).then(|| SimilarityPair {
                 left_node_id: documents[left_index].node_id,
                 right_node_id: documents[right_index].node_id,
-                basis: compact_similarity(&compact[left_index], &compact[right_index]),
+                basis: score(left_index, right_index),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -1172,6 +1201,8 @@ impl Runtime {
 
     pub fn cancel_pending_similarity(&mut self) {
         self.similarity_background.cancel_pending();
+        self.stored.task_terms.take();
+        self.stored.intelligence.take();
     }
 
     pub(super) fn schedule_similarity_index_rebuild(&self) {

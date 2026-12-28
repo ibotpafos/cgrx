@@ -14,20 +14,71 @@ pub(crate) static TYPESCRIPT: TypeScript = TypeScript;
 
 pub(crate) struct TypeScript;
 
+#[test]
+fn shared_ts_tree_preserves_symbols_imports_and_errors() {
+    for (path, source) in [
+        (
+            "main.ts",
+            r#"import { f } from "./dep"; export function run() { return f() }"#,
+        ),
+        ("ui.tsx", r#"export const App = () => <div>Hello</div>"#),
+        ("bad.ts", "function broken( {"),
+        ("type.ts", r#"const mod = load<typeof import("./foo")>();"#),
+    ] {
+        let bytes = source.as_bytes();
+        let (extraction, facts) = ts_imports::extract_with_facts(path, bytes).unwrap();
+        assert_eq!(
+            extraction,
+            TYPESCRIPT
+                .extract(std::path::Path::new(path), bytes)
+                .unwrap()
+        );
+        assert_eq!(facts, ts_imports::TsFileFacts::parse(path, bytes));
+    }
+}
+
+#[test]
+fn import_type_arguments_keep_the_runtime_call() {
+    let source =
+        br#"async function run() { const actual = await load<typeof import("./module")>(); }"#;
+    let mut parser = Parser::new();
+    parser.set_language(&TYPESCRIPT.language()).unwrap();
+    let tree = parse_typescript(&mut parser, source).unwrap();
+    let root = tree.root_node();
+    assert!(!root.has_error(), "{}", root.to_sexp());
+    let start = source.windows(4).position(|w| w == b"load").unwrap();
+    let name = root.descendant_for_byte_range(start, start + 4).unwrap();
+    assert_eq!(name.parent().unwrap().kind(), "call_expression");
+    for bad in [
+        r#"load<typeof import(value)>()"#,
+        r#"load<typeof import("m")>(); const = ;"#,
+    ] {
+        assert!(
+            parse_typescript(&mut parser, bad.as_bytes())
+                .unwrap()
+                .root_node()
+                .has_error()
+        );
+    }
+}
+
 fn parse_typescript(parser: &mut Parser, source: &[u8]) -> Option<Tree> {
     let tree = parser.parse(source, None)?;
     if !tree.root_node().has_error() {
         return Some(tree);
     }
 
-    // The grammar recovers tag<T>`...` as an instantiation with a missing
-    // non-null assertion. Type arguments are erased at runtime. Blank only
-    // these proven ranges for a second parse while preserving byte offsets.
+    // Type arguments are erased at runtime. Blank only recognized grammar
+    // errors for a second parse while preserving byte offsets.
     let mut ranges = Vec::new();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
         if node.is_error() {
-            return Some(tree);
+            let Some(range) = import_type_arguments(node, source) else {
+                return Some(tree);
+            };
+            ranges.push(range);
+            continue;
         }
         if node.is_missing() {
             let Some(types) = tagged_template_type_arguments(node) else {
@@ -56,6 +107,29 @@ fn parse_typescript(parser: &mut Parser, source: &[u8]) -> Option<Tree> {
         .or(Some(tree))
 }
 
+// The grammar can read load<typeof import("m")>() as a comparison followed
+// by an unexpected >(). Only recover a single literal module type.
+fn import_type_arguments(error: Node<'_>, source: &[u8]) -> Option<std::ops::Range<usize>> {
+    if source.get(error.byte_range())? != b">()" {
+        return None;
+    }
+    let prev = error.prev_named_sibling()?;
+    let binary = prev.child_by_field_name("value").unwrap_or(prev);
+    let op = binary.child_by_field_name("operator")?;
+    let right = binary.child_by_field_name("right")?;
+    let import = right.child_by_field_name("argument")?;
+    let args = import.child_by_field_name("arguments")?;
+    (binary.kind() == "binary_expression"
+        && op.kind() == "<"
+        && right.child_by_field_name("operator")?.kind() == "typeof"
+        && import.child_by_field_name("function")?.kind() == "import"
+        && args.named_child_count() == 1
+        && args.named_child(0)?.kind() == "string"
+        && !binary.has_error()
+        && binary.end_byte() == error.start_byte())
+    .then_some(op.start_byte()..error.start_byte() + 1)
+}
+
 fn tagged_template_type_arguments(missing: Node<'_>) -> Option<Node<'_>> {
     let assertion = missing.parent()?;
     let call = assertion.parent()?;
@@ -73,28 +147,8 @@ fn tagged_template_type_arguments(missing: Node<'_>) -> Option<Node<'_>> {
         .then_some(types)
 }
 
-impl LanguagePack for TypeScript {
-    fn id(&self) -> &'static str {
-        "typescript"
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["ts", "tsx"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-    }
-
-    fn language_for_path(&self, path: &std::path::Path) -> Language {
-        if path.extension().and_then(|extension| extension.to_str()) == Some("tsx") {
-            tree_sitter_typescript::LANGUAGE_TSX.into()
-        } else {
-            self.language()
-        }
-    }
-
-    fn extract(&self, path: &std::path::Path, source: &[u8]) -> Result<Extraction, ExtractError> {
+impl TypeScript {
+    fn parse_tree(&self, path: &std::path::Path, source: &[u8]) -> Result<Tree, ExtractError> {
         if path.is_absolute() {
             return Err(ExtractError::AbsolutePath);
         }
@@ -102,7 +156,10 @@ impl LanguagePack for TypeScript {
         parser
             .set_language(&self.language_for_path(path))
             .map_err(|_| ExtractError::ParserLanguage)?;
-        let tree = parse_typescript(&mut parser, source).ok_or(ExtractError::ParseFailed)?;
+        parse_typescript(&mut parser, source).ok_or(ExtractError::ParseFailed)
+    }
+
+    fn extract_tree(&self, tree: &Tree, source: &[u8]) -> Extraction {
         let context = LexicalContext::new(tree.root_node(), source);
         let reference_imports = type_reference_imports(tree.root_node(), source);
         let classes = class_declaration_spans(tree.root_node(), source);
@@ -204,7 +261,33 @@ impl LanguagePack for TypeScript {
             },
         );
         normalize_extraction(&mut extraction);
-        Ok(extraction)
+        extraction
+    }
+}
+
+impl LanguagePack for TypeScript {
+    fn id(&self) -> &'static str {
+        "typescript"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["ts", "tsx"]
+    }
+
+    fn language(&self) -> Language {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+    }
+
+    fn language_for_path(&self, path: &std::path::Path) -> Language {
+        if path.extension().and_then(|extension| extension.to_str()) == Some("tsx") {
+            tree_sitter_typescript::LANGUAGE_TSX.into()
+        } else {
+            self.language()
+        }
+    }
+
+    fn extract(&self, path: &std::path::Path, source: &[u8]) -> Result<Extraction, ExtractError> {
+        Ok(self.extract_tree(&self.parse_tree(path, source)?, source))
     }
 
     fn classify(&self, node: Node<'_>, source: &[u8], extraction: &mut Extraction) {

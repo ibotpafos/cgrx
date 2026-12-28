@@ -134,6 +134,83 @@ impl Drop for McpClient {
 }
 
 #[test]
+fn documented_turns_work_with_both_response_profiles() {
+    let repo = temp_dir("cgrx-cm-docs");
+    init_git_repo(
+        &repo,
+        &[
+            (
+                "service.py",
+                "def Router():\n    return 1\ndef invokeRouter():\n    return Router()\n",
+            ),
+            (
+                "hints.py",
+                "def callback():\n    pass\ndef dispatch(obj):\n    obj.callback()\n",
+            ),
+        ],
+    );
+    let examples: Vec<Value> = include_str!("../docs/code-mode.md")
+        .split("### Example multi-turn session")
+        .nth(1)
+        .unwrap()
+        .split("## In-REPL API")
+        .next()
+        .unwrap()
+        .split("```json\n")
+        .skip(1)
+        .map(|s| serde_json::from_str(s.split("```").next().unwrap()).unwrap())
+        .collect();
+    assert_eq!(examples.len(), 2);
+    for profile in ["full", "token-efficient"] {
+        let mut client = McpClient::spawn(
+            &[
+                "serve",
+                "--multi-repo",
+                "--toolset",
+                "full",
+                "--response-profile",
+                profile,
+            ],
+            &[],
+        );
+        let mut first = examples[0].clone();
+        first["repo"] = json!(repo);
+        let result = client.call("execute", first);
+        assert_eq!(result["result"]["top"], "Router", "{result}");
+        assert_eq!(result["result"]["outlineCount"], 2, "{result}");
+        let usages = client.call("execute", examples[1].clone());
+        assert_eq!(usages["result"]["callers"], 1, "{usages}");
+        let page = client.call(
+            "execute",
+            json!({"code":"(await cgrx.search({query:'Router', limit:1})).page.has_more"}),
+        );
+        assert_eq!(page["partial"], true, "{page}");
+        assert_eq!(page["reasons"], json!(["pagination"]));
+        assert_eq!(page["next_action"], "fetch_next_page");
+        let hints = client.call(
+            "execute",
+            json!({"code":
+            "await cgrx.usages({symbol:'callback', path:'hints.py'})"}),
+        );
+        assert_eq!(
+            hints["result"]["reference_hints"][0]["basis"], "call_syntax",
+            "{hints}"
+        );
+        assert_eq!(
+            hints["result"]["reference_hints"][0]["confidence"],
+            "unverified"
+        );
+        assert_eq!(
+            hints["result"]["total"]
+                .as_u64()
+                .or_else(|| hints["result"]["n"].as_u64()),
+            Some(0)
+        );
+    }
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
 fn multi_repo_defaults_to_code_mode_with_stateful_repl_and_memory() {
     let dir = temp_dir("cgrx-cm-multi");
     let repo = dir.join("app");
@@ -204,6 +281,7 @@ fn multi_repo_defaults_to_code_mode_with_stateful_repl_and_memory() {
         }),
     );
     assert_eq!(big["truncated"], true);
+    assert_eq!(big["next_action"], "read_handle");
     let handle = big["handle"].as_str().unwrap().to_owned();
     let mut combined = big["json"].as_str().unwrap().to_owned();
     let mut next = big["next"].as_u64();
@@ -306,8 +384,17 @@ fn daemon_isolates_per_client_repl_and_supports_cross_repo_scripting() {
         &[("b.ts", "export function betaFn() { return 2; }\n")],
     );
 
+    let registry = dir.join("projects.json");
+    fs::write(&registry, json!([repo_a, repo_b]).to_string()).unwrap();
     let mut daemon = Command::new(binary())
-        .args(["daemon", sock.to_str().unwrap(), "--toolset", "standard"])
+        .args([
+            "daemon",
+            sock.to_str().unwrap(),
+            "--toolset",
+            "standard",
+            "--registry",
+            registry.to_str().unwrap(),
+        ])
         .env("CGRX_MEMORY_EMBEDDINGS", "off")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

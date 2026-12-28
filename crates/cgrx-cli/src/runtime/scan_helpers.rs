@@ -1225,6 +1225,7 @@ pub(super) fn rebuild_document_arcs(
         &stored.ts_files,
         &stored.ts_resolution_configs,
         paths,
+        false,
     );
 
     arcs.extend(super::containment::syntax_containment_arcs_for(

@@ -28,6 +28,7 @@ pub(super) struct LiveReview<'a, 'b> {
     pub gaps: &'a mut BTreeSet<(String, String)>,
     pub coverage: &'a CoverageGapIndex,
     pub budget_exceeded: bool,
+    pub offset: usize,
 }
 
 pub(super) fn summarize(
@@ -52,11 +53,14 @@ pub(super) fn summarize(
     let mut ambiguous = false;
     // At the symbol cap, a missing counterpart can be outside the scan.
     // Matched definitions still have both sides of the comparison.
-    let cap = RuntimeConfig::default().max_documents;
-    let baseline_full = baseline.partial && baseline.symbols.len() >= cap;
     let current_full = live.budget_exceeded;
     let mut targets = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut total_changes = 0;
     let mut add = |path, symbol, kind: &str, contract: Option<bool>| {
+        total_changes += 1;
+        if total_changes <= live.offset {
+            return;
+        }
         if changes.len() >= limit {
             truncated = true;
             return;
@@ -88,7 +92,7 @@ pub(super) fn summarize(
             if previous.contains_key(&(path, symbol)) {
                 continue;
             }
-            if docs.len() == 1 && !baseline_full {
+            if docs.len() == 1 && !baseline.symbols_truncated {
                 add(path, symbol, "added", None);
             } else {
                 ambiguous = true;
@@ -232,7 +236,7 @@ pub(super) fn summarize(
         .map(|(path, basis)| (basis, path))
         .collect();
     tests.sort_unstable();
-    json!({"changes":changes,"warnings":warnings,"consumers":consumers,
+    json!({"changes":changes,"total_changes":total_changes,"warnings":warnings,"consumers":consumers,
         "tests":tests.iter().take(limit).map(|(basis,path)|json!({"path":path,"basis":basis})).collect::<Vec<_>>(),
         "ambiguous_symbols":ambiguous,"truncated":truncated,
         "limitations":"Review candidates only. Import and filename hints do not prove calls. Tests not run."})
