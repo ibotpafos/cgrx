@@ -5,6 +5,8 @@ use super::super::{
 };
 use super::*;
 
+mod file_evidence;
+
 // Static wiring tests can mention a path without importing its symbols.
 // Query tracked tests only, without invoking text conversion drivers.
 fn literal_tests(root: &Path, path: &str) -> Vec<String> {
@@ -46,7 +48,7 @@ impl Runtime {
         root: &Path,
         report: &mut Value,
         limit: usize,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         let changed: BTreeSet<_> = report["changed_paths"]
             .as_array()
             .unwrap()
@@ -58,13 +60,22 @@ impl Runtime {
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
-            .filter(|p| !p.ends_with('/'))
             .collect();
+        fallback.extend(changed.iter().copied().filter(|path| {
+            let path = Path::new(path);
+            super::super::file_only_path(path) || file_evidence::format(path).is_some()
+        }));
         fallback.extend(
-            changed
+            report["coverage_gaps"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .copied()
-                .filter(|p| super::super::file_only_path(Path::new(p))),
+                .filter_map(|gap| match gap["code"].as_str()? {
+                    "UNINDEXED_CHANGED_PATH" | "EXCLUDED_PATH" | "PARSER_ERROR_RANGE" => {
+                        gap["path"].as_str()
+                    }
+                    _ => None,
+                }),
         );
         for path in &self.stored.coverage.excluded_paths {
             if changed.contains(path.as_str()) {
@@ -73,29 +84,57 @@ impl Runtime {
         }
         let mut errors = Vec::new();
         for r in &self.stored.coverage.parser_error_ranges {
-            if changed.contains(r.path.as_str()) {
+            if report["site_coverage"]["cleared_parser_paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|p| p == &r.path))
+            {
+                continue;
+            }
+            if changed.contains(r.path.as_str()) || fallback.contains(r.path.as_str()) {
                 fallback.insert(&r.path);
                 if errors.len() <= limit {
                     errors.push(json!({"path":r.path,"start":r.start,"end":r.end}));
                 }
             }
         }
-        let mut files = Vec::new();
+        let mut counts = BTreeMap::new();
         let base = report["base_revision"].as_str().unwrap();
-        if !fallback.is_empty() && base != super::super::git_helpers::UNBORN_REVISION {
-            let stats = git_bytes(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--numstat",
-                    "-z",
-                    base,
-                    "--",
-                ],
-            )?;
+        let page: BTreeSet<_> = changed
+            .iter()
+            .copied()
+            .chain(
+                report["unindexed_changed_paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str),
+            )
+            .collect();
+        let evidence_paths: BTreeSet<_> = page.union(&fallback).copied().collect();
+        if !evidence_paths.is_empty() && base != super::super::git_helpers::UNBORN_REVISION {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--numstat",
+                "-z",
+                base,
+                "--",
+            ];
+            let fixed_args = args.len();
+            args.extend(
+                evidence_paths
+                    .iter()
+                    .copied()
+                    .filter(|path| !path.ends_with('/')),
+            );
+            let stats = if args.len() > fixed_args {
+                git_bytes(root, &args)?
+            } else {
+                Vec::new()
+            };
             for record in stats.split(|b| *b == 0) {
                 let Ok(row) = std::str::from_utf8(record) else {
                     continue;
@@ -106,23 +145,68 @@ impl Runtime {
                 else {
                     continue;
                 };
-                if fallback.contains(path) {
-                    files.push(json!({"path":path,"basis":"git_numstat","added":added.parse::<u64>().ok(),"deleted":deleted.parse::<u64>().ok()}));
-                    if files.len() > limit {
-                        break;
-                    }
+                if evidence_paths.contains(path) {
+                    counts.insert(
+                        path.to_owned(),
+                        (added.parse::<u64>().ok(), deleted.parse::<u64>().ok()),
+                    );
                 }
             }
         }
-        if files.len() > limit || errors.len() > limit {
+        let mut budget = EVIDENCE_BYTES;
+        let reader = file_evidence::Reader::new(root);
+        // Gap pages advance independently. Keep their Git counts for file_changes,
+        // but emit inventory rows only on the owning path page.
+        let evidence: Vec<_> = page
+            .into_iter()
+            .map(|path| {
+                let stats = counts.get(path);
+                let mut row = if stats.is_none() || fallback.contains(path) {
+                    reader.observe(path, &mut budget)
+                } else {
+                    json!({})
+                };
+                if let Some((added, deleted)) = stats {
+                    row["basis"] = json!("git_numstat");
+                    row["added"] = json!(added);
+                    row["deleted"] = json!(deleted);
+                }
+                row["path"] = json!(path);
+                row
+            })
+            .collect();
+        let files: Vec<_> = fallback.into_iter().map(|path| {
+            let (kind, verification_hint) = if path.starts_with(".github/workflows/")
+                && (path.ends_with(".yml") || path.ends_with(".yaml"))
+            {
+                ("ci_workflow", "Validate workflow syntax and review triggers, permissions, and affected jobs.")
+            } else if Path::new(path).file_name().is_some_and(|name| name == "CMakeLists.txt")
+                || path.ends_with(".cmake")
+            {
+                ("cmake", "Configure and build the affected targets, then run their tests.")
+            } else if path.ends_with('/') {
+                ("untracked_directory", "Review the untracked directory separately.")
+            } else if changed.contains(path) {
+                ("file", "Review the file and run the applicable repository checks.")
+            } else {
+                ("unindexed", "Review the file and run the applicable repository checks.")
+            };
+            let (basis, (added, deleted)) = counts.get(path).copied()
+                .map_or(("path_only", (None, None)), |counts| ("git_numstat", counts));
+            json!({"path":path,"basis":basis,"kind":kind,"added":added,"deleted":deleted,
+                "verification_hint":verification_hint,"verification_status":"unverified"})
+        }).collect();
+        let omitted_errors = errors.len() > limit;
+        if omitted_errors {
+            report.as_object_mut().unwrap().remove("pagination_only");
             report["truncated"] = json!(true);
             report["partial"] = json!(true);
-            files.truncate(limit);
             errors.truncate(limit);
         }
+        report["file_evidence"] = json!(evidence);
         report["file_changes"] = json!(files);
         report["parser_error_ranges"] = json!(errors);
-        Ok(())
+        Ok(omitted_errors)
     }
 
     pub fn review_change(
@@ -131,7 +215,7 @@ impl Runtime {
         root: &Path,
         limit: usize,
     ) -> Result<Value, RuntimeError> {
-        let report = self.analyze_change_impact(baseline, root, limit)?;
+        let report = self.scan_changes(baseline, root, limit, ScanMode::Review, None, None)?;
         self.enrich_review(root, limit, report)
     }
 
@@ -141,7 +225,7 @@ impl Runtime {
         limit: usize,
         mut report: Value,
     ) -> Result<Value, RuntimeError> {
-        self.review_file_coverage(root, &mut report, limit)?;
+        let mut incomplete = self.review_file_coverage(root, &mut report, limit)?;
         let stored = &*self.stored;
         let mut reader = EvidenceReader {
             root,
@@ -164,7 +248,6 @@ impl Runtime {
         }
         let mut gaps = BTreeSet::new();
         let mut pairs = BTreeSet::new();
-        let mut incomplete = false;
         let mut extra_tests = BTreeSet::new();
         for change in report["changes"].as_array().unwrap() {
             let path = change["path"].as_str().unwrap();
@@ -284,8 +367,60 @@ impl Runtime {
             incomplete = true;
         }
         if incomplete {
+            report.as_object_mut().unwrap().remove("pagination_only");
             report["partial"] = json!(true);
         }
+        let text_paths: BTreeSet<_> = report["file_evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|file| file["binary"] == false)
+            .filter_map(|file| file["path"].as_str().map(str::to_owned))
+            .collect();
+        let mut critical = 0;
+        let mut incidental = 0;
+        for field in ["coverage_gaps", "page_gaps"] {
+            if let Some(gaps) = report[field].as_array_mut() {
+                for gap in gaps {
+                    // Only conventional root documentation has a low-risk path signal.
+                    let documentation = matches!(
+                        gap["path"].as_str(),
+                        Some("README.md" | "CONTRIBUTING.md" | "CHANGELOG.md")
+                    ) && matches!(
+                        gap["code"].as_str(),
+                        Some("EXCLUDED_PATH" | "UNINDEXED_CHANGED_PATH")
+                    ) && gap["path"]
+                        .as_str()
+                        .is_some_and(|path| text_paths.contains(path));
+                    gap["criticality"] = json!(if documentation {
+                        incidental += 1;
+                        "incidental"
+                    } else {
+                        critical += 1;
+                        "critical"
+                    });
+                }
+            }
+        }
+        let unresolved = incomplete
+            || report["ambiguous_symbols"] == true
+            || report["page_gap_count"].as_u64().unwrap_or(0)
+                > report["page_gaps"].as_array().map_or(0, Vec::len) as u64
+            || (report["truncated"] == true && report["next_cursor"].is_null())
+            || (report["partial"] == true
+                && report["next_cursor"].is_null()
+                && report["coverage_gap_count"] == 0
+                && critical + incidental == 0);
+        // Counts cover emitted gap rows. Completeness refers to classification only.
+        report["review_precision"] = json!({
+            "critical_gaps": critical,
+            "incidental_gaps": incidental,
+            "unresolved": unresolved,
+            "complete": !unresolved
+                && report["next_cursor"].is_null()
+                && report["coverage_gap_count"].as_u64().unwrap_or(0)
+                    == report["coverage_gaps"].as_array().map_or(0, Vec::len) as u64,
+        });
         report["findings"] = json!(findings);
         report["status"] = json!(if report["partial"] == true {
             "partial"

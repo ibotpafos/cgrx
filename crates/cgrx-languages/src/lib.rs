@@ -11,6 +11,7 @@ mod pack;
 mod python;
 mod rust;
 mod swift;
+pub use swift::swift_module_dependencies;
 mod typescript;
 
 // The PHP prototype has not met the production evidence contract either; it
@@ -32,6 +33,7 @@ pub const EXPERIMENTAL_SWIFT_ENABLED: bool = true;
 pub const EXPERIMENTAL_JAVASCRIPT_ENABLED: bool = cfg!(feature = "experimental-javascript");
 
 pub use call_targets::{SwiftCompilerSites, call_target_spans, swift_compiler_sites};
+pub use cpp::CppMemberCall;
 pub use go::{GoCallableKind, GoCallableType, go_callable_type};
 pub use python::{PythonFileFacts, PythonImportBinding};
 pub use rust::RustFileFacts;

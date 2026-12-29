@@ -12,6 +12,154 @@ use serde_json::Value;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn automatic_typescript_calls_invalidate_when_only_a_dependency_changes() {
+    if std::env::var_os("CGRX_TEST_AUTO_CALLS").is_none() {
+        if Command::new("tsc").arg("--version").output().is_err() {
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "automatic_typescript_calls_invalidate_when_only_a_dependency_changes",
+            ])
+            .env("CGRX_TEST_AUTO_CALLS", "1")
+            .env("CGRX_AUTO_COMPILER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let repo = TestDirectory::new("ts-auto-repo");
+    let state = TestDirectory::new("ts-auto-graph");
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("class.ts"), "export class A { static run() {} }").unwrap();
+    fs::write(root.join("barrel.ts"), "export { A } from './class';").unwrap();
+    fs::write(
+        root.join("a.tsx"),
+        "import { A as Alias } from './barrel'; export function f() { Alias.run(); }",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    Runtime::index(root, state.path()).unwrap();
+    let mut runtime = Runtime::open(state.path()).unwrap();
+    runtime.refresh(root).unwrap();
+    assert_eq!(
+        runtime.auto_compiler_status()["edges"],
+        1,
+        "{}",
+        runtime.auto_compiler_status()
+    );
+    runtime.refresh(root).unwrap();
+    assert_eq!(runtime.auto_compiler_status()["edges"], 1);
+    fs::write(root.join("barrel.ts"), "export const A = {};").unwrap();
+    runtime.refresh(root).unwrap();
+    assert_eq!(runtime.auto_compiler_status()["edges"], 0);
+    fs::write(root.join("barrel.ts"), "export { A } from './class';").unwrap();
+    runtime.refresh(root).unwrap();
+    assert_eq!(runtime.auto_compiler_status()["edges"], 1);
+    fs::remove_file(root.join("class.ts")).unwrap();
+    runtime.refresh(root).unwrap();
+    assert_eq!(runtime.auto_compiler_status()["edges"], 0);
+}
+
+#[test]
+fn typescript_compiler_calls_bind_only_concrete_receivers() {
+    if Command::new("tsc").arg("--version").output().is_err() {
+        return;
+    }
+    let repo = TestDirectory::new("ts-repo");
+    let state = TestDirectory::new("ts-graph");
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("a.ts"), "class A { static run() {} work() {} }\nfunction f(a: A) { /* 🎧 */ A.run(); new A().work(); a.work(); }").unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    Runtime::index(root, state.path()).unwrap();
+    let before = Runtime::open(state.path())
+        .unwrap()
+        .check_index_coverage(&["a.ts".to_owned()], &[], 0, 100)
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cgrx"))
+        .arg("index")
+        .arg("--root")
+        .arg(root)
+        .arg("--state")
+        .arg(state.path())
+        .args(["--json", "--compiler-calls", "a.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["scip_edges"], 2, "{report}");
+    let runtime = Runtime::open(state.path()).unwrap();
+    let coverage = runtime
+        .check_index_coverage(&["a.ts".to_owned()], &[], 0, 100)
+        .unwrap();
+    let gaps = &coverage["paths"][0];
+    assert_eq!(
+        gaps["gap_count"].as_u64().unwrap() + 2,
+        before["paths"][0]["gap_count"],
+        "{coverage}"
+    );
+    assert!(
+        gaps["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["location"] == "a.ts:93-101")
+    );
+    let scope = Scope {
+        include: vec!["**".into()],
+        exclude: vec![],
+        relation_kinds: vec![RelationKind::Calls],
+        max_depth: 2,
+    };
+    let trace = runtime
+        .trace_path("f", Some("a.ts"), "callees", 1, &scope, 20)
+        .unwrap();
+    let mut names: Vec<_> = trace["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["symbol"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["A", "run", "work"]);
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {

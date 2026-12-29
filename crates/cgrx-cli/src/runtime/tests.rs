@@ -479,11 +479,80 @@ mod proof_edge_tests {
         let mut fresh =
             Runtime::index_and_open_committed_head(root, state.path(), None, None).unwrap();
         let mut reopened = Runtime::open(state.path()).unwrap();
+        let mut reconstructed = Runtime::read_verified_index(state.path(), false).unwrap();
+        normalize_stored(&mut reconstructed);
+        let reconstructed = Runtime::from_verified_index(state.path(), reconstructed);
+        assert_eq!(&*reopened.stored, &*reconstructed.stored);
         assert_eq!(&*fresh.stored, &*reopened.stored);
         fs::write(root.join("lib.ts"), "export function changed() {}").unwrap();
         assert!(fresh.refresh(root).unwrap());
         assert!(reopened.refresh(root).unwrap());
         assert_eq!(&*fresh.stored, &*reopened.stored);
+    }
+
+    #[test]
+    fn oversized_history_keeps_changed_file_sites() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("review-sites");
+        let path = repo.path().join("calls.rs");
+        let body = "fn target() -> u32 { 1 }\ntrait Service { fn run(&self); }\nfn other(s: &dyn Service) { s.run(); }\n";
+        fs::write(&path, body).unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        let mut history = runtime.stored.clone();
+        history
+            .coverage
+            .dynamic_dispatch
+            .extend(std::iter::repeat_n(
+                "elsewhere.rs:0-1".to_owned(),
+                RuntimeConfig::default().max_documents,
+            ));
+        fs::write(path, body.replace("{ 1 }", "{ 222 }")).unwrap();
+        runtime.refresh(repo.path()).unwrap();
+        let baseline = risks::RiskBaseline::from_stored(&history, Some(&runtime.stored));
+        let report = runtime.review_change(&baseline, repo.path(), 10).unwrap();
+        assert_eq!(report["site_coverage"]["unchanged_dynamic"], 1, "{report}");
+    }
+
+    #[test]
+    fn historical_review_prioritizes_changed_targets() {
+        let (repo, _state, mut runtime, _) = refresh_fixture("review-priority");
+        let root = repo.path();
+        fs::write(
+            root.join("impl.rs"),
+            "fn other() {} fn consumer() { other(); }",
+        )
+        .unwrap();
+        runtime.refresh(root).unwrap();
+        let mut history = runtime.stored.clone();
+        let calls: Vec<_> = history
+            .arcs
+            .iter()
+            .filter(|e| e.kind == RelationKind::Calls)
+            .cloned()
+            .collect();
+        assert_eq!(calls.len(), 2);
+        let removed = &calls[1];
+        let path = history
+            .documents
+            .iter()
+            .find(|d| d.node_id == removed.target)
+            .unwrap()
+            .path
+            .clone();
+        history.arcs.extend(std::iter::repeat_n(
+            calls[0].clone(),
+            RuntimeConfig::default().max_edges,
+        ));
+        history.arcs.sort();
+        rebuild_query_index(&mut history);
+        fs::remove_file(root.join(path)).unwrap();
+        runtime.refresh(root).unwrap();
+        let baseline = risks::RiskBaseline::from_stored(&history, Some(&runtime.stored));
+        let report = runtime.review_change(&baseline, root, 10).unwrap();
+        assert_eq!(report["partial"], false, "{report}");
+        assert_eq!(
+            runtime.scan_risks(&baseline, root, 10).unwrap()["partial_reason"],
+            "SCAN_BUDGET_EXCEEDED"
+        );
     }
 
     #[test]
@@ -547,6 +616,56 @@ mod proof_edge_tests {
         fs::write(root.join("lib/worker899.ts"), "export function f899() {}").unwrap();
         runtime.refresh(root).unwrap();
         assert!(runtime.stored.ts_files["lib/worker899.ts"].inventory_only);
+    }
+
+    #[test]
+    fn rust_body_refresh_matches_full_rebuild_and_preserves_pinned_evidence() {
+        use super::scan_helpers::FULL_REBUILDS;
+
+        let (repo, state, _, _) = refresh_fixture("rust-body-delta");
+        let root = repo.path();
+        let path = root.join("calls.rs");
+        let mut runtime = Runtime::open(state.path()).unwrap();
+        fs::write(
+            &path,
+            "fn target() { let _ = 1; }\nfn caller() { target(); }\n",
+        )
+        .unwrap();
+        assert!(runtime.refresh(root).unwrap());
+        let pinned = runtime.pin_graph();
+        let old_hash = pinned.stored.path_hashes["calls.rs"];
+
+        for (source, full) in [
+            (
+                "fn target() { let _ = 2; }\nfn caller() { target(); }\n",
+                false,
+            ),
+            (
+                "fn target() { let _ = 3; }\nfn caller() { target(); }\n",
+                false,
+            ),
+            (
+                "fn renamed() { let _ = 3; }\nfn caller() { target(); }\n",
+                true,
+            ),
+        ] {
+            fs::write(&path, source).unwrap();
+            FULL_REBUILDS.set(0);
+            assert!(runtime.refresh(root).unwrap());
+            assert_eq!(FULL_REBUILDS.get(), usize::from(full));
+            let mut reference = Runtime::open(state.path()).unwrap();
+            reference.stored.native_overlay = false;
+            FULL_REBUILDS.set(0);
+            assert!(reference.refresh(root).unwrap());
+            assert_eq!(FULL_REBUILDS.get(), 1);
+            assert_eq!(*runtime.stored, *reference.stored);
+            assert!(pinned.stored.arcs.iter().any(|arc| {
+                arc.kind == RelationKind::Calls
+                    && arc.evidence.as_ref().is_some_and(|evidence| {
+                        evidence.path == "calls.rs" && evidence.source_hash == old_hash
+                    })
+            }));
+        }
     }
 
     #[test]
@@ -2767,7 +2886,7 @@ mod compact_storage_tests {
         );
         assert_eq!(
             EXTRACTION_REVISION,
-            301 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
+            333 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
                 2
             } else {
                 0

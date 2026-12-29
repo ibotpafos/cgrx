@@ -4,6 +4,217 @@ For native applications use the [local Freefall window API](ui-observation.md#lo
 It shares the existing computer opt-in, worker and access checks. Start with a
 specific parameter and keep repeated observations on the same connection.
 
+## Engineering workflows
+
+See [Project commands](project-commands.md) for the CLI and [semantic edits](semantic-engine.md) for TypeScript. Use the same `cgrx.workflow` handle for consecutive delta requests.
+
+| Name | Behavior |
+|---|---|
+| `prepare` | Accepts the same options as context and enables graph intelligence. Classifies task wording heuristically. With `delta:true`, merge only `context.unchangedSections` from the last successful response to the same query. Refresh without delta after a lost response. |
+| `diagnose` | Pass a sanitized `log`. The top eight exact recurring error lines are counts, not proven root causes. The original diagnosis accompanies them. |
+| `triage` | Prioritizes retained calls and contract changes, deduplicates identical evidence, returns up to 32 items. Only explicitly verified findings can be marked verified. |
+| `verify` | Pairs review and test plan at a common base. Previews 1–8 path/symbol targets by default. `run:true` invokes configured verification checks. Gaps or inconsistent snapshots require further inspection. A full-suite recommendation never starts an extra command. |
+| `memory-audit` | Lists possible duplicate record IDs and stale references on one recall page without returning facts or deleting anything. Narrow by query/path if partial. |
+
+## Worktree tasks
+
+```js
+const job = cgrx.at(input).task.prepare({
+  intent: "fix intermittent playback errors", base: "HEAD", maxTokens: 12000
+});
+await job.analyze();
+await job.plan();
+await job.test();
+const preview = await job.verify();
+return {status:preview.status, summary:job.summary()};
+```
+
+Keep the handle in one session. Steps can be repeated after errors.
+`edit(edits)` previews a bundle and `review()` groups findings. Neither edits files.
+`test()` plans checks. The task methods `review()` and `verify()` follow up to
+18 pages of 50 changes, checking revision, snapshot and totals between pages.
+Use a fresh execute turn for a large review. The underlying 24-call turn
+budget still applies. `coverage.complete` describes pagination only. It does
+not certify semantic coverage or test execution. See [review coverage](review-coverage.md).
+Unresolved gaps remain partial. If the page limit is reached, continue with
+`review_change({base,limit:50,cursor:result.next_cursor})`.
+Both `job.verify` and the verification stage of `job.run` require
+`{run:true,confirm:true}` to execute configured targets.
+Add `remember:true` to record a successful verification as episodic memory.
+Check the returned memory status before retrying. Memory audit reports
+possible conflicts for simple key=value facts without automatically merging them.
+
+### Task execution and recovery
+
+```js
+const job = cgrx.at(input.repo).task.prepare({intent:input.intent,paths:input.paths});
+const progress = await job.run({stages:["analyze","plan","test","review","verify"]});
+return progress;
+```
+
+Stages run in the displayed order. A subset is allowed. The test stage
+plans tests. The default verification is a preview. Failed stages stop the
+sequence. A partial result persists in the summary even if a later stage
+returns successfully. For large changes, review walks the pages and verify
+checks the first page again, falling back to broader checks on gaps.
+
+Use `await job.save({key:"case",confirm:true})` for an explicit working-memory
+checkpoint. Confirm `verified` before leaving. Restore into a fresh matching
+task with `await job.restore({key:"case"})`. The checkpoint contains the last
+32 step summaries and remaining budget. Its digest binds the task, worktree,
+base revision and indexed snapshot. Files outside the index need independent
+checks. A missing or stale checkpoint leaves the job untouched. Restore never
+replays writes, restores permissions, or certifies previous checks. Resume by
+supplying the desired stages. Packets, receipts and pending edits stay session-local.
+
+To apply a previously inspected native preview in the same REPL, supply
+`input.edit_authorization = {action:"apply-and-rollback",id}` on the host
+request and call `job.run({editId:input.edit_authorization.id,run:true,confirm:true})`.
+The ID must belong to this worktree. The job applies the preview before the
+first test, review or verify stage. Verification must be last. If verification
+fails, remains incomplete, or throws, the job attempts rollback of this edit
+only. Check `edit.state`. A changed file blocks rollback. A killed process or
+turn timeout may interrupt cleanup. Inspect the worktree before retrying.
+Configure checks before use. Only the supplied edit is covered by rollback,
+never other files produced by test runners.
+
+`await job.learn({path:"src/model.ts",fact:"Check model imports",helpful:true,confirm:true})`
+records a code-linked lesson after explicit feedback. The same file and trimmed
+fact share a record. Repeated feedback is idempotent and changed feedback uses
+the current version. Incorrect lessons stay available for audit at confidence
+100 but are excluded from automatic task context. A changed file invalidates its
+previous lessons. Keep confidential data and raw logs out of facts.
+
+`pause()` blocks new steps until `resume()`. An active step can finish.
+`maxTokens` is a soft budget for step results. An oversized final result may
+exceed it. Unmeasurable results exhaust the remaining budget.
+Use `job.usage({model,input,output,usdPerMillion:[inputRate,outputRate]})`
+once per provider usage report. Missing rates make that model's cost unknown.
+These user-supplied counts are separate from step estimates.
+
+`cgrx.workflow.pack(json)` uses a dictionary when it saves tokens.
+`job.pack(json)` instead keeps up to 512 strings across calls. Append each
+`add` array to your dictionary at the given `offset`, then resolve objects
+like `{"$ref":0}` by index. The first packet can be larger. Use `{reset:true}`
+as the second argument if a packet was lost. Both forms reserve the key
+`$ref` and accept up to 262144 serialized characters.
+
+### Diagnosing incomplete results
+
+Use `const result = await job.review()` with `optimize:false` to inspect
+`result.diagnostics`. Each observed cause has a code, count and recommended
+action. Unknown omission counts are null. A complete inventory can still
+have unresolved calls. In raw `review_change`, inspect `file_evidence[].structure`
+for file formats outside the symbol graph.
+
+On a failed check, inspect `result.diagnosis` from `job.run()` and its
+bounded list of affected targets. After an applied edit, check
+`result.recovery.status`. If rollback is unconfirmed, inspect the worktree
+before retrying. Exceptions still reject the promise. Extensible errors
+carry the stage and recovery details when available.
+
+### Explicit dependencies across repositories
+
+```js
+const [consumer, provider] = input;
+return await cgrx.crossRepoGraph({
+  repos: [consumer, provider],
+  modules: [{repo:provider, language:"typescript", specifier:"@org/types"}],
+  limit: 20
+});
+```
+
+Use 2–8 distinct absolute repository roots and up to 32 exact TypeScript
+or Python module names. Omit modules for automatic TypeScript package.json name discovery in the supplied roots. Use explicit mappings for Python and ambiguous packages. An
+`IMPORTS` edge cites the consumer's import span. It does not establish
+which function ran. Inspect gaps before relying on an empty result.
+
+Use `await cgrx.dataFlow({symbol:"root",path:"src/main.ts",depth:2})`
+to follow value origins through named TypeScript functions across 1–3 call
+levels. It handles async declarations, awaited calls, const aliases, supported
+`if`/`else` branches, and `while` loops with immutable tracked bindings.
+Edges inside branches or loops describe flow at the indexed site if execution
+reaches it. A call result carries an origin only when all analyzed return paths
+agree.
+
+Argument transfers require an exact indexed call site in the same snapshot and
+a supported positional signature. A callee with unsupported body syntax can
+still receive proven arguments. Check `unknown` for gaps from unsupported
+statements, mutation, dynamic calls, or divergent returns.
+
+## Token Optimizer 4.0
+
+Reuse the same `const b=cgrx.at(input)` and pass a shared `contextKey`
+to related `b.task.prepare` calls. The proxy retains up to eight keys.
+Resolve a repeated packet with `job.read(packet.peer)`. Nested delta edits
+use a path and replacement value, or just a path for deletion.
+When evidence and budget permit, analysis can include one snapshot-checked
+`context.predictedNext`. Inspect `run().review` for compact causes and
+omissions. Use `job.review()` for detailed diagnostics.
+
+Keep the same bound task across turns. Use the token-efficient MCP profile.
+
+```js
+const job = cgrx.at(input).task.prepare({
+  intent: "trace audio calls", maxTokens: 6000
+});
+const page = await job.call("search", {query:"audio", limit:12});
+return page;
+```
+
+`call` accepts read-only catalog methods and their aliases. It always runs
+the tool, so edits or changed snapshots can invalidate prior results. New
+tasks compact call, analyze, plan, test, edit preview, review and verify by
+default. Pass `optimize:false` to prepare for the original schema. Direct
+methods outside the task keep their response shapes.
+For locally transformed results use `job.emit(value,"label")` explicitly.
+Pass plain JSON. Keep raw values locally when later code needs the full schema.
+
+For rectangular tables, `rowsFrom` may replace `rows` when smaller.
+Each pair in `rowsFrom.columns` maps a column index to a string dictionary.
+Cells in that column of `rowsFrom.rows` index the dictionary. Use
+`job.read(packet.id)` to retrieve the original locally. The optimizer
+summary separates incremental `columnSaved` from total savings and counts
+`budgetDeferrals` and `budgetOverrun`.
+
+- A short symbol reference such as `@1.3` means row 3 in result 1. Use
+  `const row=job.resolve("@1.3")` then pass `row.symbol`, `row.path` and
+  `row.symbol_ref` to usages. Links are local to the originating task.
+- [Smart Context](smart-context.md) also uses `@1.d0` for definitions and
+  `@2.c0` for plan candidates. Resolve `sourceFrom` to retrieve a repeated
+  excerpt. For a deferred excerpt resolve the row's own short reference.
+- A partial verification can group targets by file and replace repeated
+  findings, gaps and file checks with counts and one example per category.
+  `testGapsFrom:"gaps"` means both lists matched exactly. Inspect all details
+  with `job.read(result.id)` before deciding on a fix. Use `optimize:false`
+  for callers that require the complete arrays.
+- `job.read(id)` restores the full JSON for a compressed packet. For
+  `{same: n}` use `job.read(n)`. Deltas include `base`, new row `length`,
+  indexed `changes`, remaining metadata in `rest` and pagination fields.
+  The base columns are unchanged. Table packets use `$table` indexes into
+  `tables` pairs of columns and rows. Dictionary packets use `$ref` indexes.
+  The encoder compares candidate sizes with o200k_base. A successful status
+  may be returned with just an ID and metadata. Errors and warnings are
+  preserved. Always check pagination and coverage fields.
+- For an authorized worker on the same worktree, pass the recipient's
+  `job.known()` as the worker's `prepare({intent,known,optimize:true})`
+  option. The manifest contains the repository path and SHA-256 fingerprints.
+  The recipient resolves `{peer: hash}` via `job.read(hash)`. No implicit
+  sharing or disk storage. Refresh the manifest after eviction. A task keeps
+  up to 128 results and 524288 serialized characters, oldest evicted first.
+  If a reference expires, fetch again without the old manifest.
+- `job.summary().optimizer` counts raw and emitted payload tokens, savings,
+  links, duplicates, repeated outputs with the same label, peer hits and
+  unmeasured results. These figures exclude MCP envelopes, later reads,
+  manifests and provider prompts. A repeated output can be a valid check.
+  Oversized results bypass compression. A small remaining budget can yield
+  `{overBudget:true,id}` for deferred inspection. This remains a soft limit.
+- `job.usage({model,input,output,cached,eventId,usdPerMillion:[inRate,outRate,cachedRate]})`
+  records provider usage. Input includes cached tokens. Repeated identical
+  event IDs are ignored, conflicting reports rejected. Omit cachedRate if
+  no input was cached. Missing applicable rates make `totalUsd` unknown.
+  No prices are built in. Usage reports do not consume the payload budget.
+
 ## Logic Pro on macOS
 
 ### Local workflows

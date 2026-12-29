@@ -12,6 +12,40 @@ Routine commands and self-contained edits do not require CGRX or project memory.
 
 ## Native Code Mode (default)
 
+For an unfamiliar task spanning files, use `await cgrx.solve({task,budget:3000})`
+when available. Check the returned paths against the intended target and
+follow up on missing evidence. On older servers use `cgrx.context({task,budget:3000})`.
+For a known working checkpoint, recall its exact task ID with
+`include_code:false` before requesting any graph context.
+
+For repeated code searches in one worktree, keep a single task when available.
+Use `const job = cgrx.at(repo).task.prepare({intent})` and
+`await job.call("search",{query,limit:12})`. Token Optimizer is on by default.
+Resolve short references locally with `job.resolve("@1.0")` before using the
+row's path, symbol and symbol_ref. Read original packets via `job.read(packet.same ?? packet.id)`.
+Keep pagination and coverage warnings visible. Requery expired references.
+Read dictionary-packed `rowsFrom` through `job.read(packet.id)`. Inspect
+`review().diagnostics` for grouped causes and omitted counts. For known
+TypeScript or Python module providers, use `cgrx.crossRepoGraph` when
+available with explicit roots. Omit mappings for unambiguous TypeScript
+package names or supply exact mappings. Use cgrx.dataFlow for direct
+TypeScript argument and return transfers. Report unknown paths.
+For related tasks reuse one bound proxy and contextKey, resolve packet.peer
+with job.read, and check job.run().review for partial coverage. Report import evidence
+separately from proven calls.
+Use `optimize:false` when consuming the original schema. Direct reads and
+local filtering remain available on older servers.
+
+On versions exposing `job.run`, use one call for ordered analysis, planning,
+test selection, review and verification preview. Check every partial stage.
+After a failure inspect diagnosis and recovery, including on thrown errors.
+If rollback is unconfirmed, inspect the worktree before retrying.
+Use `job.save({key,confirm:true})` only for authorized progress checkpoints.
+Restore on a fresh matching job and recheck the worktree before new actions.
+Recalled summaries never authorize edits or execution. Use `job.learn` for
+confirmed, non-sensitive code lessons and corrections. Never infer provider
+costs from compressed response sizes.
+
 By default, CGRX exposes 3 compact tools: `execute`, `search`, and `describe`.
 Prefer batching related graph and memory reads inside `execute` rather than making
 many sequential tool calls:

@@ -1,4 +1,4 @@
-//! One process, ordered dispatch within each registered worktree.
+//! One process, ordered dispatch within each graph owner.
 use super::{
     Router, advertised_tools_schema, code_mode_bridge, configured, idle_wait, maintain, read_frames,
 };
@@ -8,6 +8,7 @@ use cgrx_code_mode::{
 use cgrx_mcp::{JsonRpcResponse, McpMode};
 use serde_json::{Value, json};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 mod core;
+pub(super) use core::memory_pressure;
 
 fn private(path: &Path) -> io::Result<()> {
     unsafe extern "C" {
@@ -82,7 +84,20 @@ pub(crate) fn connect(path: &str) -> Result<(), String> {
 type OpenInterval = Option<(Instant, Instant)>;
 type Reply = (String, OpenInterval);
 
+#[derive(Default)]
+struct Slot {
+    resident: Option<PathBuf>,
+    used: Option<Instant>,
+    pending: Vec<std::sync::Weak<PathBuf>>,
+    background: bool,
+}
+
+type Slots = Arc<std::sync::Mutex<Vec<Slot>>>;
+
 struct Request {
+    queued: Instant,
+    // Lives through queueing and dispatch, including cancellation and disconnect.
+    reservation: Option<Arc<PathBuf>>,
     client: u64,
     line: String,
     skip_refresh: bool,
@@ -97,8 +112,10 @@ enum Event {
 }
 
 struct Routes {
+    brief_wait: Duration,
     memory: Vec<mpsc::SyncSender<Event>>,
     projects: Vec<(Option<PathBuf>, mpsc::SyncSender<Event>)>,
+    slots: Slots,
     handshake: std::sync::Mutex<Router>,
     mode: McpMode,
     dispatcher_config: DispatcherConfig,
@@ -106,11 +123,13 @@ struct Routes {
 }
 impl Routes {
     fn call(&self, client: u64, line: String) -> Option<String> {
-        let ask = |index: usize, line: String| {
+        let ask = |(index, reservation): (usize, Option<Arc<PathBuf>>), line: String| {
             let (reply, rx) = mpsc::sync_channel(1);
             self.projects[index]
                 .1
                 .send(Event::Frame(Request {
+                    queued: Instant::now(),
+                    reservation,
                     client,
                     line,
                     skip_refresh: false,
@@ -120,7 +139,7 @@ impl Routes {
             rx.recv().ok().map(|(line, _)| line)
         };
         let Ok(request) = serde_json::from_str::<cgrx_mcp::JsonRpcRequest>(&line) else {
-            return ask(0, line);
+            return ask((0, None), line);
         };
         if self.mode == McpMode::Code
             && request.method == "tools/list"
@@ -161,6 +180,8 @@ impl Routes {
             for (root, tx) in &self.projects {
                 let (reply, rx) = mpsc::sync_channel(1);
                 let event = Event::Frame(Request {
+                    queued: Instant::now(),
+                    reservation: None,
                     client,
                     line: line.clone(),
                     skip_refresh: false,
@@ -204,23 +225,76 @@ impl Routes {
             }
             return Some(json!({"jsonrpc":"2.0","id":request.id,"result":result}).to_string());
         }
-        if self.projects.len() == 1 {
-            return ask(0, line);
-        }
-        let index = request
-            .params
+        ask(self.route(&request.params), line)
+    }
+
+    fn route(&self, params: &Value) -> (usize, Option<Arc<PathBuf>>) {
+        let Some(root) = params
             .pointer("/arguments/repo")
-            .and_then(|r| r.as_str())
+            .and_then(Value::as_str)
             .map(Path::new)
             .filter(|p| p.is_absolute())
             .and_then(|p| p.canonicalize().ok())
-            .and_then(|p| {
-                self.projects
-                    .iter()
-                    .position(|(root, _)| root.as_ref() == Some(&p))
+        else {
+            return (0, None);
+        };
+        let registered = self
+            .projects
+            .iter()
+            .position(|(p, _)| p.as_ref() == Some(&root));
+        if super::checkpoint(params) {
+            // Checkpoint ordering must not depend on graph eviction.
+            let index = registered.unwrap_or_else(|| {
+                BuildHasherDefault::<DefaultHasher>::default().hash_one(&root) as usize
+                    % self.projects.len()
+            });
+            return (index, None);
+        }
+        let mut slots = self.slots.lock().unwrap();
+        slots.resize_with(self.projects.len(), Slot::default);
+        for slot in slots.iter_mut() {
+            slot.pending.retain(|p| p.strong_count() != 0);
+        }
+        // Never split one worktree across owners, even while its graph is opening.
+        let index = registered
+            .or_else(|| {
+                slots.iter().position(|s| {
+                    s.pending
+                        .iter()
+                        .any(|p| p.upgrade().is_some_and(|p| *p == root))
+                })
             })
-            .unwrap_or(0);
-        ask(index, line)
+            .or_else(|| {
+                slots
+                    .iter()
+                    .position(|s| s.resident.as_ref() == Some(&root))
+            })
+            .unwrap_or_else(|| {
+                (0..slots.len())
+                    .min_by_key(|&i| {
+                        let s = &slots[i];
+                        let home = self.projects[i].0.as_ref();
+                        // Give foreground registry reads a minute of cache affinity.
+                        let protected = home.is_some()
+                            && home == s.resident.as_ref()
+                            && s.used
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                        (
+                            s.pending.len() + usize::from(s.background),
+                            protected,
+                            s.resident.is_some() && s.used.is_some(),
+                            s.used,
+                            home.is_some(),
+                            i,
+                        )
+                    })
+                    .unwrap()
+            });
+        let root = Arc::new(root);
+        let slot = &mut slots[index];
+        slot.used = Some(Instant::now());
+        slot.pending.push(Arc::downgrade(&root));
+        (index, Some(root))
     }
 
     fn enqueue(
@@ -229,22 +303,7 @@ impl Routes {
         frame: Value,
         skip_refresh: bool,
     ) -> Option<mpsc::Receiver<Reply>> {
-        let index = if self.projects.len() == 1 {
-            0
-        } else {
-            frame
-                .pointer("/params/arguments/repo")
-                .and_then(Value::as_str)
-                .map(Path::new)
-                .filter(|p| p.is_absolute())
-                .and_then(|p| p.canonicalize().ok())
-                .and_then(|p| {
-                    self.projects
-                        .iter()
-                        .position(|(root, _)| root.as_ref() == Some(&p))
-                })
-                .unwrap_or(0)
-        };
+        let (index, reservation) = self.route(&frame["params"]);
         let (reply, rx) = mpsc::sync_channel(1);
         let sender = if super::checkpoint(&frame["params"]) {
             &self.memory[index]
@@ -252,6 +311,8 @@ impl Routes {
             &self.projects[index].1
         };
         let request = Request {
+            queued: Instant::now(),
+            reservation,
             client,
             line: frame.to_string(),
             skip_refresh,
@@ -264,14 +325,31 @@ impl Routes {
         {
             // A rendezvous prevents timed-out probes from starting a late refresh.
             let (start, accepted) = mpsc::sync_channel(0);
-            let queue = match sender.try_send(Event::Brief(request, start)) {
-                Err(mpsc::TrySendError::Disconnected(_)) => return None,
-                Err(mpsc::TrySendError::Full(_)) => "full",
-                Ok(()) => match accepted.recv_timeout(Duration::from_millis(150)) {
-                    Ok(()) => return Some(rx),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                    Err(mpsc::RecvTimeoutError::Timeout) => "waiting",
-                },
+            let deadline = Instant::now() + self.brief_wait;
+            let mut event = Event::Brief(request, start);
+            let mut backoff = Duration::from_millis(2);
+            let queue = loop {
+                match sender.try_send(event) {
+                    Err(mpsc::TrySendError::Disconnected(_)) => return None,
+                    Err(mpsc::TrySendError::Full(pending)) => {
+                        // Only retry a frame that never entered the queue.
+                        event = pending;
+                        std::thread::sleep(
+                            backoff.min(deadline.saturating_duration_since(Instant::now())),
+                        );
+                        if Instant::now() >= deadline {
+                            break "full";
+                        }
+                        backoff = (backoff * 2).min(Duration::from_millis(50));
+                    }
+                    Ok(()) => match accepted
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(()) => return Some(rx),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break "waiting",
+                    },
+                }
             };
             let mut error = cgrx_mcp::JsonRpcError::typed(
                 -32020,
@@ -294,16 +372,129 @@ impl Routes {
 }
 
 #[test]
+fn unregistered_graphs_use_separate_owners_from_registered_and_each_other() {
+    let roots = tempfile::tempdir().unwrap();
+    let paths = ["registered", "first", "second"].map(|name| {
+        let path = roots.path().join(name);
+        fs::create_dir(&path).unwrap();
+        path.canonicalize().unwrap()
+    });
+    let template = Router::new(3, super::ResponseProfile::Full, super::Toolset::Full);
+    let mut receivers = Vec::new();
+    let projects = (0..3)
+        .map(|index| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            receivers.push(rx);
+            ((index == 0).then(|| paths[0].clone()), tx)
+        })
+        .collect();
+    let routes = Routes {
+        brief_wait: Duration::from_secs(2),
+        memory: vec![],
+        projects,
+        mode: template.mode,
+        dispatcher_config: template.dispatcher_config(),
+        underlying_tools: template.classic_tools_schema(),
+        slots: Slots::default(),
+        handshake: std::sync::Mutex::new(template),
+    };
+
+    std::thread::scope(|scope| {
+        for (index, rx) in receivers.into_iter().enumerate() {
+            let slots = routes.slots.clone();
+            scope.spawn(move || {
+                while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
+                    if let Event::Frame(r) | Event::Brief(r, _) = &event {
+                        slots.lock().unwrap()[index].resident = r.reservation.as_deref().cloned();
+                    }
+                    match event {
+                        Event::Frame(request) => {
+                            request.reply.send((index.to_string(), None)).unwrap()
+                        }
+                        Event::Brief(request, start) => {
+                            start.send(()).unwrap();
+                            request.reply.send((index.to_string(), None)).unwrap();
+                        }
+                        _ => panic!("unexpected event"),
+                    }
+                }
+            });
+        }
+        for (index, repo) in paths.iter().enumerate() {
+            for brief in [false, true] {
+                let frame = json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+                    "params":{"name":"status","arguments":{"repo":repo,"brief":brief}}});
+                assert_eq!(routes.call(1, frame.to_string()), Some(index.to_string()));
+            }
+        }
+        let route = |path: &Path| routes.route(&json!({"arguments":{"repo":path}}));
+        let (busy, hold) = route(&paths[1]);
+        let (other, second) = route(&paths[2]);
+        assert_ne!(busy, other);
+        drop(second);
+        let (borrowed, pending) = route(roots.path());
+        assert_eq!(borrowed, other);
+        assert_eq!(route(&roots.path().join(".")).0, borrowed);
+        assert_eq!(route(&paths[1]).0, busy);
+        drop((hold, pending));
+        drop(routes);
+    });
+}
+
+#[test]
+fn brief_status_survives_cold_owner_and_queue_pressure() {
+    let template = Router::new(1, super::ResponseProfile::Full, super::Toolset::Full);
+    let (tx, mut rx) = mpsc::sync_channel(1);
+    let (memory, _checkpoints) = mpsc::sync_channel(1);
+    let routes = Routes {
+        brief_wait: Duration::from_secs(2),
+        memory: vec![memory],
+        projects: vec![(None, tx.clone())],
+        mode: template.mode,
+        dispatcher_config: template.dispatcher_config(),
+        underlying_tools: template.classic_tools_schema(),
+        slots: Slots::default(),
+        handshake: std::sync::Mutex::new(template),
+    };
+    for full in [false, true] {
+        if full {
+            tx.send(Event::Wake).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let rx = &mut rx;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(220));
+                if full {
+                    assert!(matches!(rx.try_recv(), Ok(Event::Wake)));
+                }
+                let Event::Brief(req, start) = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!("expected exactly one status");
+                };
+                start.send(()).unwrap();
+                req.reply.send(("fresh".into(), None)).unwrap();
+            });
+            let frame = json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"status","arguments":{"brief":true}}});
+            assert_eq!(routes.call(1, frame.to_string()).as_deref(), Some("fresh"));
+        });
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn busy_owner_bounds_diagnostics_and_brief_status_but_accepts_checkpoints() {
-    let template = configured(&[], true).unwrap();
+    let template = Router::new(1, super::ResponseProfile::Full, super::Toolset::Full);
     let (tx, rx) = mpsc::sync_channel(1);
     let (memory, checkpoints) = mpsc::sync_channel(1);
     let routes = Routes {
+        brief_wait: Duration::from_millis(150),
         memory: vec![memory],
         projects: vec![(None, tx)],
         mode: template.mode,
         dispatcher_config: template.dispatcher_config(),
         underlying_tools: template.classic_tools_schema(),
+        slots: Slots::default(),
         handshake: std::sync::Mutex::new(template),
     };
     let start = Instant::now();
@@ -533,26 +724,21 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     let mut projects = Vec::new();
     let mut memory = Vec::new();
     let mut owners = Vec::new();
-    for i in 0..roots.len().max(1) {
+    for i in 0..template.max_repos {
         let root = roots.get(i).cloned();
-        let capacity = if i == 0 {
-            template.max_repos - roots.len().saturating_sub(1)
-        } else {
-            1
-        };
-        let mut router = Router::new(capacity, template.response_profile, template.toolset);
+        let mut router = Router::new(1, template.response_profile, template.toolset);
         router.limits = template.limits;
         router.registered = root.clone();
         let (tx, rx) = mpsc::sync_channel(8);
         let core = core::Core::new(root.clone(), tx.clone())?;
         projects.push((root, tx));
-        owners.push((router, core, rx));
+        owners.push((i, router, core, rx));
         // A slow graph refresh must not block an unrelated checkpoint.
         let (tx, rx) = mpsc::sync_channel(8);
         let mut lane = Router::new(1, template.response_profile, template.toolset);
         lane.limits = template.limits;
         lane.checkpoints_only = true;
-        owners.push((lane, core::Core::new(None, tx.clone())?, rx));
+        owners.push((i, lane, core::Core::new(None, tx.clone())?, rx));
         memory.push(tx);
     }
     let mode = template.mode;
@@ -572,18 +758,29 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     }
     let (listener, _lock) = bind(Path::new(path)).map_err(|e| e.to_string())?;
     let routes = Arc::new(Routes {
+        brief_wait: template
+            .limits
+            .wait
+            .clamp(Duration::from_millis(150), Duration::from_secs(30)),
         memory,
         projects,
+        slots: Slots::default(),
         handshake: std::sync::Mutex::new(template),
         mode,
         dispatcher_config,
         underlying_tools,
     });
-    for (router, core, rx) in owners.drain(1..) {
+    let slots = routes.slots.clone();
+    slots
+        .lock()
+        .unwrap()
+        .resize_with(routes.projects.len(), Slot::default);
+    for (index, router, core, rx) in owners.drain(1..) {
+        let slots = slots.clone();
         std::thread::Builder::new()
             .name("cgrx-project".into())
             .spawn(move || {
-                let _ = run(router, core, rx);
+                let _ = run(router, core, rx, slots, index);
             })
             .map_err(|e| e.to_string())?;
     }
@@ -609,13 +806,30 @@ pub(crate) fn daemon(path: &str, args: &[String]) -> Result<(), String> {
     });
     println!("ready");
     io::stdout().flush().map_err(|e| e.to_string())?;
-    let (router, core, rx) = owners.pop().unwrap();
-    run(router, core, rx)
+    let (index, router, core, rx) = owners.pop().unwrap();
+    run(router, core, rx, slots, index)
 }
 
-fn run(mut router: Router, mut core: core::Core, rx: mpsc::Receiver<Event>) -> Result<(), String> {
+fn run(
+    mut router: Router,
+    mut core: core::Core,
+    rx: mpsc::Receiver<Event>,
+    slots: Slots,
+    index: usize,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let mut refreshed: Option<(Instant, Arc<PathBuf>, String)> = None;
+    let publish = |router: &Router| {
+        if !router.checkpoints_only {
+            let mut table = slots.lock().unwrap();
+            let slot = &mut table[index];
+            slot.resident = router.entries.keys().next().cloned();
+            slot.background = false;
+        }
+    };
     loop {
         router.reap_idle();
+        publish(&router);
         let tick = (router.registered.is_some()
             && (!router.entries.is_empty()
                 || router.recall_reader.is_some()
@@ -630,6 +844,10 @@ fn run(mut router: Router, mut core: core::Core, rx: mpsc::Receiver<Event>) -> R
             Some(wait) => rx.recv_timeout(wait),
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
+        let brief = matches!(event, Ok(Event::Brief(..)));
+        if !brief {
+            refreshed = None;
+        }
         match event {
             Ok(Event::Wake) => continue,
             Ok(event @ (Event::Frame(_) | Event::Brief(_, _))) => {
@@ -639,17 +857,49 @@ fn run(mut router: Router, mut core: core::Core, rx: mpsc::Receiver<Event>) -> R
                     _ => continue,
                 };
                 router.client = request.client;
+                // Only probes already waiting before a successful refresh may share
+                // that snapshot. Dispatch each frame separately for validation and IDs.
+                let start = Instant::now();
+                let root = request.reservation.as_ref();
+                let reuse = refreshed
+                    .as_ref()
+                    .is_some_and(|(cutoff, path, generation)| {
+                        request.queued < *cutoff
+                            && root == Some(path)
+                            && router
+                                .entries
+                                .get(path.as_ref())
+                                .is_some_and(|e| &e.incarnation == generation)
+                    });
                 let response = core.inspect(&request.line, &router).unwrap_or_else(|| {
-                    router.dispatch_with_pin(&request.line, request.skip_refresh)
+                    router.dispatch_with_pin(&request.line, request.skip_refresh || reuse)
                 });
                 router.complete_response();
+                if brief && !reuse {
+                    refreshed = root.filter(|_| !request.skip_refresh).and_then(|path| {
+                        let entry = router.entries.get(path.as_ref())?;
+                        let reply: Value = serde_json::from_str(&response).ok()?;
+                        let status = &reply["result"]["structuredContent"];
+                        if !status.is_object() || reply["result"]["isError"] == true {
+                            return None;
+                        }
+                        core.satisfy_initial_warmup(path, status);
+                        Some((start, path.clone(), entry.incarnation.clone()))
+                    });
+                }
+                publish(&router);
+                drop(request.reservation);
                 let _ = request.reply.send((response, router.last_index_open));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !router.checkpoints_only {
+                    slots.lock().unwrap()[index].background = true;
+                }
                 if idle_wait(&router).is_some_and(|t| t.is_zero()) {
                     maintain(&mut router);
                 } else if core.wait().is_some_and(|delay| delay.is_zero()) {
-                    core.run_one(&mut router);
+                    let last_use = slots.lock().unwrap().iter().filter_map(|s| s.used).max();
+                    core.run_one(&mut router, started, last_use);
                 } else {
                     router.reclaim_over_budget();
                     core.rewarm(&mut router);

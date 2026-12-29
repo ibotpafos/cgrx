@@ -216,7 +216,7 @@ fn tool_metadata(name: &str) -> Option<(&'static str, &'static str)> {
         "generate_test_plan" => ("Plan tests", "Plan regression checks without execution."),
         "review_change" => (
             "Review change",
-            "Flag possible contract, dependency, duplicate and test risks.",
+            "Flag risks. Even incidental gaps mean partial coverage.",
         ),
         "find_implementation_examples" => ("Find examples", "Find examples by task or symbol."),
         "prepare_edit_bundle" => (

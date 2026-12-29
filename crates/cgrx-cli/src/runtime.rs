@@ -2,6 +2,7 @@ mod arc_resolution;
 mod architecture;
 mod ast_search;
 mod check_helpers;
+mod compiler_evidence;
 mod config;
 mod containment;
 mod edit_distance;
@@ -112,7 +113,7 @@ use serde_json::{Value, json};
 // by 16 for a new policy: PHP/JavaScript offsets must never overlap an older
 // policy family.
 const EXTRACTION_REVISION: u32 =
-    301 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
+    333 + if cgrx_languages::EXPERIMENTAL_PHP_ENABLED {
         2
     } else {
         0
@@ -639,6 +640,7 @@ pub struct Runtime {
     untracked_scan_cache: Option<UntrackedScanCache>,
     status_index: std::sync::Mutex<Option<git_helpers::StatusIndex>>,
     swift_compiler: swift_compiler::CompilerCache,
+    auto_calls: compiler_evidence::AutoCalls,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -676,12 +678,12 @@ impl UntrackedScanCache {
 /// Reuse the published generation when it already matches this snapshot.
 /// Any unreadable, mismatched or stale segment falls through to a full
 /// rebuild, never to reused wrong data.
-fn open_current_report(state: &Path, snapshot: &RepoSnapshot) -> Option<IndexReport> {
+fn open_current_index(state: &Path, snapshot: &RepoSnapshot) -> Option<StoredIndex> {
     let (reader, bytes) = GenerationReader::open_current_with_segment(state, NODES_SEGMENT).ok()?;
     if reader.snapshot() != snapshot {
         return None;
     }
-    let stored: StoredIndex = serde_json::from_slice(&bytes).ok()?;
+    let stored: StoredIndex = stored_text::with_pool(|| serde_json::from_slice(&bytes)).ok()?;
     if stored.snapshot != *snapshot
         || stored.extraction_revision != EXTRACTION_REVISION
         || !stored.scip_policy_is_current()
@@ -690,12 +692,7 @@ fn open_current_report(state: &Path, snapshot: &RepoSnapshot) -> Option<IndexRep
     {
         return None;
     }
-    Some(IndexReport {
-        snapshot: snapshot.clone(),
-        index_input_bytes: stored.index_input_bytes,
-        indexed_files: stored.indexed_files,
-        scip_edges: stored.scip_edges,
-    })
+    Some(stored)
 }
 
 impl Runtime {
@@ -1201,7 +1198,15 @@ impl Runtime {
             {
                 continue;
             }
-            let mut extracted = extract_path(&relative, &source)?;
+            let mut extracted = if relative_path.extension().is_some_and(|ext| ext == "rs") {
+                extraction::extract_path_reusing(
+                    &relative,
+                    &source,
+                    scan_helpers::path_documents(&self.stored, &relative),
+                )?
+            } else {
+                extract_path(&relative, &source)?
+            };
             requires_normalize = true;
             if graph
                 && self.stored.native_overlay
@@ -1209,8 +1214,14 @@ impl Runtime {
             {
                 // In-place edits must precede removals that shift document positions.
                 delta.replacements.push(Box::new(move |stored| {
-                    stored.documents[range].clone_from_slice(&extracted.documents);
-                    stored.ts_files.get_mut(&relative).unwrap().source_hash = source_hash;
+                    for (slot, document) in
+                        stored.documents[range].iter_mut().zip(extracted.documents)
+                    {
+                        *slot = document;
+                    }
+                    if let Some(file) = stored.ts_files.get_mut(&relative) {
+                        file.source_hash = source_hash;
+                    }
                     stored.path_hashes.insert(relative, source_hash);
                 }));
                 continue;
@@ -1315,6 +1326,16 @@ impl Runtime {
         self.refresh_input_bytes = refresh_input_bytes;
         let compiler_changed = self.swift_compiler.refresh(&root, &self.stored.path_hashes);
         requires_normalize |= compiler_changed;
+        let auto_only = !requires_normalize;
+        if graph
+            && self
+                .auto_calls
+                .refresh(&root, &self.stored, requires_normalize)
+        {
+            requires_normalize = true;
+            incremental = false;
+        }
+        incremental &= self.auto_calls.digest.is_none();
         incremental &= !compiler_changed && self.swift_compiler.valid_hash.is_none();
         if !requires_normalize {
             if graph {
@@ -1336,10 +1357,14 @@ impl Runtime {
                     .map_or(&mut temporary, |p| &mut p.paths);
                 delta.apply(&mut self.stored, paths);
             } else {
-                self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
-                self.swift_compiler.apply(&mut self.stored);
+                if !auto_only {
+                    self.stored.arcs = rebuild_refreshed_arcs(&self.stored);
+                    self.swift_compiler.apply(&mut self.stored);
+                }
+                self.auto_calls.apply(&mut self.stored);
                 normalize_stored(&mut self.stored);
-                self.stored.native_overlay = self.swift_compiler.valid_hash.is_none();
+                self.stored.native_overlay =
+                    self.swift_compiler.valid_hash.is_none() && self.auto_calls.digest.is_none();
             }
             self.bm25_cache.clear();
             self.stored.similarity_index = Default::default();
@@ -1364,6 +1389,14 @@ impl Runtime {
             digest.update(&self.stored.snapshot.working_tree_digest.0);
             digest.update(&hash.0);
             self.stored.snapshot.working_tree_digest = Hash32(*digest.finalize().as_bytes());
+        }
+        if let Some(hash) = self.auto_calls.digest {
+            self.stored.snapshot.working_tree_digest = cgrx_core::canonical_hash(&(
+                "auto-ts-v1",
+                self.stored.snapshot.working_tree_digest,
+                hash,
+            ))
+            .expect("serializable digest");
         }
         if !graph {
             return Ok(self.stored.snapshot != previous_snapshot);
@@ -1437,29 +1470,36 @@ impl Runtime {
         expected_hash: Option<Hash32>,
     ) -> Result<Self, RuntimeError> {
         let (_, built) = index_helpers::index_source(root, state, true, scip_index, expected_hash)?;
-        let Some(mut stored) = built else {
+        let Some(stored) = built else {
             return Self::open(state);
         };
-        // build_source_index already resolved imports and checked proof gaps.
+        Ok(Self::prepare_opened_index(state, stored))
+    }
+
+    pub fn open(state: &Path) -> Result<Self, RuntimeError> {
+        let stored = Self::read_verified_index(state, false)?;
+        Ok(Self::prepare_opened_index(state, stored))
+    }
+
+    fn prepare_opened_index(state: &Path, mut stored: StoredIndex) -> Self {
+        Self::prepare_query_index(&mut stored);
+        if !stored.similarity_index.is_current() {
+            refactors::rebuild_similarity_index(&mut stored);
+        }
+        Self::from_verified_index(state, stored)
+    }
+
+    fn prepare_query_index(stored: &mut StoredIndex) {
+        // Current extraction already resolved imports and checked proof gaps.
         // Legacy edges and experimental PHP still require reconstruction.
         if cgrx_languages::EXPERIMENTAL_PHP_ENABLED
             || stored.arcs.iter().any(|a| a.evidence.is_none())
         {
-            normalize_stored(&mut stored);
+            normalize_stored(stored);
         } else {
-            scan_helpers::normalize_documents(&mut stored);
-            scan_helpers::rebuild_query_index(&mut stored);
+            scan_helpers::normalize_documents(stored);
+            scan_helpers::rebuild_query_index(stored);
         }
-        Ok(Self::from_verified_index(state, stored))
-    }
-
-    pub fn open(state: &Path) -> Result<Self, RuntimeError> {
-        let mut stored = Self::read_verified_index(state, false)?;
-        normalize_stored(&mut stored);
-        if !stored.similarity_index.is_current() {
-            refactors::rebuild_similarity_index(&mut stored);
-        }
-        Ok(Self::from_verified_index(state, stored))
     }
 
     fn read_verified_index(state: &Path, projection: bool) -> Result<StoredIndex, RuntimeError> {
@@ -1526,6 +1566,7 @@ impl Runtime {
             untracked_scan_cache: None,
             status_index: Default::default(),
             swift_compiler: Default::default(),
+            auto_calls: Default::default(),
         }
     }
 

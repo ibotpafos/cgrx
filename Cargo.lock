@@ -572,6 +572,7 @@ dependencies = [
  "petgraph",
  "protobuf",
  "rayon",
+ "rustix",
  "scip",
  "serde",
  "serde_json",
@@ -585,8 +586,11 @@ name = "cgrx-code-mode"
 version = "0.1.0"
 dependencies = [
  "cgrx-capsule",
+ "cgrx-languages",
  "cgrx-mcp",
+ "getrandom 0.4.3",
  "rquickjs",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

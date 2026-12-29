@@ -46,7 +46,124 @@ enum ImportResolution {
     UnresolvedLocal,
 }
 
+#[cfg(unix)]
+fn package_provider(root: &Path) -> Value {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::{fs::File, io::Read, path::Component};
+
+    const MANIFEST: &str = "package.json";
+    const BYTE_LIMIT: u64 = 64 * 1024;
+    let unavailable = json!({"status":"unavailable"});
+    let dirs = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut components = root.components();
+    if components.next() != Some(Component::RootDir) {
+        return unavailable;
+    }
+    let Ok(mut dir) = fs::open("/", dirs, Mode::empty()) else {
+        return unavailable;
+    };
+    for component in components {
+        let Component::Normal(name) = component else {
+            return unavailable;
+        };
+        let Ok(next) = fs::openat(&dir, name, dirs, Mode::empty()) else {
+            return unavailable;
+        };
+        dir = next;
+    }
+    let stat = match fs::statat(&dir, MANIFEST, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => stat,
+        Err(Errno::NOENT) => return json!({"status":"absent"}),
+        _ => return unavailable,
+    };
+    if stat.st_size as u64 > BYTE_LIMIT {
+        return json!({"status":"byte_limit"});
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(fd) = fs::openat(&dir, MANIFEST, flags, Mode::empty()) else {
+        return unavailable;
+    };
+    let file = File::from(fd);
+    let Ok(before) = file.metadata() else {
+        return unavailable;
+    };
+    if !before.is_file() {
+        return unavailable;
+    }
+    let mut bytes = Vec::new();
+    let mut reader = file.take(BYTE_LIMIT + 1);
+    if reader.read_to_end(&mut bytes).is_err() {
+        return unavailable;
+    }
+    if bytes.len() as u64 > BYTE_LIMIT {
+        return json!({"status":"byte_limit"});
+    }
+    if bytes.len() as u64 != before.len()
+        || !reader.get_ref().metadata().is_ok_and(|after| {
+            after.len() == before.len() && after.modified().ok() == before.modified().ok()
+        })
+    {
+        return unavailable;
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        name: Option<String>,
+    }
+
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return json!({"status":"invalid"});
+    }
+    match serde_json::from_slice::<Manifest>(&bytes) {
+        Ok(Manifest { name: Some(name) }) if valid_package_name(&name) => {
+            json!({"status":"found","language":"typescript","specifier":name,"path":MANIFEST})
+        }
+        Ok(Manifest { name: None }) => json!({"status":"absent"}),
+        _ => json!({"status":"invalid"}),
+    }
+}
+
+#[cfg(unix)]
+fn valid_package_name(name: &str) -> bool {
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with(['.', '_'])
+            && part.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-._~".contains(&byte)
+            })
+    };
+    name.len() <= 214
+        && if let Some(scoped) = name.strip_prefix('@') {
+            scoped
+                .split_once('/')
+                .is_some_and(|(scope, package)| valid_part(scope) && valid_part(package))
+        } else {
+            valid_part(name) && !matches!(name, "node_modules" | "favicon.ico")
+        }
+}
+
 impl Runtime {
+    pub fn get_architecture_for_repo(
+        &self,
+        scope: &Scope,
+        package_depth: usize,
+        limit: usize,
+        offset: usize,
+        root: Option<&Path>,
+    ) -> Result<Value, RuntimeError> {
+        let mut result = self.get_architecture(scope, package_depth, limit, offset)?;
+        #[cfg(unix)]
+        if let Some(root) = root {
+            result["module_provider"] = package_provider(root);
+            return Ok(result);
+        }
+        #[cfg(not(unix))]
+        let _ = root;
+        result["module_provider"] = json!({"status":"unavailable"});
+        Ok(result)
+    }
+
     pub fn get_architecture(
         &self,
         scope: &Scope,
@@ -180,6 +297,7 @@ impl Runtime {
             ts_config_modules(&self.stored.ts_files, &self.stored.ts_resolution_configs);
         let mut proven_imports = 0usize;
         let mut external_imports = 0usize;
+        let mut external_import_sites = BTreeSet::new();
         let mut out_of_scope_imports = 0usize;
         let mut unresolved_imports = Vec::new();
         for import in scoped_documents
@@ -205,6 +323,31 @@ impl Runtime {
                     }
                     ImportResolution::External => {
                         external_imports += 1;
+                        if external_import_sites.len() <= limit && specifier.len() <= 256 {
+                            let language = match Path::new(&import.path)
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                            {
+                                Some("ts" | "tsx")
+                                    if cgrx_languages::ts_imports::static_modules(
+                                        &import.path,
+                                        import.text.as_bytes(),
+                                    )
+                                    .is_some_and(|modules| modules.contains(&specifier)) =>
+                                {
+                                    "typescript"
+                                }
+                                Some("py") => "python",
+                                _ => continue,
+                            };
+                            external_import_sites.insert((
+                                import.path.as_str(),
+                                import.span_start,
+                                import.span_end,
+                                language,
+                                specifier,
+                            ));
+                        }
                         continue;
                     }
                     ImportResolution::UnresolvedLocal => {
@@ -675,6 +818,10 @@ impl Runtime {
 
         let result = json!({
             "snapshot":self.snapshot(),
+            "external_imports_more":external_import_sites.len() > limit,
+            "external_imports":external_import_sites.iter().take(limit).map(|(path,start,end,language,specifier)|{
+                json!({"path":path,"span":{"start":start,"end":end},"language":language,"specifier":specifier})
+            }).collect::<Vec<_>>(),
             "package_depth":package_depth,
             "page":{
                 "offset":offset,

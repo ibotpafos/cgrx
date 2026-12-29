@@ -67,6 +67,27 @@ jobs:
       - name: Validate Native Code Mode MCP contract
         run: |
           node scripts/mcp-contract/code-mode.mjs target/release/cgrx
+          node scripts/test_workflows.mjs
+          node scripts/test_review_diagnostics.mjs
+          node scripts/test_task_session.mjs
+          node scripts/test_task_run.mjs
+          node scripts/test_optimizer.mjs
+          node scripts/test_optimizer3.mjs
+          node scripts/test_optimizer4.mjs
+          node scripts/test_context_memory.mjs
+          python3 scripts/test_compiler_evidence.py
+          python3 scripts/test_research_coordination.py
+          python3 scripts/test_git_intelligence.py
+          python3 scripts/test_project_doctor.py
+          target/release/cgrx git diff --help
+          target/release/cgrx project-doctor --help
+          CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_task_session.py
+          node scripts/test_focus.mjs
+          CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_research_cache.py
+          CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_code_assist.py
+          python3 scripts/test_performance.py
+          CGRX_TEST_BINARY=target/release/cgrx python3 scripts/test_project.py
+          node --test --test-name-pattern='interruption|concurrent|transaction validates' scripts/test_semantic.cjs
       - name: Validate every classic MCP tool in full and token-efficient profiles
         run: |
           node scripts/mcp-contract/run.mjs target/release/cgrx

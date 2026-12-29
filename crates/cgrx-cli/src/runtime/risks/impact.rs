@@ -41,13 +41,7 @@ pub(super) fn summarize(
     limit: usize,
 ) -> Value {
     // Match by path and name: byte offsets move after unrelated edits.
-    let mut previous = BTreeMap::new();
-    for old in baseline.definitions(changed) {
-        previous
-            .entry((old.path.as_str(), old.symbol.as_str()))
-            .and_modify(|v| *v = None)
-            .or_insert(Some(old));
-    }
+    let previous = previous_definitions(baseline, changed);
     let mut changes = Vec::new();
     let mut truncated = false;
     let mut ambiguous = false;
@@ -62,15 +56,19 @@ pub(super) fn summarize(
             return;
         }
         if changes.len() >= limit {
-            truncated = true;
+            // The caller pages changes by total_changes. Reserve truncated
+            // here for evidence that cannot be retrieved by another page.
             return;
         }
         targets.entry(symbol).or_default().insert(path);
         changes.push(json!({"path":path,"symbol":symbol,"change":kind,"review_contract":contract}));
     };
     for (&(path, symbol), old) in &previous {
-        match (old, current.get(&(path, symbol)).map(Vec::as_slice)) {
-            (Some(old), Some([doc])) => {
+        match (
+            old.as_slice(),
+            current.get(&(path, symbol)).map(Vec::as_slice),
+        ) {
+            ([old], Some([doc])) => {
                 if old.body_hash != body_hash(doc) {
                     add(
                         path,
@@ -79,6 +77,9 @@ pub(super) fn summarize(
                         old.header.zip(header(doc)).map(|(a, b)| a != b),
                     );
                 }
+            }
+            (group, Some(docs))
+                if !current_full && !baseline.symbols_truncated && unchanged_group(group, docs) => {
             }
             (_, None) if !current_full => add(path, symbol, "removed", Some(true)),
             _ => ambiguous = true,

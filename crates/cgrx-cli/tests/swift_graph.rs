@@ -314,3 +314,137 @@ fn untracked_swift_is_discovered_and_refresh_removes_changed_and_deleted_definit
             .is_empty()
     );
 }
+
+#[test]
+fn swift_typed_parameters_resolve_only_unambiguous_instance_calls() {
+    let source = r#"
+private struct Catalog {
+    func refresh() {}
+    func select(_ value: Int) {}
+    func select(_ value: String) {}
+}
+private struct Product { func refresh() {} }
+private class Dynamic { func refresh() {} }
+private func typed(_ catalog: Catalog) { catalog.refresh() }
+private func inferred() {
+    let catalog = Catalog()
+    catalog.refresh()
+}
+private func shadowed(_ catalog: Catalog) {
+    let catalog = Product()
+    catalog.refresh()
+}
+private func overloaded(_ catalog: Catalog) { catalog.select(1) }
+private func dynamic(_ value: Dynamic) { value.refresh() }
+"#;
+    let path = "Sources/Typed.swift";
+    let fixture = Fixture::new(&[(path, source)], true);
+    let trace = |caller| {
+        fixture
+            .runtime
+            .trace_path(
+                caller,
+                Some(path),
+                "callees",
+                1,
+                &scope(RelationKind::Calls),
+                20,
+            )
+            .unwrap()
+    };
+    for caller in ["typed", "inferred"] {
+        let result = trace(caller);
+        assert_eq!(result["total"], 1, "{caller}: {result}");
+        assert_eq!(result["nodes"][0]["symbol"], "refresh", "{result}");
+        assert_eq!(
+            result["nodes"][0]["span"]["start"],
+            source.find("refresh").unwrap(),
+            "{result}"
+        );
+    }
+    for caller in ["shadowed", "overloaded", "dynamic"] {
+        let result = trace(caller);
+        assert_eq!(result["total"], 0, "{caller}: {result}");
+    }
+}
+
+#[test]
+fn swift_package_cross_file_edges_follow_current_module_inventory() {
+    let caller = "Sources/App/Caller.swift";
+    let target = "Sources/App/Catalog.swift";
+    let manifest = "Package.swift";
+    let mut fixture = Fixture::new(
+        &[
+            (
+                manifest,
+                "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Fixture\", targets: [.target(name: \"App\", sources: [\"Caller.swift\", \"Catalog.swift\", \"Extension.swift\"]), .target(name: \"Other\", sources: [\"Catalog.swift\"])])",
+            ),
+            (
+                caller,
+                "func update(_ catalog: Catalog) { catalog.refresh() }",
+            ),
+            (target, "struct Catalog { func refresh() {} }"),
+            ("Sources/App/Extension.swift", "// no overload yet"),
+            (
+                "Sources/Other/Catalog.swift",
+                "struct Catalog { func refresh() {} }",
+            ),
+        ],
+        true,
+    );
+    let trace = |fixture: &Fixture, relation| {
+        fixture
+            .runtime
+            .trace_path("update", Some(caller), "callees", 1, &scope(relation), 20)
+            .unwrap()
+    };
+    for (relation, symbol) in [
+        (RelationKind::Calls, "refresh"),
+        (RelationKind::References, "Catalog"),
+    ] {
+        let result = trace(&fixture, relation);
+        assert_eq!(result["total"], 1, "{result}");
+        assert_eq!(result["nodes"][0]["symbol"], symbol, "{result}");
+        assert_eq!(result["nodes"][0]["path"], target, "{result}");
+    }
+    fs::write(
+        fixture.root.join("Sources/App/Extension.swift"),
+        "extension Catalog { func refresh() -> Int { 1 } }",
+    )
+    .unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+    assert_eq!(trace(&fixture, RelationKind::Calls)["total"], 0);
+    fs::write(
+        fixture.root.join("Sources/App/Extension.swift"),
+        "struct Catalog {}",
+    )
+    .unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+    assert_eq!(trace(&fixture, RelationKind::Calls)["total"], 0);
+    assert_eq!(trace(&fixture, RelationKind::References)["total"], 0);
+
+    fs::write(fixture.root.join("Sources/App/Extension.swift"), "").unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+    assert_eq!(trace(&fixture, RelationKind::Calls)["total"], 1);
+    for declaration in [
+        "class Catalog { func refresh() {} }",
+        "struct Catalog { fileprivate func refresh() {} }",
+    ] {
+        fs::write(fixture.root.join(target), declaration).unwrap();
+        fixture.runtime.refresh(&fixture.root).unwrap();
+        assert_eq!(trace(&fixture, RelationKind::Calls)["total"], 0);
+        assert_eq!(trace(&fixture, RelationKind::References)["total"], 1);
+    }
+    fs::remove_file(fixture.root.join(target)).unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+    assert_eq!(trace(&fixture, RelationKind::References)["total"], 0);
+    fs::write(
+        fixture.root.join(target),
+        "struct Catalog { func refresh() {} }",
+    )
+    .unwrap();
+    fs::remove_file(fixture.root.join(manifest)).unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+    assert_eq!(trace(&fixture, RelationKind::Calls)["total"], 0);
+    assert_eq!(trace(&fixture, RelationKind::References)["total"], 0);
+}

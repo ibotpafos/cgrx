@@ -270,6 +270,36 @@ index opening and reclamation when a measured phase accounts for at least
 half the latency. Other calls fall into `memory_other` or `other`, including
 older logs without detailed timings. Queue time before dispatch is excluded.
 
+To measure a task, submit one explicit lifecycle event per invocation of
+`cgrx usage-event --log ./cgrx-usage.jsonl`. Pass a JSON object on standard input.
+Lifecycle events can share a JSONL file with tool calls.
+
+~~~json
+{"event":"task_lifecycle","task_id":"0123456789abcdef0123456789abcdef","sequence":0,"timestamp_ms":1730000000000,"kind":"start"}
+~~~
+
+Generate a fresh random 32-character lowercase hexadecimal ID per task.
+Use consecutive sequence numbers starting at zero and millisecond timestamps from
+the same clock. Record events when they happen.
+
+- Use `start` first and `finish` at task completion.
+- Use `phase` with a `phase` value of `context`, `coding`, `waiting`,
+  `verification` or `untracked`. Each transition ends the previous phase.
+  Time before the first transition and during `untracked` contributes only
+  to total elapsed time.
+- Use `attempt` once per completed attempt with a Boolean `success`. Supply
+  `input_tokens` and `output_tokens` when measured for that attempt. These
+  are per-attempt counts. Omit unknown counts.
+
+Retry logging with the same sequence and fields. The report counts identical
+replays once across all input files. Tasks with conflicting events, missing
+sequences, timestamp regressions or missing boundaries count as incomplete and
+contribute no timing, attempt or token totals. First-pass success uses the
+first recorded attempt per completed task, and each token counter has its own
+observed-attempt denominator. The writer accepts only the fields above. The
+report contains aggregate metrics and omits the random task IDs. Legacy logs
+retain their existing report fields.
+
 CGRX ships the reusable `cgrx-code-discovery` skill instead of requiring a
 large permanent block in `AGENTS.md`. Install or update it with:
 

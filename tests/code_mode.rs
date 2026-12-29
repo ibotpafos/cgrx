@@ -435,3 +435,51 @@ fn daemon_isolates_per_client_repl_and_supports_cross_repo_scripting() {
     let _ = daemon.wait();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn multi_repo_cross_graph_discovers_current_root_package_provider() {
+    let dir = temp_dir("cgrx-cm-cross-graph");
+    let consumer = dir.join("consumer");
+    let provider = dir.join("provider");
+    init_git_repo(
+        &consumer,
+        &[(
+            "main.ts",
+            "import {run} from '@org/api';\nexport const result = run();\n",
+        )],
+    );
+    init_git_repo(
+        &provider,
+        &[
+            (
+                "package.json",
+                r#"{"name":"@org/api","description":"private fixture"}"#,
+            ),
+            ("main.ts", "export function run() { return 1; }\n"),
+        ],
+    );
+    let repos = json!([
+        consumer.canonicalize().unwrap(),
+        provider.canonicalize().unwrap()
+    ]);
+    let mut client = McpClient::spawn(&["serve", "--multi-repo", "--toolset", "full"], &[]);
+    let execute = |client: &mut McpClient| {
+        client.call(
+            "execute",
+            json!({"code":format!("await cgrx.crossRepoGraph({{repos:{repos}}})"),"budget":8000}),
+        )
+    };
+    let result = execute(&mut client);
+    let edges = result["result"]["edges"].as_array().expect("graph edges");
+    assert_eq!(edges.len(), 1, "{result}");
+    assert_eq!(edges[0]["provider_repo"], repos[1]);
+    assert_eq!(edges[0]["provider_binding"], "package_json");
+    assert!(!result.to_string().contains("private fixture"));
+
+    std::fs::write(provider.join("package.json"), r#"{"name":"@org/renamed"}"#).unwrap();
+    let result = execute(&mut client);
+    assert_eq!(result["result"]["edges"], json!([]), "{result}");
+    drop(client);
+    std::fs::remove_dir_all(dir).unwrap();
+}

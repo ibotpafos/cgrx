@@ -84,6 +84,30 @@ struct Entry {
 static INDEX_OPENS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 #[test]
+fn adaptive_budget_tracks_working_set_without_overriding_explicit_limits() {
+    let mib = 1024 * 1024;
+    let mut router = Router::new(1, ResponseProfile::Full, Toolset::Full);
+    router.limits.adaptive = true;
+    for (used, pressure, expected) in [
+        (400, 1, 512),
+        (910, 1, 1024),
+        (1800, 1, 2048),
+        (2400, 1, 2048),
+        (640, 2, 1024),
+        (1250, 2, 1024),
+        (1250, 4, 512),
+        (80, 1, 512),
+    ] {
+        router.adapt_memory(used * mib, pressure);
+        assert_eq!(router.limits.memory_bytes, expected * mib);
+    }
+    router.limits.adaptive = false;
+    router.limits.memory_bytes = 384 * mib;
+    router.adapt_memory(910 * mib, 1);
+    assert_eq!(router.limits.memory_bytes, 384 * mib);
+}
+
+#[test]
 fn sibling_open_defers_memory_reclamation_until_the_last_open_finishes() {
     let mut router = Router::new(1, ResponseProfile::Full, Toolset::Full);
     router.limits.memory_bytes = 0;
@@ -105,7 +129,7 @@ struct Router {
     client: u64,
     transport: Server,
     entries: BTreeMap<PathBuf, Entry>,
-    recall_reader: Option<(PathBuf, worker::Worker, Instant)>,
+    recall_reader: Option<(PathBuf, Vec<u8>, worker::Worker, Instant)>,
     max_repos: usize,
     response_profile: ResponseProfile,
     toolset: Toolset,
@@ -128,7 +152,10 @@ pub(super) fn serve(args: &[String]) -> Result<(), String> {
 
 fn configured(args: &[String], shared: bool) -> Result<Router, String> {
     let mut max_repos = if shared { 2 } else { 1 };
-    let mut limits = Limits::default();
+    let mut limits = Limits {
+        adaptive: cfg!(any(target_os = "linux", target_os = "macos")),
+        ..Limits::default()
+    };
     if shared {
         limits.idle = Duration::from_secs(3600);
         limits.memory_bytes = 2 * 1024 * 1024 * 1024;
@@ -201,6 +228,7 @@ fn configured(args: &[String], shared: bool) -> Result<Router, String> {
                 }
             }
             "--memory-budget-mib" => {
+                limits.adaptive = false;
                 i += 1;
                 limits.memory_bytes = args
                     .get(i)
@@ -269,7 +297,7 @@ fn idle_wait(router: &Router) -> Option<Duration> {
             }
         })
         .min();
-    if let Some((_, _, last_used)) = &router.recall_reader {
+    if let Some((_, _, _, last_used)) = &router.recall_reader {
         let recall_timeout = router.limits.idle.saturating_sub(last_used.elapsed());
         timeout = Some(timeout.map_or(recall_timeout, |current| current.min(recall_timeout)));
     }
@@ -486,7 +514,7 @@ impl Router {
         if self
             .recall_reader
             .as_ref()
-            .is_some_and(|(_, _, last_used)| last_used.elapsed() >= self.limits.idle)
+            .is_some_and(|(_, _, _, last_used)| last_used.elapsed() >= self.limits.idle)
         {
             self.recall_reader = None;
         }
@@ -514,11 +542,26 @@ impl Router {
         }))
     }
 
-    fn reclaim_guard(&self) -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
-        if self
-            .footprint()
-            .is_none_or(|bytes| bytes <= self.limits.memory_bytes)
-        {
+    fn adapt_memory(&mut self, used: u64, pressure: i32) {
+        if self.limits.adaptive {
+            const FLOOR: u64 = 512 * 1024 * 1024;
+            // macOS warning and critical pressure have different retention costs.
+            let ceiling = match pressure {
+                2 => 2 * FLOOR,
+                3.. => FLOOR,
+                _ => 4 * FLOOR,
+            };
+            self.limits.memory_bytes = used.clamp(FLOOR, ceiling).next_power_of_two();
+        }
+    }
+
+    fn reclaim_guard(&mut self) -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
+        let used = self.footprint()?;
+        #[cfg(unix)]
+        if self.limits.adaptive {
+            self.adapt_memory(used, daemon::memory_pressure());
+        }
+        if used <= self.limits.memory_bytes {
             return None;
         }
         match INDEX_OPENS.try_write() {
@@ -736,7 +779,7 @@ impl Router {
             && let Some(result) = value.get_mut("result")
         {
             let control = (!brief_status || self.response_profile == ResponseProfile::Full).then(|| json!({"idle_seconds":self.limits.idle.as_secs_f64(),"memory_budget_bytes":self.limits.memory_bytes,
-                "max_active_requests":self.limits.active,"max_repos":self.max_repos,"retained_repos":self.entries.len(),
+                "adaptive_memory":self.limits.adaptive,"max_active_requests":self.limits.active,"max_repos":self.max_repos,"retained_repos":self.entries.len(),
                 "reclaimed_repos":self.reclaimed,"model_releases":self.model_releases,"process_footprint_bytes":self.footprint(),
                 "runtime_worker_repos": self.entries.values().filter(|entry| entry.backend.worker_pid().is_some()).count(),
                 "embedding_lifetime":"request-scoped native worker",
@@ -817,6 +860,9 @@ impl Router {
                     "repository directory does not exist",
                 )
             })?;
+        if name == "memory_record_batch" {
+            args.insert("repo".to_owned(), json!(root));
+        }
         let identity = blake3::hash(root.as_os_str().as_encoded_bytes())
             .to_hex()
             .to_string();
@@ -825,7 +871,7 @@ impl Router {
             .clock
             .checked_add(1)
             .ok_or_else(|| error("cgrx.repository_unavailable", "session counter exhausted"))?;
-        if self.checkpoints_only && checkpoint(&request.params) {
+        if self.checkpoints_only && working_checkpoint(&request.params) {
             validate_root(&root)?;
             // Generation zero is a revision-only snapshot. No graph or code
             // evidence is claimed for a task-scoped working checkpoint.
@@ -842,11 +888,36 @@ impl Router {
                     "managed index path unavailable",
                 )
             })?;
-            if snapshot_memory(name, &args)
-                && let Some(snapshot) = self.memory_snapshot(&root, &state)
-            {
-                // Only the router runs inference and commits writes. A failed
-                // snapshot can therefore fall back without replaying a mutation.
+            if checkpoint(&request.params) {
+                match fs::symlink_metadata(state.join(".cgrx/CURRENT")) {
+                    Ok(_) => match self.memory_snapshot(&root, &state) {
+                        Some(Some(snapshot)) => {
+                            return self
+                                .memory_call(&root, &identity, request.id, name, args, snapshot);
+                        }
+                        Some(None) => {
+                            // A verified publication predates HEAD. Memory checks
+                            // provenance against live files and the current revision.
+                        }
+                        None => {
+                            return Err(error(
+                                "cgrx.repository_unavailable",
+                                "cannot verify the memory snapshot",
+                            ));
+                        }
+                    },
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        self.recall_reader = None;
+                    }
+                    Err(_) => {
+                        return Err(error(
+                            "cgrx.repository_unavailable",
+                            "cannot inspect the memory snapshot",
+                        ));
+                    }
+                }
+                let snapshot = cgrx_cli::MemorySnapshotReader::checkpoint(&root)
+                    .map_err(|_| error("cgrx.repository_unavailable", "cannot pin memory HEAD"))?;
                 return self.memory_call(&root, &identity, request.id, name, args, snapshot);
             }
             self.recall_reader = None;
@@ -861,7 +932,7 @@ impl Router {
                     &state,
                     self.toolset,
                     self.response_profile,
-                    self.registered.is_some(),
+                    self.registered.as_ref() == Some(&root),
                 )
                 .map(EntryBackend::Worker)
             } else {
@@ -934,9 +1005,6 @@ impl Router {
                 .ok_or_else(|| error("cgrx.invalid_arguments", "handle must be a string"))?;
             let inner = entry.unwrap_handle(handle)?;
             args.insert("handle".to_owned(), json!(inner));
-        }
-        if name == "memory_record_batch" {
-            args.insert("repo".to_owned(), json!(root));
         }
         let frame = json!({"jsonrpc":"2.0","id":request.id,"method":"tools/call","params":{"name":name,"arguments":args}});
         let skip_refresh = self.skip_refresh_next;
@@ -1049,22 +1117,29 @@ impl Router {
         Ok(reply)
     }
 
-    fn memory_snapshot(&mut self, root: &Path, state: &Path) -> Option<RepoSnapshot> {
+    // A null reply means the verified publication predates the current HEAD.
+    fn memory_snapshot(&mut self, root: &Path, state: &Path) -> Option<Option<RepoSnapshot>> {
+        let mut pointer = Vec::new();
+        fs::File::open(state.join(".cgrx/CURRENT"))
+            .ok()?
+            .take(18)
+            .read_to_end(&mut pointer)
+            .ok()?;
+        if pointer.len() != 17 {
+            return None;
+        }
         if self
             .recall_reader
             .as_ref()
-            .is_none_or(|(path, _, _)| path != root)
+            .is_none_or(|(path, current, _, _)| path != root || *current != pointer)
         {
             self.recall_reader = None;
-            if !state.join(".cgrx/CURRENT").is_file() {
-                return None;
-            }
             let worker =
                 worker::Worker::start_snapshot(root, state, self.toolset, self.response_profile)
                     .ok()?;
-            self.recall_reader = Some((root.to_path_buf(), worker, Instant::now()));
+            self.recall_reader = Some((root.to_path_buf(), pointer, worker, Instant::now()));
         }
-        let (_, worker, last_used) = self.recall_reader.as_mut()?;
+        let (_, _, worker, last_used) = self.recall_reader.as_mut()?;
         let Ok((snapshot, _)) = worker.dispatch(worker::SNAPSHOT) else {
             self.recall_reader = None;
             return None;
@@ -1138,6 +1213,26 @@ fn checkpoint(params: &Value) -> bool {
     if args["repo"] == SHARED_MEMORY_REPO {
         return false;
     }
+    let unbound = |record: &Value| {
+        record.is_object() && record["symbol"].is_null() && record["symbol_ref"].is_null()
+    };
+    match params["name"].as_str() {
+        Some("memory_recall") => args.get("include_code").is_none_or(|v| v == false),
+        Some("memory_record") => unbound(args),
+        Some("memory_record_batch") => args["records"]
+            .as_array()
+            .is_some_and(|records| records.iter().all(unbound)),
+        Some("memory_update") => unbound(&args["record"]),
+        Some("memory_forget") => true,
+        _ => false,
+    }
+}
+
+fn working_checkpoint(params: &Value) -> bool {
+    let args = &params["arguments"];
+    if args["repo"] == SHARED_MEMORY_REPO {
+        return false;
+    }
     let record = match params["name"].as_str() {
         Some("memory_recall") => {
             return args["task_id"].is_string()
@@ -1157,14 +1252,6 @@ fn checkpoint(params: &Value) -> bool {
         && ["symbol", "symbol_ref", "path", "span"]
             .iter()
             .all(|k| record.get(k).is_none())
-}
-
-fn snapshot_memory(name: &str, args: &serde_json::Map<String, Value>) -> bool {
-    match name {
-        "memory_recall" => args.get("include_code").is_none_or(|v| v == false),
-        "memory_record" => !args.contains_key("symbol") && !args.contains_key("symbol_ref"),
-        _ => false,
-    }
 }
 
 fn decorate_response(response: &mut Value, root: &Path, identity: &str, entry: Option<&Entry>) {

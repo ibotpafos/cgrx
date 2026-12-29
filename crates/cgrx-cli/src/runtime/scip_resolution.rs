@@ -44,13 +44,24 @@ pub(super) fn resolve(
 ) -> Result<Vec<StoredArc>, RuntimeError> {
     let index = Index::parse_from_bytes(bytes)
         .map_err(|error| RuntimeError::new("scip_parse", error.to_string()))?;
+    resolve_index(index, sources, documents, path_hashes)
+}
+
+pub(super) fn resolve_index(
+    index: Index,
+    sources: &[(String, Vec<u8>)],
+    documents: &[StoredDocument],
+    path_hashes: &BTreeMap<String, Hash32>,
+) -> Result<Vec<StoredArc>, RuntimeError> {
     let source_by_path: BTreeMap<_, _> = sources
         .iter()
         .map(|(path, source)| (path.as_str(), source.as_slice()))
         .collect();
     let syntax_by_span: BTreeMap<_, Vec<_>> = documents
         .iter()
-        .filter(|document| document.provenance == "SYNTAX")
+        .filter(|document| {
+            document.provenance == "SYNTAX" && source_by_path.contains_key(document.path.as_str())
+        })
         .fold(BTreeMap::new(), |mut by_span, document| {
             by_span
                 .entry((
@@ -139,7 +150,9 @@ pub(super) fn resolve(
 
     let syntax_by_path: BTreeMap<_, Vec<_>> = documents
         .iter()
-        .filter(|document| document.provenance == "SYNTAX")
+        .filter(|document| {
+            document.provenance == "SYNTAX" && source_by_path.contains_key(document.path.as_str())
+        })
         .fold(BTreeMap::new(), |mut by_path, document| {
             by_path
                 .entry(document.path.as_str())

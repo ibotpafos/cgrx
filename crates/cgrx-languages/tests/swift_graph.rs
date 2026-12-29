@@ -530,3 +530,44 @@ fn proofs_are_deterministic_and_stable_hash_binds_both_exact_selectors() {
         assert_ne!(hash, changed.stable_hash());
     }
 }
+
+#[test]
+fn swift_infers_unambiguous_local_constructor_receivers() {
+    let source = br#"
+private struct Catalog { func refresh() {} }
+private func exact() {
+    let catalog = Catalog()
+    catalog.refresh()
+}
+private func mutable() {
+    var catalog = Catalog()
+    catalog.refresh()
+}
+private func shadowed() {
+    let catalog = Catalog()
+    if true {
+        let catalog = Other()
+        catalog.refresh()
+    }
+}
+private func factory(_ Catalog: () -> Other) {
+    let catalog = Catalog()
+    catalog.refresh()
+}
+private func returned() {
+    let catalog = makeCatalog()
+    catalog.refresh()
+}
+"#;
+    let calls: Vec<_> = extract(source)
+        .edges
+        .into_iter()
+        .filter_map(|edge| match edge.provenance {
+            Provenance::SwiftExact { owner, target } if edge.relation == RelationKind::Calls => {
+                Some((slice(source, owner), slice(source, target)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [("exact", "refresh")]);
+}

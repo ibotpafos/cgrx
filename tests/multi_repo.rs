@@ -491,6 +491,7 @@ fn batch_routes_only_the_explicit_worktree_and_rejects_bad_envelopes() {
     let usage = fs::read_to_string(d.0.join("log")).unwrap();
     let last: Value = serde_json::from_str(usage.lines().last().unwrap()).unwrap();
     assert_eq!(last["partial"], true);
+    assert_eq!(last["cache"], "none", "an unbound batch opened a graph");
     assert_eq!(data["results"][1]["id"], data["results"][2]["id"]);
     assert!(!b.join(".cgrx/memory/agent.mv2").exists());
     let id = &data["results"][1]["id"];
@@ -758,6 +759,69 @@ fn cold_memory_search_and_record_leave_graph_unloaded() {
 }
 
 #[test]
+fn cold_memory_mutations_follow_head_without_rebuilding_the_graph() {
+    let d = Dir::new();
+    let repo = d.repo("cold-memory-mutations", "fn parse() {}\n");
+    fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
+    let mut m = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+    let status = m.tool("status", json!({"repo":repo}));
+    assert!(
+        status["result"]["structuredContent"]["snapshot"].is_object(),
+        "{status}"
+    );
+    let mut note = json!({"fact":"Original checkpoint","confidence":900,
+        "source_kind":"tool","source_ref":"fixture"});
+    let saved = m.tool(
+        "memory_record_batch",
+        json!({"repo":repo,"records":[note.clone()]}),
+    );
+    let id = saved["result"]["structuredContent"]["results"][0]["id"].clone();
+    assert!(id.is_string(), "{saved}");
+    drop(m);
+    git(&repo, &["commit", "--allow-empty", "-m", "advance HEAD"]);
+
+    let log = d.0.join("cold-mutations.jsonl");
+    let mut m = Mcp::new(&d.0, "1", &log);
+    note["fact"] = json!("Updated checkpoint");
+    let updated = m.tool(
+        "memory_update",
+        json!({"repo":repo,"id":id,
+        "expected_version":1,"reason":"new HEAD","record":note}),
+    );
+    let data = &updated["result"]["structuredContent"];
+    assert_eq!(
+        data["snapshot"]["repo_revision"],
+        git_revision(&repo, "HEAD"),
+        "{updated}"
+    );
+    assert_eq!(data["snapshot"]["graph_generation"], 0, "{updated}");
+    assert_eq!(data["record"]["version"], 2, "{updated}");
+    let forgotten = m.tool(
+        "memory_forget",
+        json!({"repo":repo,"id":id,"expected_version":2}),
+    );
+    assert_eq!(
+        forgotten["result"]["structuredContent"]["deleted"], true,
+        "{forgotten}"
+    );
+    let found = m.tool(
+        "memory_recall",
+        json!({"repo":repo,"id":id,"include_history":true}),
+    );
+    assert_eq!(
+        found["result"]["structuredContent"]["results"],
+        json!([]),
+        "{found}"
+    );
+    for line in fs::read_to_string(log).unwrap().lines() {
+        assert_eq!(
+            serde_json::from_str::<Value>(line).unwrap()["cache"],
+            "none"
+        );
+    }
+}
+
+#[test]
 fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
     let d = Dir::new();
     let repo = d.repo("working-recall", "fn parse() {}\n");
@@ -765,6 +829,11 @@ fn exact_working_recall_keeps_snapshot_without_opening_the_graph() {
     let exact = json!({"repo":repo,"task_id":"parse","include_code":false});
     let (expected, snapshot) = {
         let mut m = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+        let status = m.tool("status", json!({"repo":repo}));
+        assert!(
+            status["result"]["structuredContent"]["snapshot"].is_object(),
+            "{status}"
+        );
         let saved = m.tool("memory_record", json!({"repo":repo,"memory_kind":"working","task_id":"parse",
             "fact":"Parser checkpoint for this fixture.","confidence":1000,"source_kind":"tool","source_ref":"fixture"}));
         let snapshot = saved["result"]["structuredContent"]["snapshot"].clone();
@@ -815,6 +884,11 @@ fn exact_working_recall_preserves_overlay_freshness_and_typed_errors() {
     fs::write(repo.join(".git/info/exclude"), ".cgrx/\n").unwrap();
     let exact = json!({"repo":repo,"memory_kind":"working","task_id":"parse"});
     let mut seed = Mcp::new(&d.0, "1", &d.0.join("seed.jsonl"));
+    let status = seed.tool("status", json!({"repo":repo}));
+    assert!(
+        status["result"]["structuredContent"]["snapshot"].is_object(),
+        "{status}"
+    );
     let saved = seed.tool("memory_record", json!({"repo":repo,"memory_kind":"working","task_id":"parse",
         "path":"main.rs","fact":"Code checkpoint for this fixture.","confidence":1000,"source_kind":"code"}));
     assert!(saved.get("result").is_some(), "{saved}");

@@ -509,3 +509,138 @@ fn parser_errors_retain_gaps_and_suppress_calls() {
     assert!(calls(&extraction).is_empty());
     gap(&extraction, "helper(1)", UnresolvedKind::Dispatch);
 }
+
+#[test]
+fn concrete_member_call_facts_identify_the_exact_owner_and_target() {
+    let source = br#"
+struct Other { void process(int frames) {} };
+struct Engine {
+    int frames = 0;
+    void process(int frames) {}
+};
+void render() {
+    Engine engine;
+    engine.process(64);
+}
+"#;
+    let extraction = extract("render.cpp", source);
+    let [fact] = extraction.cpp_member_calls.as_slice() else {
+        panic!(
+            "expected one exact call, got {:?}",
+            extraction.cpp_member_calls
+        );
+    };
+    assert_eq!(slice(source, fact.call), "engine.process(64)");
+    assert_eq!(slice(source, fact.caller), "render");
+    assert_eq!(slice(source, fact.receiver_type), "Engine");
+    assert_eq!(slice(source, fact.target), "process");
+    assert_eq!(
+        fact.target.start,
+        source
+            .windows(12)
+            .rposition(|w| w == b"process(int ")
+            .unwrap()
+    );
+    assert_eq!(
+        fact.receiver_type.start,
+        source.windows(8).position(|w| w == b"Engine {").unwrap()
+    );
+    assert!(calls(&extraction).is_empty());
+}
+
+#[test]
+fn uncertain_member_calls_keep_their_dispatch_gaps() {
+    for source in [
+        "struct T { virtual void run() {} }; void f() { T x; x.run(); }",
+        "struct B { void run() {} }; struct T : B {}; void f() { T x; x.run(); }",
+        "struct B { virtual void run() {} }; struct T : B { void run() {} }; void f() { T x; x.run(); }",
+        "struct T { void run() {} void run(int); }; void f() { T x; x.run(); }",
+        "struct T { void run(); }; void T::run() {} void f() { T x; x.run(); }",
+        "struct T { void run() {} }; void f() { T x; { auto x = unknown(); x.run(); } }",
+        "struct T { void run() {} }; void f() { using T = Other; T x; x.run(); }",
+        "struct T { void run() {} }; void f() { typedef Other T; T x; x.run(); }",
+        "struct T { void run() {} }; void f() { struct T { void run(); }; T x; x.run(); }",
+        "struct T { void run() {} }; void f() { T x; x.run(1); }",
+        "struct T { int run() { return 1; } }; int f() { T x; return sizeof(x.run()); }",
+        "class T { void run() {} }; void f() { T x; x.run(); }",
+        "struct T { void run() {} }; void f() { const T x; x.run(); }",
+        "#include \"macros.h\"\nstruct T { void run() {} }; void f() { T x; x.run(); }",
+    ] {
+        let extraction = extract("uncertain.cpp", source.as_bytes());
+        assert!(extraction.cpp_member_calls.is_empty(), "{source}");
+        assert!(
+            extraction
+                .unresolved
+                .iter()
+                .any(|entry| entry.kind == UnresolvedKind::Dispatch),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn nested_member_calls_follow_plain_object_reference_and_pointer_types() {
+    let source = b"
+struct Engine { void run() {} };
+struct Slot { Engine engine; Engine* pointer; Engine& reference; };
+struct Rig { Slot* slot; };
+void render(Rig& rig, Engine* pointer, Engine& reference) {
+    Engine local;
+    Engine* local_pointer = &local;
+    Engine& local_reference = local;
+    rig.slot->engine.run();
+    rig.slot->pointer->run();
+    rig.slot->reference.run();
+    pointer->run();
+    reference.run();
+    local_pointer->run();
+    local_reference.run();
+}
+";
+    let extraction = extract("nested.cpp", source);
+    let facts: Vec<_> = extraction
+        .cpp_member_calls
+        .iter()
+        .map(|fact| {
+            assert_eq!(slice(source, fact.receiver_type), "Engine");
+            assert_eq!(slice(source, fact.target), "run");
+            slice(source, fact.call)
+        })
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            "rig.slot->engine.run()",
+            "rig.slot->pointer->run()",
+            "rig.slot->reference.run()",
+            "pointer->run()",
+            "reference.run()",
+            "local_pointer->run()",
+            "local_reference.run()",
+        ]
+    );
+}
+
+#[test]
+fn nested_member_calls_keep_gaps_for_unproven_types() {
+    for source in [
+        "struct E { void run() {} }; struct S { private: E e; }; void f(S& s) { s.e.run(); }",
+        "struct E { virtual void run() {} }; struct S { E e; }; void f(S& s) { s.e.run(); }",
+        "struct E { void run() {} }; struct S { const E e; }; void f(S& s) { s.e.run(); }",
+        "struct E { void run() {} }; struct S { using Alias = E; Alias e; }; void f(S& s) { s.e.run(); }",
+        "struct E { void run() {} }; struct S { E e; }; void f() { using E = Other; S s; auto p = factory(); p->run(); }",
+        "struct E { void run() {} }; struct S { E e; }; void f(S** s) { s->e.run(); }",
+        "struct E { void run() {} }; void f(E* p) { p.run(); }",
+        "struct E { void run() {} }; struct S { E e; }; void f(S& s) { { auto s = factory(); s.e.run(); } }",
+    ] {
+        let extraction = extract("nested-uncertain.cpp", source.as_bytes());
+        assert!(extraction.cpp_member_calls.is_empty(), "{source}");
+        assert!(
+            extraction
+                .unresolved
+                .iter()
+                .any(|entry| entry.kind == UnresolvedKind::Dispatch),
+            "{source}"
+        );
+    }
+}

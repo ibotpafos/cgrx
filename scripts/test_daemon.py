@@ -1,6 +1,7 @@
 """Unix socket integration. Set CGRX_TEST_BINARY to a freshly built executable."""
 import json
 import os
+import signal
 import shutil
 from pathlib import Path
 import subprocess as sp
@@ -18,13 +19,13 @@ class Daemon(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.sock = str(self.root / "graph.sock")
         self.exe = os.environ["CGRX_TEST_BINARY"]
-        self.env = dict(os.environ, CGRX_USAGE_LOG=str(self.root / "usage"),
+        self.env = dict(os.environ, CGRX_MCP_MODE="classic", CGRX_USAGE_LOG=str(self.root / "usage"),
                         CGRX_MEMORY_EMBEDDINGS="off", CGRX_RESOURCE_DIR=str(self.root / "leases"))
         self.env.pop("CGRX_TOOLSET", None)
 
     def start(self, *options):
         proc = sp.Popen([self.exe, "daemon", self.sock, "--toolset", "full","--response-profile","full", *options],
-                        env=self.env, stdout=sp.PIPE, text=True)
+                        env=self.env, stdout=sp.PIPE, text=True, start_new_session=True)
         self.addCleanup(self.stop, proc)
         self.assertEqual(proc.stdout.readline().strip(), "ready")
         return proc
@@ -32,7 +33,11 @@ class Daemon(unittest.TestCase):
     @staticmethod
     def stop(proc):
         if proc.poll() is None:
-            proc.terminate()
+            # Stop index workers before the fixture removes their managed cache.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             proc.wait(timeout=10)
         proc.stdout.close()
 
@@ -247,6 +252,12 @@ class Daemon(unittest.TestCase):
         self.assertTrue(self.request(a,"search_graph",query="Immediate")["result"]["structuredContent"]["matches"])
 
     def test_registered_graphs_are_independent(self):
+        self.check_graphs_are_independent(registered=True)
+
+    def test_unregistered_graphs_are_independent(self):
+        self.check_graphs_are_independent(registered=False)
+
+    def check_graphs_are_independent(self, registered):
         import shutil
         import concurrent.futures
         a,b = self.repo("a"), self.repo("b")
@@ -254,6 +265,9 @@ class Daemon(unittest.TestCase):
         file.write_text(json.dumps([str(a),str(b)]))
         wrapper = self.root / "slow-git"
         wrapper.write_text("""#!/bin/sh
+if [ "$PWD" = "$SLOW_ROOT" ] && [ -f "$COUNT" ]; then
+    case " $* " in *" status "*) echo status >> "$COUNT";; esac
+fi
 if [ "$PWD" = "$SLOW_ROOT" ] && [ -f "$PAUSE" ] && [ "$1" != rev-parse ]; then
     touch "$ENTERED"
     i=0
@@ -264,15 +278,21 @@ exec "$REAL_GIT" "$@"
         wrapper.chmod(0o700)
         pause = self.root/"pause"
         entered = self.root/"entered"
-        self.env.update(CGRX_GIT=str(wrapper), REAL_GIT=shutil.which("git"),
+        counter = self.root/"count"
+        self.env.update(CGRX_GIT=str(wrapper), REAL_GIT=shutil.which("git"), COUNT=str(counter),
                         SLOW_ROOT=str(a), PAUSE=str(pause), ENTERED=str(entered))
-        self.start("--registry",str(file))
         deadline=time.monotonic()+15
-        while not all(p["completed"] for p in self.core()["projects"]):
-            self.assertLess(time.monotonic(),deadline)
-            time.sleep(.05)
+        if registered:
+            self.start("--registry",str(file))
+            while not all(p["completed"] for p in self.core()["projects"]):
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.05)
+        else:
+            self.start("--max-repos","2")
+            for repo in (a,b):
+                self.assertFalse(self.request(repo)["result"].get("isError", False))
         pause.touch()
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
             slow=pool.submit(self.request,a)
             try:
                 while not entered.exists():
@@ -281,14 +301,28 @@ exec "$REAL_GIT" "$@"
                 handshake = json.dumps(dict(jsonrpc="2.0",id=4,method="tools/list"))+"\n"
                 tools = sp.check_output([self.exe,"connect",self.sock],input=handshake,text=True,timeout=2)
                 self.assertIn("tools",json.loads(tools)["result"])
-                self.assertIn("result",pool.submit(self.request,b).result(timeout=2))
+                self.assertFalse(pool.submit(self.request,b,brief=True).result(timeout=2)["result"].get("isError", False))
                 recall = pool.submit(self.request,a,"memory_recall",task_id="paused",
                                      memory_kind="working",include_code=False)
                 self.assertIn("result",recall.result(timeout=2))
+                brief=pool.submit(self.request,a,brief=True)
+                queued = [pool.submit(self.request,a,brief=True) for _ in range(3)]
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    brief.result(timeout=.35)
                 self.assertFalse(slow.done())
+                counter.touch()
             finally:
                 pause.unlink()
             self.assertIn("result",slow.result(timeout=5))
+            self.assertIn("result",brief.result(timeout=5))
+            for other in queued:
+                self.assertIn("result",other.result(timeout=5))
+            calls = counter.read_text().splitlines()
+            self.assertEqual(len(calls),1)
+            self.request(a,brief=True)
+            self.assertEqual(len(counter.read_text().splitlines()),2)
+        if not registered:
+            return
         (b/"main.rs").write_text("fn Fresh() {}")
         status=self.request(b)["result"]["structuredContent"]
         self.assertTrue(status["similarity_index"]["on_demand"])
@@ -300,6 +334,29 @@ exec "$REAL_GIT" "$@"
         while not self.request(b)["result"]["structuredContent"]["similarity_index"]["ready"]:
             self.assertLess(time.monotonic(),deadline)
             time.sleep(.05)
+
+    def test_idle_registry_capacity_is_shared(self):
+        self.check_shared_capacity(warm=True)
+
+    def test_initial_warmup_does_not_displace_borrowers(self):
+        self.check_shared_capacity(warm=False)
+
+    def check_shared_capacity(self, warm):
+        a,b,c,d = (self.repo(n) for n in ("watched","one","two","three"))
+        registry=self.root/"projects.json"
+        registry.write_text(json.dumps([str(a)]))
+        self.start("--registry",str(registry),"--max-repos","3")
+        if warm:
+            end = time.monotonic() + 12
+            while not self.core()["projects"][0]["completed"]:
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.05)
+        for root in (b,c,d,b,c,d):
+            self.assertIn("structuredContent",self.request(root)["result"])
+        rows = (self.root/"usage").read_text().splitlines()
+        self.assertEqual([json.loads(r)["cache"] for r in rows[-3:]], ["hit"]*3)
+        self.assertIn("structuredContent",self.request(a)["result"])
+        self.assertTrue(self.core()["projects"][0]["resident"])
 
     def test_registered_graph_survives_spare_slot_turnover(self):
         a,b,c = (self.repo(n) for n in ("tracked","one","two"))
@@ -414,6 +471,24 @@ exec "$REAL_GIT" "$@"
         (a/"main.rs").write_text("fn Newer() {}")
         self.assertFalse(wait(lambda row:row["events"]>0 and not row["pending"])["resident"])
         self.assertTrue(self.request(a,"search_graph",query="Newer")["result"]["structuredContent"]["matches"])
+
+    def test_unregistered_brief_status_burst_refreshes_each_worktree(self):
+        import concurrent.futures
+
+        repos = [self.repo(name) for name in ("burst-a", "burst-b")]
+        self.start("--max-repos", "2")
+        before = {
+            repo: self.request(repo, brief=True)["result"]["structuredContent"]["snapshot"]
+            for repo in repos
+        }
+        for repo in repos:
+            (repo / "main.rs").write_text(f"fn Updated_{repo.name[-1]}() {{}}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            burst = [(repo, pool.submit(self.request, repo, brief=True)) for repo in repos * 6]
+            for repo, pending in burst:
+                status = pending.result()["result"]["structuredContent"]
+                self.assertNotEqual(status["snapshot"], before[repo])
 
     def test_idle_expiry_and_concurrent_clients(self):
         import concurrent.futures

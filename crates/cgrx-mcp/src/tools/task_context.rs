@@ -47,6 +47,7 @@ fn recall(store: &MemoryStore, task: &str) -> std::io::Result<(Vec<Value>, bool)
     let rows = result
         .results
         .into_iter()
+        .filter(|hit| hit.record.source_ref.as_deref() != Some("task-feedback:incorrect"))
         .map(|hit| {
             let d = hit.record.decision;
             json!({"id":d.id,"fact":d.fact,"confidence":d.confidence,"freshness":hit.freshness})

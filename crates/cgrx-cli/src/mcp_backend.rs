@@ -502,7 +502,7 @@ impl ToolBackend for RuntimeMcpBackend {
                     "repository HEAD changed while preparing risk baseline; retry",
                 ));
             }
-            self.risk_baseline = Some(runtime.risk_baseline());
+            self.risk_baseline = Some(runtime.risk_baseline_for(&self.runtime));
         } else if !cache_hit {
             if mode == "review"
                 && let Some(result) = self
@@ -513,7 +513,8 @@ impl ToolBackend for RuntimeMcpBackend {
                 return Ok(result);
             }
             self.risk_baseline = Some(
-                Runtime::risk_baseline_at_commit(root, &revision).map_err(runtime_backend_error)?,
+                Runtime::risk_baseline_at_commit_for(root, &revision, Some(&self.runtime))
+                    .map_err(runtime_backend_error)?,
             );
         }
         let baseline = self.risk_baseline.as_ref().expect("baseline loaded");
@@ -832,7 +833,13 @@ impl ToolBackend for RuntimeMcpBackend {
         let limit = usize_argument(limit, "limit")?;
         let offset = usize_argument(offset, "offset")?;
         self.runtime
-            .get_architecture(&scope, usize::from(package_depth), limit, offset)
+            .get_architecture_for_repo(
+                &scope,
+                usize::from(package_depth),
+                limit,
+                offset,
+                self.watch_root.as_deref(),
+            )
             .map_err(runtime_backend_error)
     }
 
@@ -1168,6 +1175,7 @@ impl ToolBackend for RuntimeMcpBackend {
             },
             "similarity_index":self.runtime.similarity_index_status(),
             "swift_compiler":self.runtime.swift_compiler_status(),
+            "auto_compiler":self.runtime.auto_compiler_status(),
             "freshness":if self.watch_root.is_some() { "WATCHED" } else { "PINNED" },
             "changed_paths":self.runtime.git_changed_paths(),
             "coverage":bounded_coverage,

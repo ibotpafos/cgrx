@@ -345,6 +345,14 @@ fn deterministic_runtime_insights_explain_priority_without_an_llm() {
 }
 
 #[test]
+fn runtime_evidence_status_does_not_create_an_observation_store() {
+    let (_repository, state, _) = fixture();
+    let runtime = Runtime::open(state.path()).unwrap();
+    assert_eq!(runtime.runtime_evidence_status().unwrap().revisions, 0);
+    assert!(!state.path().join(".cgrx/observations").exists());
+}
+
+#[test]
 fn changed_graph_snapshot_never_reuses_stale_runtime_ranking() {
     let (repository, state, revision) = fixture();
     let mut runtime = Runtime::open(state.path()).unwrap();

@@ -244,6 +244,7 @@ impl Runtime {
             untracked_scan_cache: None,
             status_index: Default::default(),
             swift_compiler: Default::default(),
+            auto_calls: Default::default(),
         }
     }
     pub(super) fn quality_worker_status(&self) -> Result<Value, RuntimeError> {

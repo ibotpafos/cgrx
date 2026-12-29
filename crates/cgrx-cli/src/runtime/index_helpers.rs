@@ -11,6 +11,8 @@ use cgrx_languages::pack_for_path;
 
 use cgrx_cgcr::CoverageMetadata;
 
+pub(super) mod shared_cache;
+
 // Preserve the ordered JSON array and bound temporary row buffers per batch.
 pub(super) fn serialize_rows<T: serde::Serialize + Sync, S: serde::Serializer>(
     rows: &[T],
@@ -65,7 +67,7 @@ use super::ts_helpers::{is_ts_inventory_path, is_ts_resolution_config, scan_ts_i
 use super::{
     EDGES_SEGMENT, EXTRACTION_REVISION, GenerationWriter, IndexReport, NODES_SEGMENT, RepoSnapshot,
     RuntimeError, StoredIndex, StoredTsFileFacts, TERMS_MARKER, TERMS_SEGMENT, TsResolutionConfig,
-    open_current_report,
+    open_current_index,
 };
 
 /// Extraction runs in bounded batches so indexing never retains every
@@ -170,7 +172,22 @@ pub(super) fn index_source(
     let scip_hash = scip_bytes
         .as_deref()
         .map(super::scip_resolution::semantic_hash);
-    let graph_generation = generation_id_with_semantic(&revision, scip_hash);
+    let replacements = (committed_head && !unborn && std::env::var_os("CGRX_GIT").is_none())
+        .then(|| git_replacements(&root))
+        .transpose()?;
+    let generation_input = match &replacements {
+        Some(refs) if !refs.is_empty() => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"cgrx.git-replacements\0");
+            hash.update(refs);
+            if let Some(scip) = scip_hash {
+                hash.update(&scip.0);
+            }
+            Some(Hash32(*hash.finalize().as_bytes()))
+        }
+        _ => scip_hash,
+    };
+    let graph_generation = generation_id_with_semantic(&revision, generation_input);
     let snapshot = RepoSnapshot {
         repo_revision: revision,
         working_tree_digest,
@@ -191,29 +208,104 @@ pub(super) fn index_source(
                 ));
             }
         }
-        if managed_base_revision(&root)? != snapshot.repo_revision {
+        if managed_base_revision(&root)? != snapshot.repo_revision
+            || (replacements.is_some() && Some(git_replacements(&root)?) != replacements)
+        {
             return Err(RuntimeError::new(
                 "index_input_changed",
-                "HEAD changed during index construction; retry",
+                "Git inputs changed during index construction; retry",
             ));
         }
         Ok(())
     };
-    if let Some(report) = open_current_report(state, &snapshot) {
+    if let Some(stored) = open_current_index(state, &snapshot) {
         check_input()?;
-        return Ok((report, None));
+        let report = IndexReport {
+            snapshot,
+            index_input_bytes: stored.index_input_bytes,
+            indexed_files: stored.indexed_files,
+            scip_edges: stored.scip_edges,
+        };
+        return Ok((report, committed_head.then_some(stored)));
     }
-    let mut stored = build_source_index(
-        &root,
-        snapshot.clone(),
-        committed_head,
-        scip_bytes.as_deref(),
-        scip_input_hash,
-        None,
-    )?;
-    rebuild_similarity_index(&mut stored);
-    let nodes = serde_json::to_vec(&stored)
-        .map_err(|error| RuntimeError::new("serialize", error.to_string()))?;
+    // Only the usual immutable Git identity may participate in shared caching.
+    let cache = replacements
+        .as_ref()
+        .filter(|refs| refs.is_empty())
+        .and_then(|_| shared_cache::Cache::for_repo(&root));
+    let compiler_cache = cache
+        .as_ref()
+        .filter(|_| scip_hash.is_some())
+        .and_then(|_| shared_cache::Cache::for_worktree(&root));
+    let tree_id = |rev: &str| {
+        git_text(
+            &root,
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{rev}^{{tree}}"),
+            ],
+        )
+        .ok()
+    };
+    let graph_key = (|| {
+        let native_cache = cache.as_ref()?;
+        let tree = tree_id(&snapshot.repo_revision)?;
+        let (owner, key) = if let Some(hash) = scip_hash {
+            let owner = compiler_cache.as_ref()?;
+            (owner, owner.compiler_key(&root, &tree, hash))
+        } else {
+            (native_cache, native_cache.graph_key(&tree))
+        };
+        Some((owner, key, tree))
+    })();
+    let cached = graph_key.as_ref().and_then(|(owner, path, tree)| {
+        let mut nodes = owner.read(path)?;
+        let mut stored: StoredIndex = serde_json::from_slice(&nodes).ok()?;
+        if stored.extraction_revision != EXTRACTION_REVISION
+            || !stored.similarity_index.is_current()
+            || stored.scip_input_hash != scip_input_hash
+            || !stored.scip_policy_is_current()
+            || stored.snapshot.working_tree_digest != snapshot.working_tree_digest
+        {
+            return None;
+        }
+        if stored.snapshot != snapshot {
+            if tree_id(&stored.snapshot.repo_revision)?.as_str() != tree {
+                return None;
+            }
+            stored.snapshot = snapshot.clone();
+            nodes = serde_json::to_vec(&stored).ok()?;
+        }
+        Some((stored, nodes))
+    });
+    let (stored, nodes) = if let Some(cached) = cached {
+        cached
+    } else {
+        let mut stored = build_source_index(
+            &root,
+            snapshot.clone(),
+            committed_head,
+            scip_bytes.as_deref().zip(scip_input_hash),
+            None,
+            cache.as_ref(),
+        )?;
+        rebuild_similarity_index(&mut stored);
+        let nodes = serde_json::to_vec(&stored)
+            .map_err(|error| RuntimeError::new("serialize", error.to_string()))?;
+        if let Some((owner, path, _)) = graph_key {
+            owner.write(&path, &nodes);
+        }
+        for cache in [cache.as_ref(), compiler_cache.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            cache.maintain();
+        }
+        (stored, nodes)
+    };
     let segments: [(&str, &[u8]); 3] = [
         (NODES_SEGMENT, &nodes),
         (EDGES_SEGMENT, b"[]"),
@@ -268,6 +360,44 @@ pub(super) fn index_source(
     })
 }
 
+#[test]
+fn committed_index_hit_retains_the_verified_graph_for_open() {
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git_text(root, &["init", "-q"]).unwrap();
+    let (built, _) = index_source(root, state.path(), true, None, None).unwrap();
+    let (reused, graph) = index_source(root, state.path(), true, None, None).unwrap();
+    assert_eq!(built.snapshot, reused.snapshot);
+    assert!(
+        graph.is_some(),
+        "opening a cache hit must not reread the graph"
+    );
+}
+
+fn git_replacements(root: &Path) -> Result<Vec<u8>, RuntimeError> {
+    git_bytes(root, &["replace", "--format=long", "--list"])
+}
+
+pub(super) fn review_cache(
+    root: &Path,
+    revision: &str,
+    live: Option<&RepoSnapshot>,
+) -> Option<(shared_cache::Cache, std::path::PathBuf)> {
+    if std::env::var_os("CGRX_GIT").is_some() || !git_replacements(root).ok()?.is_empty() {
+        return None;
+    }
+    let cache = shared_cache::Cache::for_repo(root)?;
+    let key = match live {
+        Some(snapshot) => blake3::hash(&serde_json::to_vec(snapshot).ok()?)
+            .to_hex()
+            .to_string(),
+        None => "none".to_owned(),
+    };
+    let path = cache.graph_key(&format!("review-v1-{revision}-{key}"));
+    Some((cache, path))
+}
+
 /// Build an isolated historical graph from immutable Git blobs. This neither
 /// checks out files nor publishes to the live HEAD index or project memory.
 pub(super) fn committed_index(
@@ -280,8 +410,9 @@ pub(super) fn committed_index(
         working_tree_digest: Hash32(*blake3::hash(&[]).as_bytes()),
         graph_generation: generation_id_with_semantic(revision, None),
     };
-    let mut stored = build_source_index(root, snapshot, true, None, None, paths)?;
-    super::scan_helpers::normalize_stored(&mut stored);
+    let cache = review_cache(root, revision, None).map(|pair| pair.0);
+    let mut stored = build_source_index(root, snapshot, true, None, paths, cache.as_ref())?;
+    super::Runtime::prepare_query_index(&mut stored);
     Ok(stored)
 }
 
@@ -289,14 +420,25 @@ fn build_source_index(
     root: &Path,
     snapshot: RepoSnapshot,
     committed_head: bool,
-    scip_bytes: Option<&[u8]>,
-    scip_input_hash: Option<Hash32>,
+    scip: Option<(&[u8], Hash32)>,
     selected: Option<&std::collections::BTreeSet<String>>,
+    cache: Option<&shared_cache::Cache>,
 ) -> Result<StoredIndex, RuntimeError> {
     let revision = &snapshot.repo_revision;
     let unborn = revision == UNBORN_REVISION;
     let committed_objects = if committed_head && !unborn {
-        parse_committed_tree(&git_bytes(root, &["ls-tree", "-r", "-z", revision, "--"])?)?
+        let args = [
+            "--no-replace-objects",
+            "ls-tree",
+            "-r",
+            "-z",
+            revision,
+            "--",
+        ];
+        parse_committed_tree(&git_bytes(
+            root,
+            if cache.is_some() { &args } else { &args[1..] },
+        )?)?
     } else {
         BTreeMap::new()
     };
@@ -321,7 +463,7 @@ fn build_source_index(
     let mut excluded_paths = Vec::new();
     let mut index_input_bytes = 0_u64;
     let mut blob_batch = (committed_head && !unborn)
-        .then(|| GitBlobBatch::spawn(root))
+        .then(|| GitBlobBatch::spawn(root, cache.is_none()))
         .transpose()?;
     let mut sources = Vec::new();
     let mut buffered_bytes = 0_usize;
@@ -443,7 +585,7 @@ fn build_source_index(
         sources.push((relative, source));
         if sources.len() >= EXTRACTION_BATCH_FILES || buffered_bytes >= EXTRACTION_BATCH_BYTES {
             absorb_extracted(
-                extract_sources_parallel(&sources)?,
+                extract_sources_parallel(&sources, cache)?,
                 &mut path_hashes,
                 &mut rust_files,
                 &mut python_files,
@@ -461,7 +603,7 @@ fn build_source_index(
     }
     if !sources.is_empty() {
         absorb_extracted(
-            extract_sources_parallel(&sources)?,
+            extract_sources_parallel(&sources, cache)?,
             &mut path_hashes,
             &mut rust_files,
             &mut python_files,
@@ -518,7 +660,7 @@ fn build_source_index(
         &mut Default::default(),
         true,
     );
-    let scip_edges = if let Some(bytes) = scip_bytes {
+    let scip_edges = if let Some((bytes, _)) = scip {
         let imported = super::scip_resolution::resolve(bytes, &sources, &documents, &path_hashes)?;
         let count = imported.len() as u64;
         arcs.extend(imported);
@@ -550,10 +692,8 @@ fn build_source_index(
         index_input_bytes,
         indexed_files,
         scip_edges,
-        scip_resolution_revision: scip_bytes
-            .as_ref()
-            .map(|_| super::scip_resolution::RESOLUTION_REVISION),
-        scip_input_hash,
+        scip_resolution_revision: scip.map(|_| super::scip_resolution::RESOLUTION_REVISION),
+        scip_input_hash: scip.map(|(_, hash)| hash),
         path_hashes,
         documents,
         arcs,
@@ -568,4 +708,235 @@ fn build_source_index(
     };
     refresh_proof_gaps(&mut stored);
     Ok(stored)
+}
+
+#[test]
+fn shared_cache_reuses_only_matching_inputs_and_recovers_from_corruption() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = shared_cache::Cache::new(directory.path());
+    let first = cache.parse_key("src/a.rs", blake3::hash(b"fn a() {}"));
+    let edited = cache.parse_key("src/a.rs", blake3::hash(b"fn b() {}"));
+    let renamed = cache.parse_key("src/b.rs", blake3::hash(b"fn a() {}"));
+    cache.write(&first, b"facts");
+    assert_eq!(cache.read(&first).as_deref(), Some(b"facts".as_slice()));
+    assert!(cache.read(&edited).is_none());
+    assert!(cache.read(&renamed).is_none());
+    fs::write(&first, b"corrupt").unwrap();
+    assert!(cache.read(&first).is_none());
+    cache.write(&first, b"recovered");
+    assert_eq!(cache.read(&first).as_deref(), Some(b"recovered".as_slice()));
+}
+
+#[test]
+fn historical_baseline_reuses_checked_metadata() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git_bytes(root, &["init", "-q"]).unwrap();
+    fs::write(root.join("lib.rs"), "fn a() {} fn b() { a(); }").unwrap();
+    git_bytes(root, &["add", "."]).unwrap();
+    git_bytes(
+        root,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "-qm",
+            "test",
+        ],
+    )
+    .unwrap();
+    let rev = git_text(root, &["rev-parse", "HEAD"]).unwrap();
+    let key = shared_cache::Cache::for_repo(root)
+        .unwrap()
+        .graph_key(&format!("review-v1-{rev}-none"));
+    let read = || super::Runtime::risk_baseline_at_commit(root, &rev).unwrap();
+    assert_eq!(read().revision(), rev);
+    assert!(key.is_file());
+    assert_eq!(read().revision(), rev);
+    fs::write(&key, b"broken").unwrap();
+    assert_eq!(read().revision(), rev);
+    assert!(fs::metadata(key).unwrap().len() > 6);
+}
+
+#[test]
+fn managed_cache_preserves_committed_graph_and_invalidates_changed_inputs() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| git_bytes(root, args).unwrap();
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "CGRX Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    fs::write(root.join("lib.rs"), "pub fn original() {}").unwrap();
+    fs::write(root.join("other.rs"), "pub fn unchanged() {}").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "initial"]);
+    let build = || {
+        let state = tempfile::tempdir().unwrap();
+        index_source(root, state.path(), true, None, None)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let cold = build();
+    let cache = shared_cache::Cache::for_repo(root).unwrap();
+    let graph = cache.graph_key(&git_text(root, &["rev-parse", "HEAD^{tree}"]).unwrap());
+    assert!(cache.read(&graph).is_some());
+    git(&["commit", "--allow-empty", "-qm", "same tree"]);
+    let mut rebased = build();
+    assert_ne!(rebased.snapshot.repo_revision, cold.snapshot.repo_revision);
+    assert_eq!(fs::read_dir(graph.parent().unwrap()).unwrap().count(), 1);
+    rebased.snapshot = cold.snapshot.clone();
+    assert_eq!(cold, rebased);
+    git(&["reset", "--soft", &cold.snapshot.repo_revision]);
+    let unchanged = cache.parse_key("other.rs", blake3::hash(b"pub fn unchanged() {}"));
+    assert!(cache.read(&unchanged).is_some());
+
+    fs::write(root.join("lib.rs"), "pub fn edited() {}").unwrap();
+    assert_eq!(cold, build());
+    assert!(
+        !cache
+            .parse_key("lib.rs", blake3::hash(b"pub fn edited() {}"))
+            .exists()
+    );
+
+    // Force extraction to load the cached facts after discarding the graph.
+    fs::remove_file(graph).unwrap();
+    assert_eq!(cold, build());
+
+    let original_blob = git_text(root, &["rev-parse", "HEAD:lib.rs"]).unwrap();
+    let edited_blob = git_text(root, &["hash-object", "-w", "lib.rs"]).unwrap();
+    let active = tempfile::tempdir().unwrap();
+    let before = index_source(root, active.path(), true, None, None)
+        .unwrap()
+        .0;
+    git(&["replace", &original_blob, &edited_blob]);
+    let (replaced, graph) = index_source(root, active.path(), true, None, None).unwrap();
+    assert_ne!(
+        replaced.snapshot.graph_generation,
+        before.snapshot.graph_generation
+    );
+    assert_ne!(
+        cold.path_hashes["lib.rs"],
+        graph.unwrap().path_hashes["lib.rs"]
+    );
+    git(&["replace", "-d", &original_blob]);
+    assert_eq!(
+        before.snapshot,
+        index_source(root, active.path(), true, None, None)
+            .unwrap()
+            .0
+            .snapshot
+    );
+    assert_eq!(cold, build());
+
+    git(&["add", "lib.rs"]);
+    git(&["commit", "-qm", "edit"]);
+    let updated = build();
+    assert_ne!(cold.path_hashes["lib.rs"], updated.path_hashes["lib.rs"]);
+    assert_eq!(
+        cold.path_hashes["other.rs"],
+        updated.path_hashes["other.rs"]
+    );
+    assert!(
+        updated
+            .documents
+            .iter()
+            .any(|doc| doc.qualified_name == "edited")
+    );
+    assert!(
+        !updated
+            .documents
+            .iter()
+            .any(|doc| doc.qualified_name == "original")
+    );
+}
+
+#[test]
+fn linked_worktrees_share_native_base_and_keep_compiler_graph_local() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().join("base");
+    let linked = repo.path().join("linked");
+    fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| git_bytes(&root, args).unwrap();
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "CGRX Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    fs::write(root.join("lib.ts"), "export function base() {}\n").unwrap();
+    fs::write(
+        root.join("other.ts"),
+        "import { base } from './lib';\nexport function shared() { base(); }\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "initial"]);
+    git(&["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+    let build = |dir: &Path, scip: Option<&Path>| {
+        let state = tempfile::tempdir().unwrap();
+        index_source(dir, state.path(), true, scip, None)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let original = build(&root, None);
+    let target = original
+        .documents
+        .iter()
+        .find(|doc| doc.provenance == "SYNTAX" && doc.qualified_name == "base")
+        .unwrap()
+        .node_id;
+    assert!(
+        original
+            .arcs
+            .iter()
+            .any(|arc| arc.target == target && arc.kind == cgrx_core::RelationKind::Calls)
+    );
+    assert_eq!(build(&linked, None), original);
+    let tree = git_text(&root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+    assert_eq!(
+        shared_cache::Cache::for_repo(&root)
+            .unwrap()
+            .graph_key(&tree),
+        shared_cache::Cache::for_repo(&linked)
+            .unwrap()
+            .graph_key(&tree),
+    );
+    let compiler = repo.path().join("test.scip");
+    fs::write(&compiler, []).unwrap();
+    let semantic = build(&root, Some(&compiler));
+    let semantic_hash = super::scip_resolution::semantic_hash(&[]);
+    let compiler_key = |dir: &Path| {
+        let dir = dir.canonicalize().unwrap();
+        let cache = shared_cache::Cache::for_worktree(&dir).unwrap();
+        cache.compiler_key(&dir, &tree, semantic_hash)
+    };
+    let cached = compiler_key(&root);
+    assert!(
+        shared_cache::Cache::for_worktree(&root)
+            .unwrap()
+            .read(&cached)
+            .is_some()
+    );
+    assert!(!compiler_key(&linked).exists());
+    git(&["commit", "--allow-empty", "-qm", "same compiler inputs"]);
+    let mut reused = build(&root, Some(&compiler));
+    assert_ne!(reused.snapshot, semantic.snapshot);
+    reused.snapshot = semantic.snapshot.clone();
+    assert_eq!(reused, semantic);
+    assert_eq!(fs::read_dir(cached.parent().unwrap()).unwrap().count(), 1);
+
+    fs::remove_file(linked.join("lib.ts")).unwrap();
+    fs::write(linked.join("new.ts"), "export function branch() {}\n").unwrap();
+    git_bytes(&linked, &["add", "-A"]).unwrap();
+    git_bytes(&linked, &["commit", "-qm", "branch delta"]).unwrap();
+    let changed = build(&linked, None);
+    assert_eq!(
+        changed.path_hashes["other.ts"],
+        original.path_hashes["other.ts"]
+    );
+    assert!(changed.arcs.iter().all(|arc| arc.target != target));
+    assert!(!changed.path_hashes.contains_key("lib.ts"));
+    assert!(changed.path_hashes.contains_key("new.ts"));
+    assert!(!build(&root, None).path_hashes.contains_key("new.ts"));
 }

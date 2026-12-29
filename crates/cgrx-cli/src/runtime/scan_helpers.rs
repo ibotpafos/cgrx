@@ -35,6 +35,7 @@ pub(super) struct QueryIndex {
     syntax_documents_by_name: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
     syntax_documents_by_folded_name: BTreeMap<String, Vec<usize>>,
     syntax_document_indices_by_path: BTreeMap<super::stored_text::StoredText, Vec<usize>>,
+    arc_indices_by_evidence_path: BTreeMap<String, Vec<usize>>,
     definitive_arc_indices: Vec<usize>,
     incoming_definitive_arcs: BTreeMap<u64, Vec<usize>>,
     outgoing_definitive_arcs: BTreeMap<u64, Vec<usize>>,
@@ -85,6 +86,7 @@ pub(super) fn rebuild_query_index(stored: &mut StoredIndex) {
             .push(index);
         live_nodes.insert(document.node_id);
     }
+    let mut arc_indices_by_evidence_path = BTreeMap::<&str, Vec<usize>>::new();
     let mut definitive_arc_indices = Vec::new();
     let mut incoming_definitive_arcs = BTreeMap::<u64, Vec<usize>>::new();
     let mut outgoing_definitive_arcs = BTreeMap::<u64, Vec<usize>>::new();
@@ -92,6 +94,10 @@ pub(super) fn rebuild_query_index(stored: &mut StoredIndex) {
         let Some(evidence) = arc.evidence.as_ref() else {
             continue;
         };
+        arc_indices_by_evidence_path
+            .entry(&evidence.path)
+            .or_default()
+            .push(index);
         if live_nodes.contains(&arc.source)
             && live_nodes.contains(&arc.target)
             && evidence.is_definitive()
@@ -116,10 +122,25 @@ pub(super) fn rebuild_query_index(stored: &mut StoredIndex) {
         syntax_documents_by_name,
         syntax_documents_by_folded_name,
         syntax_document_indices_by_path,
+        arc_indices_by_evidence_path: arc_indices_by_evidence_path
+            .into_iter()
+            .map(|(path, indices)| (path.to_owned(), indices))
+            .collect(),
         definitive_arc_indices,
         incoming_definitive_arcs,
         outgoing_definitive_arcs,
     };
+}
+
+pub(super) fn rebase_arc_evidence(stored: &mut StoredIndex, paths: &BTreeSet<String>) {
+    for path in paths {
+        let hash = stored.path_hashes[path];
+        if let Some(indices) = stored.query_index.arc_indices_by_evidence_path.get(path) {
+            for &index in indices {
+                stored.arcs[index].evidence.as_mut().unwrap().source_hash = hash;
+            }
+        }
+    }
 }
 
 fn named_import_document(document: &StoredDocument) -> bool {

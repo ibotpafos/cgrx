@@ -43,7 +43,9 @@ cgrx daemon "$HOME/.cgrx-run/graph.sock" --registry "$HOME/projects.json" --memo
 ~~~
 
 `ready` means the transport accepts connections. Initial graph construction
-is queued separately. Inspect the registry without forcing a graph refresh:
+waits 200 ms to let interactive clients acquire permits first. New foreground
+requests extend this quiet period up to two seconds from startup.
+Inspect the registry without forcing a graph refresh:
 
 ~~~sh
 cgrx doctor "$HOME/.cgrx-run/graph.sock" --json
@@ -68,11 +70,13 @@ Verify changes through normal lookups. A resident graph is reported active
 for the first minute after loading or client activity, then warm until eviction.
 
 Native filesystem notifications schedule work after 200 ms of quiet time.
-Continuous bursts have a two-second coalescing window. Runtime caches and
-common dependency and build directories are ignored. Events are hints. The
-owner uses the normal incremental refresh path, including its full rebuild
-fallback, and still checks live inputs on each foreground lookup. After a
-watcher error check the project directly and restart if events stop arriving.
+Continuous bursts have a two-second coalescing window. Linked worktrees also
+watch their Git HEAD and shared refs so a branch change can schedule work
+without a source edit. Runtime caches and common dependency and build
+directories are ignored. The owner uses the normal incremental refresh path
+and checks live inputs on foreground lookups. After a watcher error, check
+the project directly and restart the daemon if events stop arriving. See
+[continuous indexing and cache scope](continuous-indexing.md).
 
 Foreground requests take priority over queued jobs. One background refresh
 at a time runs across all registered worktrees. Each worktree waits between updates according to the last
@@ -89,8 +93,8 @@ on its own. Existing runtime indexing policies still apply.
 On macOS a verified Logic toolbar sample with play or record active
 defers new registry refreshes across this daemon for three seconds.
 Further observed activity renews the interval. A stopped sample clears
-it. The scheduler checks pending work every 500 ms while deferred and
-reports pressure `audio`. It never starts monitoring Logic by itself.
+it. Pending work starts with a 500 ms delay and reports pressure `audio`.
+The scheduler relies on samples from the opted-in Logic integration.
 Running and foreground operations continue.
 
 The daemon routes exact working recalls (`task_id`, `memory_kind=working`,
@@ -104,12 +108,23 @@ write, recall the task and check its version before taking further action.
 
 The registry report shows the most recently sampled `load_per_cpu`, the
 selected `pressure` level and a cumulative `throttled` count. Load is the
-one-minute OS load average divided by available logical CPUs, not CPU usage
-in percent. At a ratio of one or more the minimum delay from the start of
-a burst increases to 450 ms. At 90% of the process budget, under a macOS
-memory warning or with less than 10% available Linux memory, it increases
-to 1200 ms. Memory takes precedence. Unavailable signals are ignored.
-Foreground freshness checks still run during the delay.
+one-minute OS load average divided by available logical CPUs. At a ratio of
+one or more, the first background retry waits 450 ms. At 90% of the process
+budget, under a macOS memory warning, or with less than 10% available Linux
+memory, it waits 1200 ms. Memory takes precedence over CPU load. Unavailable
+signals are ignored. Retries double the delay while pressure persists. After
+three retries, CPU pressure allows one background job through. Sustained
+memory pressure defers further work until another event. An initial warmup
+can proceed at the configured soft budget when the operating system has
+memory available. Normal admission and eviction rules still apply.
+Foreground requests can refresh the graph throughout.
+
+A successful foreground brief status satisfies the initial registry warmup
+for its repository when the watcher has received no events. Pending watcher
+events still schedule a refresh. Managed index opens reuse the verified graph
+from a matching persisted generation and still check the working tree before
+returning a watched status. Runtime evidence counts come from a single
+verified read for the exact graph snapshot.
 
 For registry owners the optional similarity index is rebuilt on demand after
 edits. Similarity and unrestricted refactor queries trigger the build and
@@ -120,7 +135,15 @@ standalone server and explicit quality checks retain their normal guarantees.
 ## Operation
 
 - The owner opens a graph on first use and retains up to two canonical
-  worktrees for one hour of inactivity with a 2048 MiB soft retention budget.
+  worktrees for one hour of inactivity. On macOS and Linux the default
+  post-request retention budget follows the measured process and worker
+  footprint in 512, 1024 and 2048 MiB tiers. On macOS warning pressure
+  caps retention at 1024 MiB and critical pressure caps it at 512 MiB.
+  Linux uses the 512 MiB cap below 10% available memory.
+  This also applies to multi-repo stdio.
+  Passing `--memory-budget-mib` disables adaptation and fixes the retention
+  budget. Neither setting limits peak allocations during a request.
+  Full status shows `resource_control.adaptive_memory` and `memory_budget_bytes`.
   Tune `--max-repos`, `--idle-seconds` and `--memory-budget-mib` on the owner.
   Index updates, normal freshness checks and pressure eviction still apply.
   After eviction the next call pays cold loading cost again.
@@ -129,13 +152,26 @@ standalone server and explicit quality checks retain their normal guarantees.
   a graph queue and a separate working checkpoint queue. A slow operation can
   delay requests for that worktree. Other projects can proceed subject
   to shared admission and memory limits. Protocol discovery is independent.
-  Unregistered paths use the first queue, which also owns any extra cache
-  slots. Capacity eviction prefers unregistered graphs. With no spare slots,
-  an unregistered path can evict the graph in
-  that queue. Status retention counters refer to the serving queue.
-  Brief status waits up to 150 ms for an owner to accept the request. A full
-  queue or expired wait returns `cgrx.resource_busy` with `request_started=false`
-  and `queue`. Retry after indexing. An accepted status can still take time
+  Each cache slot has one graph queue. Requests for the same canonical root
+  follow pending work or reuse its resident graph. A new root prefers the
+  least busy queue, then unused capacity and least recently requested graphs.
+  A registered root always returns to its own queue. Its slot can serve other
+  roots while idle, including when all slots are registered. For one minute
+  after foreground use, a resident registered graph is protected from eviction
+  when another equally idle slot is available. A background refresh cannot
+  evict a borrower. A foreground request for the registered root can.
+  Working checkpoints use stable queues independent of cache placement.
+  Status retention counters refer to the serving queue.
+  Brief status uses one deadline for queue space and owner acceptance.
+  Brief probes for the same worktree already queued before a successful
+  status refresh can share that refresh while the same graph remains loaded.
+  Each request still runs validation and produces its own scoped response.
+  A later arrival starts a new refresh. There is no time-based response cache.
+  The daemon uses `--resource-wait-seconds` for this phase, bounded between
+  150 ms and 30 seconds. Only a frame that has not entered the queue can be
+  retried. Expiry returns `cgrx.resource_busy` with `request_started=false`
+  and `queue` set to `full` or `waiting`. Core diagnostics retain their 150 ms
+  deadline. The active request limit remains independent. An accepted status can still take time
   to open or refresh the graph. Disconnecting does not cancel a started operation.
 - Pass absolute worktree roots on project calls. Verify `status.server.pid`
   is the owner's PID across clients. Check refreshed definitions after edits.

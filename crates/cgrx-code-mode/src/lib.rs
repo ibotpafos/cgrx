@@ -76,7 +76,7 @@ pub struct CodeModeSession {
 impl CodeModeSession {
     pub fn new(config: DispatcherConfig, underlying_tools: &[Value]) -> Result<Self, String> {
         let catalog = Catalog::from_tools(underlying_tools, config.read_only);
-        let runtime = ReplRuntime::new(&catalog)?;
+        let runtime = ReplRuntime::new(&catalog, config.multi_repo)?;
         let budgeter = Budgeter::new(config.workflow_store.clone())?;
         let active_repo = config
             .default_repo
@@ -215,7 +215,7 @@ impl CodeModeSession {
         }
 
         if obj.get("reset").and_then(Value::as_bool) == Some(true) {
-            self.runtime.reset(&self.catalog)?;
+            self.runtime.reset(&self.catalog, self.config.multi_repo)?;
             self.budgeter.clear_handles();
             if !obj.contains_key("code") && !obj.contains_key("workflow") {
                 return Ok(json!({
@@ -289,7 +289,7 @@ impl CodeModeSession {
                     || err.contains("interrupted")
                     || err.contains("runtime_corrupt")
                 {
-                    let _ = self.runtime.reset(&self.catalog);
+                    let _ = self.runtime.reset(&self.catalog, self.config.multi_repo);
                 }
                 return Err(err);
             }

@@ -57,21 +57,46 @@ impl LanguagePack for Cpp {
     }
 }
 
+/// Same-source member lookup evidence, anchored to definition name spans.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CppMemberCall {
+    pub call: Span,
+    pub caller: Span,
+    pub receiver_type: Span,
+    pub target: Span,
+}
+
 #[derive(Default)]
-struct CppContext {
+struct CppContext<'tree> {
+    member_classes: BTreeMap<String, Option<Node<'tree>>>,
+    has_preprocessing: bool,
     definitions: BTreeMap<String, usize>,
     free_functions: BTreeMap<String, (usize, Vec<String>)>,
     blocked: BTreeSet<String>,
     unsafe_syntax: bool,
 }
 
-impl CppContext {
-    fn collect(root: Node<'_>, source: &[u8]) -> Self {
+impl<'tree> CppContext<'tree> {
+    fn collect(root: Node<'tree>, source: &[u8]) -> Self {
         let mut context = Self {
             unsafe_syntax: root.has_error(),
             ..Self::default()
         };
         visit(root, &mut |node| {
+            context.has_preprocessing |= node.kind().starts_with("preproc_");
+            if matches!(
+                node.kind(),
+                "class_specifier" | "struct_specifier" | "union_specifier"
+            ) && node.child_by_field_name("body").is_some()
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                let key = text(name, source);
+                context
+                    .member_classes
+                    .entry(key)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert(Some(node));
+            }
             if let Some(span) = definition_name(node, source) {
                 let name = span_text(span, source);
                 *context.definitions.entry(name.clone()).or_default() += 1;
@@ -118,7 +143,7 @@ impl CppContext {
     }
 }
 
-fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context: &CppContext) {
+fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context: &CppContext<'_>) {
     if let Some(span) = definition_name(node, source) {
         extraction.symbols.push(Symbol {
             name: span_text(span, source),
@@ -171,6 +196,9 @@ fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context:
                     provenance: Provenance::Syntax,
                 });
             } else {
+                if let Some(proof) = member_call(node, function, source, context) {
+                    extraction.cpp_member_calls.push(proof);
+                }
                 unresolved(kind, node, source, extraction);
             }
         }
@@ -190,6 +218,295 @@ fn classify(node: Node<'_>, source: &[u8], extraction: &mut Extraction, context:
         // justify REFERENCES or member CALLS through name-only resolution.
         _ => {}
     }
+}
+
+// A block-local object has an exact type without pointer or reference flow.
+fn member_call(
+    call: Node<'_>,
+    function: Node<'_>,
+    source: &[u8],
+    context: &CppContext<'_>,
+) -> Option<CppMemberCall> {
+    if context.unsafe_syntax
+        || context.has_preprocessing
+        || context.member_classes.is_empty()
+        || function.kind() != "field_expression"
+    {
+        return None;
+    }
+    let field = function.child_by_field_name("field")?;
+    if field.kind() != "field_identifier" {
+        return None;
+    }
+    let mut accesses = vec![function];
+    let mut receiver = function.child_by_field_name("argument")?;
+    while receiver.kind() == "field_expression" {
+        accesses.push(receiver);
+        receiver = receiver.child_by_field_name("argument")?;
+    }
+    if receiver.kind() != "identifier" {
+        return None;
+    }
+    let statement = call.parent()?;
+    let block = statement.parent()?;
+    let caller = block.parent()?;
+    if !matches!(
+        statement.kind(),
+        "expression_statement" | "return_statement"
+    ) || block.kind() != "compound_statement"
+        || caller.kind() != "function_definition"
+        || caller.parent()?.kind() != "translation_unit"
+        || !plain_free_function(caller)
+    {
+        return None;
+    }
+
+    let receiver = text(receiver, source);
+    let parameters = caller
+        .child_by_field_name("declarator")?
+        .child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let mut preceding: Vec<_> = parameters.named_children(&mut cursor).collect();
+    let mut cursor = block.walk();
+    for sibling in block
+        .named_children(&mut cursor)
+        .take_while(|node| *node != statement)
+    {
+        if !matches!(
+            sibling.kind(),
+            "declaration"
+                | "expression_statement"
+                | "comment"
+                | "type_definition"
+                | "alias_declaration"
+                | "class_specifier"
+                | "struct_specifier"
+                | "union_specifier"
+                | "enum_specifier"
+        ) {
+            return None;
+        }
+        preceding.push(sibling);
+    }
+    let declaration = preceding
+        .iter()
+        .rev()
+        .find(|node| binding_in(**node, &receiver, source).is_some())?;
+    let (ty, mut pointer) = receiver_binding(*declaration, &receiver, source)?;
+    let type_name = text(ty, source);
+    if preceding.iter().any(|node| {
+        node.start_byte() < declaration.start_byte()
+            && binding_in(*node, &type_name, source).is_some()
+    }) {
+        return None;
+    }
+    let mut class = receiver_class(ty, source, context)?;
+    for access in accesses.into_iter().rev() {
+        let operator = text(access.child_by_field_name("operator")?, source);
+        if operator != if pointer { "->" } else { "." } {
+            return None;
+        }
+        if access != function {
+            let member = access.child_by_field_name("field")?;
+            let (ty, member_pointer) = receiver_field(class, &text(member, source), source)?;
+            class = receiver_class(ty, source, context)?;
+            pointer = member_pointer;
+        }
+    }
+
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let arity = args
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .count();
+    let target = direct_member(class, &text(field, source), arity, source)?;
+    Some(CppMemberCall {
+        call: Span::from(call),
+        caller: definition_name(caller, source)?,
+        receiver_type: Span::from(class.child_by_field_name("name")?),
+        target,
+    })
+}
+
+fn receiver_binding<'tree>(
+    declaration: Node<'tree>,
+    name: &str,
+    source: &[u8],
+) -> Option<(Node<'tree>, bool)> {
+    if !matches!(
+        declaration.kind(),
+        "declaration" | "parameter_declaration" | "field_declaration"
+    ) {
+        return None;
+    }
+    let ty = declaration.child_by_field_name("type")?;
+    let mut cursor = declaration.walk();
+    if ty.kind() != "type_identifier"
+        || declaration
+            .named_children(&mut cursor)
+            .any(|node| node.kind() == "type_qualifier")
+    {
+        return None;
+    }
+    let mut cursor = declaration.walk();
+    let mut declarator = declaration
+        .children_by_field_name("declarator", &mut cursor)
+        .find(|node| declarator_binds(*node, name, source))?;
+    if declarator.kind() == "init_declarator" {
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+    let pointer = declarator.kind() == "pointer_declarator";
+    if pointer || declarator.kind() == "reference_declarator" {
+        let inner = inner_declarator(declarator)?;
+        let mut cursor = declarator.walk();
+        if declarator
+            .named_children(&mut cursor)
+            .any(|node| node != inner && node.kind() != "comment")
+        {
+            return None;
+        }
+        declarator = inner;
+    }
+    matches!(declarator.kind(), "identifier" | "field_identifier").then_some((ty, pointer))
+}
+
+fn receiver_class<'tree>(
+    ty: Node<'tree>,
+    source: &[u8],
+    context: &CppContext<'tree>,
+) -> Option<Node<'tree>> {
+    let class = (*context.member_classes.get(&text(ty, source))?)?;
+    if !matches!(class.kind(), "class_specifier" | "struct_specifier")
+        || class.parent()?.kind() != "translation_unit"
+        || class.end_byte() > ty.start_byte()
+    {
+        return None;
+    }
+    let mut cursor = class.walk();
+    let has_base = class
+        .named_children(&mut cursor)
+        .any(|node| node.kind() == "base_class_clause");
+    (!has_base).then_some(class)
+}
+
+fn receiver_field<'tree>(
+    class: Node<'tree>,
+    name: &str,
+    source: &[u8],
+) -> Option<(Node<'tree>, bool)> {
+    let body = class.child_by_field_name("body")?;
+    let mut public = class.kind() == "struct_specifier";
+    let mut binding = None;
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "access_specifier" => public = text(member, source) == "public",
+            "comment" | "function_definition" => {}
+            "field_declaration" if binding_in(member, name, source).is_some() => {
+                if !public || binding.is_some() {
+                    return None;
+                }
+                binding = Some(receiver_binding(member, name, source)?);
+            }
+            "field_declaration" => {}
+            _ => return None,
+        }
+    }
+    let (ty, pointer) = binding?;
+    let type_name = text(ty, source);
+    let mut cursor = body.walk();
+    if body
+        .named_children(&mut cursor)
+        .any(|member| binding_in(member, &type_name, source).is_some())
+    {
+        return None;
+    }
+    Some((ty, pointer))
+}
+
+fn direct_member(class: Node<'_>, name: &str, arity: usize, source: &[u8]) -> Option<Span> {
+    let body = class.child_by_field_name("body")?;
+    let mut public = class.kind() == "struct_specifier";
+    let mut target = None;
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "access_specifier" => public = text(member, source) == "public",
+            "comment" => {}
+            "field_declaration" | "declaration" => {
+                let mut cursor = member.walk();
+                let mut declarators = member
+                    .children_by_field_name("declarator", &mut cursor)
+                    .peekable();
+                declarators.peek()?;
+                for declarator in declarators {
+                    let span = function_name(declarator, source)?;
+                    if span_text(span, source) == name {
+                        return None;
+                    }
+                }
+            }
+            "function_definition" => {
+                let span = definition_name(member, source)?;
+                if span_text(span, source) != name {
+                    continue;
+                }
+                let declarator = member.child_by_field_name("declarator")?;
+                let mut cursor = member.walk();
+                if target.is_some()
+                    || !public
+                    || declarator.kind() != "function_declarator"
+                    || declarator
+                        .child_by_field_name("declarator")
+                        .is_none_or(|node| node.kind() != "field_identifier")
+                    || member
+                        .children(&mut cursor)
+                        .any(|child| child.kind() == "virtual")
+                    || member.child_by_field_name("body")?.kind() != "compound_statement"
+                {
+                    return None;
+                }
+                let parameters = declarator.child_by_field_name("parameters")?;
+                let mut cursor = parameters.walk();
+                let mut parameters = parameters
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment");
+                if (&mut parameters)
+                    .take(arity)
+                    .filter(|parameter| {
+                        parameter.kind() == "parameter_declaration"
+                            && parameter.child_by_field_name("type").is_some_and(|ty| {
+                                matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
+                                    && text(ty, source) != "void"
+                            })
+                    })
+                    .count()
+                    != arity
+                    || parameters.next().is_some()
+                {
+                    return None;
+                }
+                let mut cursor = declarator.walk();
+                if declarator.named_children(&mut cursor).any(|child| {
+                    !matches!(
+                        child.kind(),
+                        "field_identifier"
+                            | "parameter_list"
+                            | "type_qualifier"
+                            | "noexcept"
+                            | "comment"
+                    )
+                }) {
+                    return None;
+                }
+                target = Some(span);
+            }
+            // Templates, using declarations and unmodeled members can add lookup candidates.
+            _ => return None,
+        }
+    }
+    target
 }
 
 fn definition_name(node: Node<'_>, source: &[u8]) -> Option<Span> {

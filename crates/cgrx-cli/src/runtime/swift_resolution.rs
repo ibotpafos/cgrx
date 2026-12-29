@@ -1,4 +1,4 @@
-//! Bind parser-proven Swift dependencies by exact same-file declaration spans.
+//! Bind Swift dependencies by exact declaration spans in a file or closed module.
 //! No Swift relation falls back to a global name or suffix lookup.
 
 use std::collections::BTreeMap;
@@ -131,6 +131,254 @@ pub(super) fn rebuild(
                 counter_evidence: Vec::new(),
             }),
         });
+    }
+    arcs.extend(module_arcs(documents, path_hashes, &definitions));
+    arcs
+}
+
+pub(super) const MODULE_INPUT: &str = "SWIFT_MODULE_INPUT";
+
+pub(super) fn module_input(path: &str) -> bool {
+    path.rsplit('/').next() == Some("Package.swift")
+        || path.split('/').any(|component| component == "Sources")
+}
+
+// Accept only literal SwiftPM targets with default roots and complete file lists.
+fn manifest_sources(source: &str) -> Option<Vec<Vec<String>>> {
+    fn token(input: &mut &str, value: &str) -> Option<()> {
+        let rest = input.trim_start().strip_prefix(value)?;
+        if value.ends_with(|c: char| c.is_ascii_alphabetic())
+            && rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        *input = rest;
+        Some(())
+    }
+    fn quoted(input: &mut &str) -> Option<String> {
+        token(input, "\"")?;
+        let (value, rest) = input.split_once('"')?;
+        if value.is_empty()
+            || !value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
+            })
+        {
+            return None;
+        }
+        *input = rest;
+        Some(value.to_owned())
+    }
+    fn list<T>(input: &mut &str, mut item: impl FnMut(&mut &str) -> Option<T>) -> Option<Vec<T>> {
+        token(input, "[")?;
+        let mut items = Vec::new();
+        loop {
+            items.push(item(input)?);
+            if token(input, "]").is_some() {
+                return Some(items);
+            }
+            token(input, ",")?;
+            if token(input, "]").is_some() {
+                return Some(items);
+            }
+        }
+    }
+
+    let (tools, mut input) = source.split_once('\n')?;
+    let version = tools.strip_prefix("// swift-tools-version:")?.trim();
+    if !matches!(version.split('.').next(), Some("5" | "6"))
+        || !version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    for value in [
+        "import",
+        "PackageDescription",
+        "let",
+        "package",
+        "=",
+        "Package",
+        "(",
+        "name",
+        ":",
+    ] {
+        token(&mut input, value)?;
+    }
+    quoted(&mut input)?;
+    for value in [",", "targets", ":"] {
+        token(&mut input, value)?;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let targets = list(&mut input, |input| {
+        for value in [".", "target", "(", "name", ":"] {
+            token(input, value)?;
+        }
+        let name = quoted(input)?;
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || !names.insert(name.clone())
+        {
+            return None;
+        }
+        for value in [",", "sources", ":"] {
+            token(input, value)?;
+        }
+        let mut files = list(input, quoted)?;
+        token(input, ")")?;
+        files.sort();
+        if files.windows(2).any(|pair| pair[0] == pair[1])
+            || files.iter().any(|file| {
+                !file.ends_with(".swift")
+                    || file
+                        .split('/')
+                        .any(|component| component.is_empty() || component.starts_with('.'))
+            })
+        {
+            return None;
+        }
+        Some(
+            files
+                .into_iter()
+                .map(|file| format!("Sources/{name}/{file}"))
+                .collect(),
+        )
+    })?;
+    token(&mut input, ")")?;
+    input.trim().is_empty().then_some(targets)
+}
+
+fn module_arcs(
+    documents: &[StoredDocument],
+    path_hashes: &BTreeMap<String, Hash32>,
+    definitions: &Definitions<'_>,
+) -> Vec<StoredArc> {
+    use cgrx_languages::{Provenance, RelationKind as SwiftRelation, Span};
+
+    let mut inputs = BTreeMap::<&str, Vec<&str>>::new();
+    for document in documents
+        .iter()
+        .filter(|document| document.provenance == MODULE_INPUT)
+    {
+        let source = document.search_text.as_str();
+        if path_hashes.get(document.path.as_str())
+            == Some(&Hash32(*blake3::hash(source.as_bytes()).as_bytes()))
+        {
+            inputs
+                .entry(document.path.as_str())
+                .or_default()
+                .push(source);
+        }
+    }
+
+    let mut arcs = Vec::new();
+    for (&manifest, sources) in &inputs {
+        let [manifest_source] = sources.as_slice() else {
+            continue;
+        };
+        let Some(targets) = manifest_sources(manifest_source) else {
+            continue;
+        };
+        let Some(package) = manifest.strip_suffix("Package.swift") else {
+            continue;
+        };
+        if path_hashes.keys().any(|path| {
+            path.strip_prefix(package).is_some_and(|path| {
+                path.starts_with("Package@swift-")
+                    && path.ends_with(".swift")
+                    && !path.contains('/')
+            })
+        }) {
+            continue;
+        }
+        for files in targets {
+            if files.len() < 2 {
+                continue;
+            }
+            let mut source = String::new();
+            let mut segments = Vec::new();
+            let file_count = files.len();
+            for file in files {
+                let path = format!("{package}{file}");
+                let [text] = inputs
+                    .get(path.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                else {
+                    break;
+                };
+                let start = source.len();
+                if start + text.len() + 2 > 2 * 1024 * 1024 {
+                    break;
+                }
+                source.push_str(text);
+                segments.push((start, source.len(), path));
+                source.push_str("\n\n");
+            }
+            // shortcut: reparse small closed targets as one lexical inventory, move to per-file facts if larger modules need this resolver.
+            if segments.len() != file_count {
+                continue;
+            }
+            let locate = |span: Span| {
+                let index = segments.partition_point(|(start, _, _)| *start <= span.start);
+                let (start, end, path) = segments.get(index.checked_sub(1)?)?;
+                (span.end <= *end && span.start < span.end).then(|| {
+                    (
+                        path.as_str(),
+                        ByteRange::new(span.start - start, span.end - start),
+                    )
+                })
+            };
+            let Ok(edges) = cgrx_languages::swift_module_dependencies(source.as_bytes()) else {
+                continue;
+            };
+            for edge in edges {
+                let Provenance::SwiftExact { owner, target } = edge.provenance else {
+                    continue;
+                };
+                let kind = match edge.relation {
+                    SwiftRelation::Calls => RelationKind::Calls,
+                    SwiftRelation::References => RelationKind::References,
+                    _ => continue,
+                };
+                let Some((path, site)) = locate(edge.span) else {
+                    continue;
+                };
+                let Some((owner_path, owner)) = locate(owner) else {
+                    continue;
+                };
+                let Some((target_path, target)) = locate(target) else {
+                    continue;
+                };
+                if path != owner_path || path == target_path {
+                    continue;
+                }
+                let Some(owner) = declaration(definitions, path, owner) else {
+                    continue;
+                };
+                let Some(target) = declaration(definitions, target_path, target) else {
+                    continue;
+                };
+                if owner.body_start > site.start || owner.body_end < site.end {
+                    continue;
+                }
+                arcs.push(StoredArc {
+                    source: owner.node_id,
+                    target: target.node_id,
+                    kind,
+                    evidence: Some(EdgeEvidence {
+                        path: path.into(),
+                        span: site,
+                        source_hash: path_hashes[path],
+                        resolver: ResolverClass::SyntaxExact,
+                        confidence: ConfidenceClass::Proven,
+                        assumptions: Vec::new(),
+                        counter_evidence: Vec::new(),
+                    }),
+                });
+            }
+        }
     }
     arcs
 }

@@ -3,7 +3,7 @@
 //! This module contains extract_path (the core per-file extraction) and
 //! extract_sources_parallel (the multi-threaded driver).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -21,6 +21,7 @@ use super::RuntimeError;
 use super::helpers::{
     body_fingerprint, declaration_name, declaration_span, implements_spans, stable_node_id,
 };
+use super::index_helpers::shared_cache;
 use super::{
     GoFieldTarget, GoLocalConstructorTarget, GoReceiverTarget, JavaConstructorTarget,
     RustParameterTarget, RustSelfTarget, StoredArc, StoredDocument, StoredDocumentWire,
@@ -29,6 +30,7 @@ use super::{
 
 use cgrx_cgcr::SourceRange;
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(super) struct ExtractedPath {
     pub(super) rust_file: Option<cgrx_languages::RustFileFacts>,
     pub(super) python_file: Option<cgrx_languages::PythonFileFacts>,
@@ -67,6 +69,7 @@ pub(super) fn worker_pool() -> Result<&'static rayon::ThreadPool, RuntimeError> 
 
 pub(super) fn extract_sources_parallel(
     sources: &[(String, Vec<u8>)],
+    cache: Option<&shared_cache::Cache>,
 ) -> Result<Vec<ExtractedSource>, RuntimeError> {
     if sources.is_empty() {
         return Ok(Vec::new());
@@ -77,10 +80,28 @@ pub(super) fn extract_sources_parallel(
             sources
                 .par_iter()
                 .map(|(relative, source)| {
+                    let hash = blake3::hash(source);
+                    let entry = cache.map(|cache| (cache, cache.parse_key(relative, hash)));
+                    let extracted = entry
+                        .as_ref()
+                        .and_then(|(cache, path)| cache.read(path))
+                        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                    let extracted = match extracted {
+                        Some(extracted) => extracted,
+                        None => {
+                            let extracted = extract_path(relative, source)?;
+                            if let Some((cache, key)) = entry
+                                && let Ok(bytes) = serde_json::to_vec(&extracted)
+                            {
+                                cache.write(&key, &bytes);
+                            }
+                            extracted
+                        }
+                    };
                     Ok(ExtractedSource {
                         relative: relative.clone(),
-                        hash: Hash32(*blake3::hash(source).as_bytes()),
-                        extracted: extract_path(relative, source)?,
+                        hash: Hash32(*hash.as_bytes()),
+                        extracted,
                     })
                 })
                 // Collect in input order before propagating errors, so worker
@@ -242,6 +263,69 @@ fn apply_ts_call_facts(
     ts_receiver_spans
 }
 
+fn apply_cpp_member_calls(
+    relative: &str,
+    source: &[u8],
+    facts: &[cgrx_languages::CppMemberCall],
+    documents: &mut Vec<StoredDocument>,
+) {
+    if facts.is_empty() {
+        return;
+    }
+    let mut calls = Vec::new();
+    let mut declarations = BTreeMap::new();
+    for document in documents.iter().filter(|doc| {
+        doc.provenance == "SYNTAX" && doc.semantic_tags.iter().any(|tag| tag == "CPP_LANGUAGE")
+    }) {
+        declarations
+            .entry((document.span_start, document.span_end))
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(document));
+    }
+    for proof in facts {
+        let exact = |span: Span| declarations.get(&(span.start, span.end)).copied().flatten();
+        let (Some(caller), Some(owner), Some(target)) = (
+            exact(proof.caller),
+            exact(proof.receiver_type),
+            exact(proof.target),
+        ) else {
+            continue;
+        };
+        if caller.body_start > proof.call.start
+            || caller.body_end < proof.call.end
+            || owner.body_start > target.body_start
+            || owner.body_end < target.body_end
+        {
+            continue;
+        }
+        let Some(text) = source.get(proof.call.start..proof.call.end) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(text).into_owned();
+        let name = target.qualified_name.to_string();
+        let document = StoredDocumentWire {
+            ts_lexical_target: Some(Box::new(TsLexicalTarget {
+                caller: ByteRange::new(proof.caller.start, proof.caller.end),
+                target: ByteRange::new(proof.target.start, proof.target.end),
+            })),
+            ..plain_document_wire(
+                relative,
+                DocumentSeed {
+                    node_id: stable_node_id(relative, proof.call, &format!("call:{name}")),
+                    qualified_name: name,
+                    text: text.clone(),
+                    search_text: text,
+                    span: proof.call,
+                    provenance: "CALLS",
+                    semantic_tags: vec!["EXACT_CALL".to_owned(), "CPP_MEMBER_CALL".to_owned()],
+                },
+            )
+        };
+        calls.push(document.into());
+    }
+    documents.extend(calls);
+}
+
 fn append_unresolved_documents(
     relative: &str,
     source: &[u8],
@@ -358,6 +442,14 @@ fn append_implements_documents(
 }
 
 pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPath, RuntimeError> {
+    extract_path_reusing(relative, source, [])
+}
+
+pub(super) fn extract_path_reusing<'a>(
+    relative: &str,
+    source: &[u8],
+    previous: impl IntoIterator<Item = &'a StoredDocument>,
+) -> Result<ExtractedPath, RuntimeError> {
     let relative_path = Path::new(relative);
     let pack = pack_for_source(relative_path, source)
         .ok_or_else(|| RuntimeError::new("unsupported_path", relative.to_owned()))?;
@@ -433,18 +525,43 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
         .filter(|candidate| candidate.kind == UnresolvedKind::Overload)
         .filter_map(|candidate| declaration_name(&candidate.text))
         .collect();
+    let previous: HashMap<_, _> = previous
+        .into_iter()
+        .filter(|doc| pack.id() == "rust" && doc.path == relative && doc.provenance == "SYNTAX")
+        .map(|doc| {
+            (
+                (
+                    doc.qualified_name.as_str(),
+                    doc.text.as_str(),
+                    doc.search_text.as_str(),
+                ),
+                doc,
+            )
+        })
+        .collect();
     let mut documents: Vec<StoredDocument> = Vec::new();
     for symbol in &symbols {
         let text = source
             .get(symbol.span.start..symbol.span.end)
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or(&symbol.name)
-            .to_owned();
-        let search_text = source
-            .get(symbol.search_span.start..symbol.search_span.end)
-            .map_or_else(String::new, |bytes| {
-                String::from_utf8_lossy(bytes).into_owned()
-            });
+            .unwrap_or(&symbol.name);
+        let search_text = String::from_utf8_lossy(
+            source
+                .get(symbol.search_span.start..symbol.search_span.end)
+                .unwrap_or_default(),
+        );
+        let node_id = stable_node_id(relative, symbol.span, &symbol.name);
+        if let Some(old) = previous.get(&(symbol.name.as_str(), text, search_text.as_ref())) {
+            // Declaration payload has no resolution evidence. Identity and spans are current.
+            let mut document = (*old).clone();
+            document.node_id = node_id;
+            document.span_start = symbol.span.start;
+            document.span_end = symbol.span.end;
+            document.body_start = symbol.search_span.start;
+            document.body_end = symbol.search_span.end;
+            documents.push(document);
+            continue;
+        }
         let semantic_fingerprint = body_fingerprint(&symbol.name, &search_text);
         let semantic_tags = if pack.id() == "cpp" {
             vec!["CPP_LANGUAGE".to_owned()]
@@ -473,10 +590,10 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
             ..plain_document_wire(
                 relative,
                 DocumentSeed {
-                    node_id: stable_node_id(relative, symbol.span, &symbol.name),
+                    node_id,
                     qualified_name: symbol.name.clone(),
-                    text,
-                    search_text,
+                    text: text.to_owned(),
+                    search_text: search_text.into_owned(),
                     span: symbol.span,
                     provenance: "SYNTAX",
                     semantic_tags,
@@ -997,6 +1114,13 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
         }
     }
     let ts_receiver_spans = apply_ts_call_facts(relative, source, ts_file.as_ref(), &mut documents);
+    // Coverage removes the dispatch gap only once a current proven arc exists.
+    apply_cpp_member_calls(
+        relative,
+        source,
+        &extraction.cpp_member_calls,
+        &mut documents,
+    );
     append_unresolved_documents(
         relative,
         source,
@@ -1006,6 +1130,28 @@ pub(super) fn extract_path(relative: &str, source: &[u8]) -> Result<ExtractedPat
         &swift_type_spans,
         &mut documents,
     );
+    if pack.id() == "swift"
+        && extraction.parser_error_ranges.is_empty()
+        && super::swift_resolution::module_input(relative)
+        && let Ok(text) = std::str::from_utf8(source)
+    {
+        let span = Span {
+            start: 0,
+            end: source.len(),
+        };
+        documents.push(plain_document(
+            relative,
+            DocumentSeed {
+                node_id: stable_node_id(relative, span, "swift-module-input"),
+                qualified_name: "swift-module-input".into(),
+                text: String::new(),
+                search_text: text.into(),
+                span,
+                provenance: super::swift_resolution::MODULE_INPUT,
+                semantic_tags: Vec::new(),
+            },
+        ));
+    }
     append_implements_documents(relative, relative_path, source, &mut documents);
     let dynamic_dispatch = outer_dynamic_spans(&unresolved)
         .into_iter()
@@ -1055,6 +1201,40 @@ pub(super) fn outer_dynamic_spans(unresolved: &[cgrx_languages::Unresolved]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_reuses_unchanged_declaration_after_shift_and_refreshes_edges() {
+        let path = "src/lib.rs";
+        let previous = extract_path(
+            path,
+            b"fn before() {}\nfn stable() { target(); }\nfn target() {}\n",
+        )
+        .unwrap();
+        let source =
+            b"fn renamed_before() {}\nfn stable() { target(); }\nfn target() { target(); }\n";
+        let refreshed = extract_path_reusing(path, source, &previous.documents).unwrap();
+        let cold = extract_path(path, source).unwrap();
+        assert_eq!(
+            serde_json::to_value(&refreshed).unwrap(),
+            serde_json::to_value(&cold).unwrap()
+        );
+        let declaration = |docs: &[StoredDocument], name| {
+            docs.iter()
+                .position(|doc| doc.provenance == "SYNTAX" && doc.qualified_name == name)
+                .unwrap()
+        };
+        let old_symbol = &previous.documents[declaration(&previous.documents, "stable")];
+        let new_symbol = &refreshed.documents[declaration(&refreshed.documents, "stable")];
+        assert_ne!(old_symbol.node_id, new_symbol.node_id);
+        assert_ne!(old_symbol.body_start, new_symbol.body_start);
+        assert!(std::ptr::eq(
+            old_symbol.search_text.as_str(),
+            new_symbol.search_text.as_str()
+        ));
+        let old_changed = &previous.documents[declaration(&previous.documents, "target")];
+        let new_changed = &refreshed.documents[declaration(&refreshed.documents, "target")];
+        assert_ne!(old_changed.search_text, new_changed.search_text);
+    }
 
     #[test]
     fn plain_document_preserves_identity_span_and_empty_proof_targets() {
@@ -1149,14 +1329,14 @@ mod scheduling_tests {
         expected.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
-                extract_sources_parallel(&sources)
+                extract_sources_parallel(&sources, None)
                     .unwrap()
                     .into_iter()
                     .map(observe)
                     .collect::<Vec<_>>()
             });
             let second = scope.spawn(|| {
-                extract_sources_parallel(&sources)
+                extract_sources_parallel(&sources, None)
                     .unwrap()
                     .into_iter()
                     .map(observe)
@@ -1165,7 +1345,7 @@ mod scheduling_tests {
             assert_eq!(first.join().unwrap(), expected);
             assert_eq!(second.join().unwrap(), expected);
         });
-        assert!(extract_sources_parallel(&[]).unwrap().is_empty());
+        assert!(extract_sources_parallel(&[], None).unwrap().is_empty());
     }
 
     #[test]
@@ -1175,7 +1355,7 @@ mod scheduling_tests {
             ("second.unsupported".to_owned(), vec![]),
         ];
         for _ in 0..8 {
-            let error = extract_sources_parallel(&sources).err().unwrap();
+            let error = extract_sources_parallel(&sources, None).err().unwrap();
             assert_eq!(error.code(), "unsupported_path");
             assert_eq!(error.detail, "first.unsupported");
         }

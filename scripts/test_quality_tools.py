@@ -51,6 +51,62 @@ class Quality(unittest.TestCase):
         self.assertNotIn("error",r)
         return r["result"]["structuredContent"]
 
+    def test_optimizer_session(self):
+        from contextlib import closing
+        from test_mcp_resources import Client
+        with tempfile.TemporaryDirectory() as state, closing(Client(Path(state),["--toolset","full"],
+                extra_env={"CGRX_MCP_MODE":"code"})) as c:
+            got=c.tool("execute",self.root,input=str(self.root),code="""
+                const project=cgrx.at(input);
+                const session=project.task.prepare({intent:"inspect"});
+                const data={items:Array.from({length:50},(_,i)=>({source_path:"a/"+i,symbol_name:"z"+i}))};
+                const first=session.emit(data);
+                const other=project.task.prepare({intent:"worker",known:session.known()});
+                const ref=other.emit(data);
+                return [first.tables?.length,session.read(ref.peer).items.length,other.summary().optimizer.saved];
+            """)["result"]
+            self.assertEqual(got[:2],[1,50])
+            self.assertGreater(got[2],0)
+            self.assertEqual(c.tool("execute",self.root,code="""
+                const second=session.emit(data);
+                return session.read(second.same).items.length
+            """)["result"],50)
+            self.assertEqual(c.tool("execute",self.root,code="""
+                const compactJob=project.task.prepare({intent:"inspect"});
+                const found=await compactJob.call("search",{query:"transform",limit:5});
+                let blocked=false;
+                try { await compactJob.call("memory_record",{}); } catch { blocked=true; }
+                return [!!found,blocked,compactJob.summary().steps.length,compactJob.summary().optimizer.sent>0]
+            """)["result"],[True,True,1,True])
+
+    def test_native_verify_refreshes_snapshot_and_rejects_gaps(self):
+        from contextlib import closing
+        from test_mcp_resources import Client
+        self.file.write_text(self.original.replace("good", "broken"))
+        sp.run(["git","-c","user.name=Test","-c","user.email=test@example.invalid",
+                "commit","-qam","broken baseline"],cwd=self.root,check=True)
+        self.file.write_text(self.original)
+        env = {"CGRX_MCP_MODE":"code", "CGRX_QUALITY_TOOLS":"1",
+               "CGRX_QUALITY_CHECKS":json.dumps(self.cfg),
+               "CGRX_INDEPENDENT_CHECKS":json.dumps(self.cfg)}
+        with tempfile.TemporaryDirectory() as state, closing(Client(Path(state),["--toolset","full"],extra_env=env)) as c:
+            code = 'return await cgrx.workflow.run("verify",{base:"HEAD",run:true})'
+            verified = c.tool("execute",self.root,code=code)["result"]
+            self.assertEqual(verified["status"],"verified",verified)
+            learned = c.tool("execute", self.root, input=str(self.root), code="""
+                const job = cgrx.at(input).task.prepare({intent:"fix transform",base:"HEAD"});
+                const report = await job.verify({run:true,confirm:true,remember:true});
+                const page = await cgrx.memory.recall({memory_kind:"episodic",include_code:false});
+                return [report.status,report.memory?.id,page.results?.[0]?.id,job.summary().steps[0].status]
+            """)["result"]
+            self.assertTrue(learned[1])
+            self.assertEqual(learned, ["verified",learned[1],learned[1],"verified"])
+            self.assertFalse((self.root/"marker").exists())
+            (self.root/"unindexed.bin").write_bytes(b"\x00")
+            partial = c.tool("execute",self.root,code=code)["result"]
+            self.assertEqual(partial["status"],"partial",partial)
+            self.assertFalse(partial["executed"])
+
     def test_edge_cases_independent_and_mutations(self):
         source = 'export function transform(s: string) { return Number(s) >= 1 && s !== "0"; }\n'
         self.file.write_text(source)

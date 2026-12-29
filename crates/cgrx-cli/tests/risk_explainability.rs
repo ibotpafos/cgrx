@@ -13,6 +13,21 @@ const BASE: &str = "fn target() -> u32 { 1 }\nfn caller() { target(); }\n";
 const CHANGED: &str = "// moved callsite\nfn target() -> u32 { 222 }\nfn caller() { target(); }\n";
 
 #[test]
+fn generated_memory_only_does_not_make_reviews_partial() {
+    let fixture = Fixture::with_files(&[("main.rs", BASE)]);
+    let dir = fixture.root.join(".cgrx");
+    fs::create_dir_all(dir.join("memory/decisions")).unwrap();
+    fs::write(dir.join("memory/agent.mv2"), "generated").unwrap();
+    fs::write(dir.join("WRITER.lock"), "").unwrap();
+    assert_eq!(fixture.scan(10)["unindexed_changed_paths"], json!([]));
+    fs::write(dir.join("swift-compiler.json"), "{}").unwrap();
+    assert_eq!(
+        fixture.scan(10)["unindexed_changed_paths"],
+        json!([".cgrx/"])
+    );
+}
+
+#[test]
 fn unsupported_worktree_changes_are_explicit_risk_gaps() {
     let mut fixture = Fixture::with_files(&[
         ("main.rs", BASE),
@@ -523,6 +538,243 @@ fn verification_plan_cross_file_test_source_is_verified() {
 const DYNAMIC_NEIGHBOR: &str = "fn target() -> u32 { 1 }\nfn caller() { target(); }\nfn test_feature() { caller(); }\ntrait Service { fn run(&self); }\nfn unrelated(service: &dyn Service) { service.run(); }\n";
 
 #[test]
+fn unchanged_dispatch_still_blocks_a_matching_changed_target() {
+    let source =
+        "trait Service { fn run(&self) -> u32 { 1 } }\nfn call(s: &dyn Service) { s.run(); }\n";
+    let mut f = Fixture::with_source(source);
+    f.change(&source.replace("{ 1 }", "{ 2 }"));
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert!(
+        r["coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["code"] == "DYNAMIC_DISPATCH"),
+        "{r}"
+    );
+}
+
+#[test]
+fn review_distinguishes_unchanged_dynamic_neighbors_from_edited_calls() {
+    let mut f = Fixture::with_source(DYNAMIC_NEIGHBOR);
+    f.change(&DYNAMIC_NEIGHBOR.replace("{ 1 }", "{ 222 }"));
+    let review = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(review["partial"], false, "{review}");
+    assert_eq!(review["site_coverage"]["unchanged_dynamic"], 1);
+    assert_eq!(review["site_coverage"]["remaining_dynamic"], 0);
+    assert_eq!(f.scan(20)["partial"], true);
+    f.change(&DYNAMIC_NEIGHBOR.replace("service.run();", "service.run(); service.run();"));
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(r["site_coverage"]["remaining_dynamic"], 2);
+    assert_eq!(r["partial"], true);
+    assert!(
+        r["coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["code"] == "DYNAMIC_DISPATCH")
+    );
+}
+
+#[test]
+fn swift_review_retries_semicolons_and_nil_coalescing_without_hiding_bad_syntax() {
+    let path = "View.swift";
+    let mut f = Fixture::with_files(&[(path, "struct View {}\n")]);
+    for body in [
+        "struct View { static let small: Int = 1; static let big: Int = 2 }\n",
+        "func update() {\n    draft.name = sender.item?.value as? String ?? draft.name\n}\n",
+        "func update() {\n let label = table.makeView(owner: self) as? Label ?? Label(frame: .zero)\n}\n",
+        "func update() {\n let label = table.makeView(owner: self)\n    as? Label ?? Label(frame: .zero)\n}\n",
+        "func version() -> String {\n Bundle.main.object(forInfoDictionaryKey: \"Version\") as? String ?? \"\"\n}\n",
+    ] {
+        fs::write(f.root.join(path), body).unwrap();
+        f.runtime.refresh(&f.root).unwrap();
+        let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+        assert_eq!(r["parser_error_ranges"], json!([]), "{r}");
+    }
+    fs::write(f.root.join(path), "func update() {\n let x = ;\n}\n").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(r["partial"], true);
+    assert!(!r["parser_error_ranges"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn unchanged_overloads_do_not_block_a_separate_edit() {
+    let path = "effect.cpp";
+    let source = "int render(int x) { return svc.run(x); }\nint render(double x) { return svc.run(x); }\nint level() { return 1; }\n";
+    let mut f = Fixture::with_files(&[(path, source)]);
+    for (after, partial) in [
+        (source.replace("return 1", "return 2"), false),
+        (format!("// prefix\n{source}"), false),
+        (
+            format!("// prefix\n{}", source.replacen("run(x)", "run(2)", 1)),
+            true,
+        ),
+        (source.replacen("run(x)", "run(2)", 1), true),
+    ] {
+        fs::write(f.root.join(path), after).unwrap();
+        f.runtime.refresh(&f.root).unwrap();
+        let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+        assert_eq!(r["partial"], partial, "{r}");
+        if !partial {
+            assert_eq!(r["site_coverage"]["unchanged_dynamic"], 2);
+        }
+    }
+}
+
+#[test]
+fn review_distinguishes_paging_from_lost_evidence() {
+    let mut f = Fixture::with_source("fn one() { }\nfn two() { }\n");
+    f.change("fn one() { let x=1; }\nfn two() { let y=2; }\n");
+    let r = f.runtime.review_change(&f.baseline, &f.root, 1).unwrap();
+    assert_eq!(r["pagination_only"], true, "{r}");
+    assert_eq!(r["partial"], true);
+}
+
+#[test]
+fn review_recovers_paired_linkage_guards_and_checks_both_string_branches() {
+    let path = "interface.h";
+    let mut f = Fixture::with_files(&[(path, "int run();\n")]);
+    for (body, valid) in [
+        (
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint run();\n#ifdef __cplusplus\n}\n#endif\n",
+            true,
+        ),
+        (
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint run(;\n#ifdef __cplusplus\n}\n#endif\n",
+            false,
+        ),
+        (
+            "#ifdef LIB_NAMESPACE\nnamespace LIB_NAMESPACE {\n#elif defined(__cplusplus)\nextern \"C\" {\n#endif\nint run();\n#ifdef __cplusplus\n}\n#endif\n",
+            true,
+        ),
+    ] {
+        fs::write(f.root.join(path), body).unwrap();
+        f.runtime.refresh(&f.root).unwrap();
+        let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+        assert_eq!(
+            r["parser_error_ranges"].as_array().unwrap().is_empty(),
+            valid,
+            "{body}"
+        );
+    }
+    let path = "log.cpp";
+    let mut f = Fixture::with_files(&[(path, "void log() {}\n")]);
+    for (tail, valid) in [("\"other\";", true), ("\"other\" + ;", false)] {
+        let body = format!(
+            "void log() {{\n out << \"result\"\n#ifdef FAST\n \"fast\";\n#else\n {tail}\n#endif\n}}\n"
+        );
+        fs::write(f.root.join(path), body).unwrap();
+        f.runtime.refresh(&f.root).unwrap();
+        let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+        assert_eq!(
+            r["parser_error_ranges"].as_array().unwrap().is_empty(),
+            valid,
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn review_recovers_bounded_syntax_without_accepting_broken_bodies() {
+    for (path, body) in [
+        (
+            "guard.c",
+            "#ifdef LIB_NAMESPACE\nnamespace LIB_NAMESPACE {\n#endif\n#define FOR(i, min, max) for (size_t i = min; i < max; i++)\nvoid f(void) {\n FOR(i, 0, 3) { consume(i); }\n}\n#ifdef LIB_NAMESPACE\n}\n#endif\n",
+        ),
+        (
+            "audio.h",
+            "namespace dsp { template<class V>\nSIGNALSMITH_INLINE V real(const V &v) { return v; }\n}\n",
+        ),
+        (
+            "audio.hpp",
+            "unsigned mask(Event e) { const unsigned bit = (unsigned(e.channel & 15U) << 7) | unsigned(e.pitch & 127U); return bit; }\n",
+        ),
+        (
+            "loop.c",
+            "#define FOR(i, min, max) for (size_t i = min; i < max; i++)\nvoid f(void) {\n FOR(i, 0, 3) { consume(i); }\n}\n",
+        ),
+        (
+            "typed.c",
+            "#define FOR_T(type, i, start, end) for (type i = (start); i < (end); i++)\n#define FOR(i, start, end) FOR_T(size_t, i, start, end)\nvoid f(void) {\n FOR (i, 0, n) { consume(i); }\n FOR_T(int, j, 0, n) { consume(j); }\n}\n",
+        ),
+    ] {
+        let mut f = Fixture::with_files(&[(path, "int base;\n")]);
+        for (text, clean) in [
+            (body.to_owned(), true),
+            (format!("{body}int broken( {{"), false),
+        ] {
+            fs::write(f.root.join(path), text).unwrap();
+            f.runtime.refresh(&f.root).unwrap();
+            let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+            assert_eq!(
+                r["parser_error_ranges"].as_array().unwrap().is_empty(),
+                clean,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_keeps_unknown_or_invalid_loop_forms() {
+    let path = "loop.c";
+    let mut f = Fixture::with_files(&[(path, "int base;\n")]);
+    let known = "#define FOR(i, min, max) for (size_t i = min; i < max; i++)";
+    for (definition, bounds) in [
+        ("", "0, n"),
+        ("#define FOR(i, min, max) other(i, min, max)", "0, n"),
+        (known, "0, n +"),
+        (known, "0, n, extra"),
+    ] {
+        let body =
+            format!("{definition}\nvoid run(void) {{\n FOR(i, {bounds}) {{ consume(i); }}\n}}\n");
+        fs::write(f.root.join(path), body).unwrap();
+        f.runtime.refresh(&f.root).unwrap();
+        let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+        assert!(
+            !r["parser_error_ranges"].as_array().unwrap().is_empty(),
+            "{definition} {bounds}"
+        );
+    }
+}
+
+#[test]
+fn review_recovers_audio_sdk_and_empty_default_syntax() {
+    let path = "effect.cpp";
+    let mut f = Fixture::with_files(&[(path, "struct Effect {};\n")]);
+    for body in [
+        "Engine* JUCE_CALLTYPE createPluginFilter() { return nullptr; }\n",
+        "struct Effect { Audio::Queue *PLUGIN_API insert(int key) override; };\n",
+        "struct Effect { JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Effect)\n};\n",
+        "struct Effect { void render(const Options& options = {}); };\n",
+    ] {
+        fs::write(f.root.join(path), body).unwrap();
+        f.runtime.refresh(&f.root).unwrap();
+        let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+        assert_eq!(r["parser_error_ranges"], json!([]), "{body} {r}");
+    }
+}
+
+#[test]
+fn review_reparses_cpp_calling_conventions_but_keeps_real_errors() {
+    let path = "effect.cpp";
+    let mut f = Fixture::with_files(&[(path, "struct Effect {};\n")]);
+    let body = "struct Effect { virtual int PLUGIN_API run() { return 1; } };\n";
+    fs::write(f.root.join(path), body).unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(r["site_coverage"]["reparsed"], 1, "{r}");
+    assert_eq!(r["parser_error_ranges"], json!([]));
+    fs::write(f.root.join(path), format!("{body}int broken( {{")).unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(r["partial"], true);
+    assert!(!r["parser_error_ranges"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn positive_impact_survives_unrelated_dynamic_gap() {
     let mut f = Fixture::with_source(DYNAMIC_NEIGHBOR);
     f.change(&DYNAMIC_NEIGHBOR.replace("{ 1 }", "{ 2 }"));
@@ -580,4 +832,207 @@ fn positive_impact_requires_current_target_source_across_files() {
             .iter()
             .any(|g| g["path"] == "src/lib.rs" && g["code"] == "SOURCE_UNVERIFIED_OR_BUDGET")
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn review_accounts_for_a_link_without_resolving_its_target() {
+    let mut f = Fixture::with_source(BASE);
+    std::os::unix::fs::symlink("../private_DO_NOT_PRINT", f.root.join("shortcut")).unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(r["file_evidence"][0]["basis"], "symlink");
+    assert!(!r.to_string().contains("private_DO_NOT_PRINT"));
+    assert_eq!(r["partial"], true);
+}
+
+#[test]
+fn review_expands_untracked_directories_and_accounts_for_every_file() {
+    let mut f = Fixture::with_files(&[("main.rs", BASE), (".gitignore", "*.ignored\n")]);
+    fs::create_dir(f.root.join("extra")).unwrap();
+    fs::write(f.root.join("extra/run.sh"), "private_value_DO_NOT_PRINT\n").unwrap();
+    fs::write(f.root.join("extra/note.ignored"), "secret").unwrap();
+    fs::write(f.root.join("main.rs"), "pub fn changed() {}\n").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let r = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(r["unindexed_changed_paths"], json!(["extra/run.sh"]));
+    assert_eq!(r["file_evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(r["file_evidence"][0]["basis"], "worktree_file");
+    assert_eq!(r["file_evidence"][0]["bytes"], 27);
+    assert_eq!(r["file_evidence"][1]["basis"], "git_numstat");
+    assert_eq!(r["partial"], true);
+    assert!(!r.to_string().contains("private_value_DO_NOT_PRINT"));
+}
+
+#[test]
+fn independently_paged_gaps_do_not_repeat_inventory() {
+    let mut f = Fixture::with_files(&[("a.rs", "fn a() {}\n"), ("z.json", "{}\n")]);
+    fs::write(f.root.join("a.rs"), "fn a() { let _ = 1; }\n").unwrap();
+    fs::write(f.root.join("z.json"), "[1]\n").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let mut cursor = None;
+    let mut paths = Vec::new();
+    loop {
+        let page = f
+            .runtime
+            .refreshed_analysis_page(&f.baseline, &f.root, 1, true, cursor.as_deref())
+            .unwrap();
+        for row in page["file_evidence"].as_array().unwrap() {
+            paths.push(row["path"].as_str().unwrap().to_owned());
+            if row["path"] == "z.json" {
+                assert_eq!(row["structure"]["status"], "parsed");
+            }
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paths, ["a.rs", "z.json"]);
+}
+
+#[test]
+fn review_pages_file_only_gaps_without_exposing_contents() {
+    let workflow = ".github/workflows/ci.yml";
+    let cmake = "CMakeLists.txt";
+    let mut f = Fixture::with_files(&[(workflow, "name: old\n"), (cmake, "project(old)\n")]);
+    for path in [workflow, cmake, "new.rb"] {
+        fs::write(f.root.join(path), "private_value_DO_NOT_PRINT\n").unwrap();
+    }
+    f.runtime.refresh(&f.root).unwrap();
+
+    let mut cursor = None;
+    for (path, kind, basis) in [
+        (workflow, "ci_workflow", "git_numstat"),
+        (cmake, "cmake", "git_numstat"),
+        ("new.rb", "unindexed", "path_only"),
+    ] {
+        let page = f
+            .runtime
+            .refreshed_analysis_page(&f.baseline, &f.root, 1, true, cursor.as_deref())
+            .unwrap();
+        assert_eq!(page["total_changes"], 0, "{page}");
+        assert_eq!(page["coverage_gap_count"], 3, "{page}");
+        assert_eq!(page["page_gap_count"], 0);
+        assert_eq!(page["page_gaps"], json!([]));
+        assert_eq!(page["coverage_gaps"][0]["path"], path, "{page}");
+        assert_eq!(page["file_changes"][0]["path"], path, "{page}");
+        assert_eq!(page["file_changes"][0]["kind"], kind, "{page}");
+        assert_eq!(page["file_changes"][0]["basis"], basis, "{page}");
+        assert_eq!(page["partial"], true, "{page}");
+        let mut plan = json!({});
+        f.runtime.populate_test_plan(&page, &mut plan, 1);
+        assert_eq!(plan["file_checks"][0]["verification_status"], "unverified");
+        assert_eq!(plan["coverage_gap_count"], 3);
+        assert_eq!(plan["partial"], true);
+        assert!(!page.to_string().contains("private_value_DO_NOT_PRINT"));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+    }
+    assert!(cursor.is_none());
+}
+
+#[test]
+fn review_rejects_cursor_when_unindexed_paths_change() {
+    let mut f = Fixture::with_files(&[("a.rb", "before"), ("b.rb", "before")]);
+    for path in ["a.rb", "b.rb"] {
+        fs::write(f.root.join(path), "after").unwrap();
+    }
+    f.runtime.refresh(&f.root).unwrap();
+    let first = f
+        .runtime
+        .refreshed_analysis_page(&f.baseline, &f.root, 1, true, None)
+        .unwrap();
+    fs::write(f.root.join("c.rb"), "new").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let error = f
+        .runtime
+        .refreshed_analysis_page(&f.baseline, &f.root, 1, true, first["next_cursor"].as_str())
+        .unwrap_err();
+    assert_eq!(error.code(), "cgrx.invalid_arguments");
+}
+
+#[test]
+#[cfg(unix)]
+fn review_reports_structural_evidence_for_tracked_and_untracked_files() {
+    let workflow = ".github/workflows/ci.yml";
+    let mut fixture = Fixture::with_files(&[(workflow, "name: old\n"), ("deleted.json", "{}\n")]);
+    fs::write(fixture.root.join(workflow), "jobs:\n  private_marker: {}\n").unwrap();
+    fs::write(
+        fixture.root.join("config.json"),
+        r#"{"private_marker":[1]}"#,
+    )
+    .unwrap();
+    fs::write(fixture.root.join("invalid.json"), "{private_marker").unwrap();
+    fs::remove_file(fixture.root.join("deleted.json")).unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+
+    let mut report = fixture
+        .runtime
+        .refreshed_analysis_page(&fixture.baseline, &fixture.root, 20, true, None)
+        .unwrap();
+    assert_eq!(report["partial"], true);
+    assert!(
+        report["coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| { gap["path"] == workflow && gap["code"] == "UNINDEXED_CHANGED_PATH" }),
+        "gaps: {}",
+        report["coverage_gaps"],
+    );
+    assert!(!report.to_string().contains("private_marker"));
+    let evidence = report["file_evidence"].take();
+    let row = |path| {
+        evidence
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == path)
+            .unwrap()
+    };
+    assert_eq!(row(workflow)["basis"], "git_numstat");
+    assert_eq!(row(workflow)["structure"]["counts"]["mapping_lines"], 2);
+    assert_eq!(row("config.json")["basis"], "worktree_file");
+    assert_eq!(row("config.json")["structure"]["counts"]["object_keys"], 1);
+    assert_eq!(row("invalid.json")["structure"]["status"], "invalid");
+    assert_eq!(row("deleted.json")["structure"]["status"], "unavailable");
+}
+
+#[test]
+fn review_precision_keeps_incidental_gaps_partial() {
+    let mut f = Fixture::with_files(&[("README.md", "# Old\n"), ("deploy.sh", "echo old\n")]);
+    fs::write(f.root.join("README.md"), "# Project\n").unwrap();
+    fs::write(f.root.join("deploy.sh"), "echo deploy\n").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+
+    let review = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(review["partial"], true, "{review}");
+    assert_eq!(review["status"], "partial", "{review}");
+    assert_eq!(review["review_precision"]["incidental_gaps"], 1, "{review}");
+    assert_eq!(review["review_precision"]["critical_gaps"], 1, "{review}");
+    assert_eq!(
+        review["coverage_gaps"][0]["criticality"], "incidental",
+        "{review}"
+    );
+    assert_eq!(
+        review["coverage_gaps"][1]["criticality"], "critical",
+        "{review}"
+    );
+
+    let page = f.runtime.review_change(&f.baseline, &f.root, 1).unwrap();
+    assert_eq!(page["review_precision"]["complete"], false, "{page}");
+    assert_eq!(page["partial"], true, "{page}");
+
+    fs::write(f.root.join("deploy.sh"), "echo old\n").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let review = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(review["review_precision"]["critical_gaps"], 0, "{review}");
+    assert_eq!(review["review_precision"]["incidental_gaps"], 1, "{review}");
+    assert_eq!(review["partial"], true, "{review}");
+
+    fs::write(f.root.join("README.md"), b"\0unknown").unwrap();
+    f.runtime.refresh(&f.root).unwrap();
+    let review = f.runtime.review_change(&f.baseline, &f.root, 20).unwrap();
+    assert_eq!(review["review_precision"]["critical_gaps"], 1, "{review}");
+    assert_eq!(review["review_precision"]["incidental_gaps"], 0, "{review}");
 }

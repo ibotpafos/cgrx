@@ -194,6 +194,7 @@ pub struct Extraction {
     pub swift_free_functions: Vec<Span>,
     /// Unresolved type syntax is a reference gap, never an invocation.
     pub swift_type_references: Vec<Span>,
+    pub cpp_member_calls: Vec<crate::cpp::CppMemberCall>,
     pub symbols: Vec<Symbol>,
     pub edges: Vec<Edge>,
     pub parser_error_ranges: Vec<Span>,
@@ -465,6 +466,15 @@ pub trait LanguagePack: Send + Sync {
         self.language()
     }
     fn classify(&self, node: Node<'_>, source: &[u8], extraction: &mut Extraction);
+
+    /// Validate a temporary syntax-only retry without extracting any graph edges.
+    fn syntax_clean(&self, path: &RepoPath, source: &[u8]) -> bool {
+        let mut parser = Parser::new();
+        parser.set_language(&self.language_for_path(path)).is_ok()
+            && parser
+                .parse(source, None)
+                .is_some_and(|tree| !tree.root_node().has_error())
+    }
 
     fn extract(&self, path: &RepoPath, source: &[u8]) -> Result<Extraction, ExtractError> {
         if path.is_absolute() {

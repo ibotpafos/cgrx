@@ -644,6 +644,31 @@ pub(super) fn rebuild_with_paths(
         } else if call
             .semantic_tags
             .iter()
+            .any(|tag| tag == "CPP_MEMBER_CALL")
+        {
+            call.ts_lexical_target.as_ref().and_then(|proof| {
+                let caller = source_document?;
+                if caller.span_start != proof.caller.start
+                    || caller.span_end != proof.caller.end
+                    || !caller.semantic_tags.iter().any(|tag| tag == "CPP_LANGUAGE")
+                {
+                    return None;
+                }
+                let mut targets = syntax_by_path
+                    .get(call.path.as_str())?
+                    .iter()
+                    .filter(|doc| {
+                        doc.span_start == proof.target.start
+                            && doc.span_end == proof.target.end
+                            && doc.semantic_tags.iter().any(|tag| tag == "CPP_LANGUAGE")
+                    });
+                let target = targets.next()?;
+                (targets.next().is_none() && target.qualified_name == call.qualified_name)
+                    .then_some(target.node_id)
+            })
+        } else if call
+            .semantic_tags
+            .iter()
             .any(|tag| tag == "SWIFT_DIRECT_CALL")
         {
             call.ts_lexical_target.as_ref().and_then(|proof| {

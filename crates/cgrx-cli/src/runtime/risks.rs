@@ -5,6 +5,7 @@ mod change_review;
 mod impact;
 mod missions;
 mod review;
+mod sites;
 mod test_plan;
 mod test_runs;
 
@@ -16,7 +17,7 @@ const GAP_STALE: u8 = 1 << 1;
 const GAP_PARSER: u8 = 1 << 2;
 const GAP_DYNAMIC: u8 = 1 << 3;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct CoverageGapIndex {
     by_path: BTreeMap<String, u8>,
 }
@@ -55,7 +56,9 @@ impl CoverageGapIndex {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct RiskBaseline {
+    sites: sites::Locations,
     snapshot: RepoSnapshot,
     path_hashes: BTreeMap<String, Hash32>,
     symbols: BTreeMap<u64, RiskSymbol>,
@@ -67,7 +70,9 @@ pub struct RiskBaseline {
     edges_truncated: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 struct RiskSymbol {
+    body_start: usize,
     incoming: Vec<usize>,
     incoming_truncated: bool,
     path: String,
@@ -122,10 +127,10 @@ impl RiskBaseline {
         &self.snapshot.repo_revision
     }
 
-    fn from_stored(stored: &StoredIndex) -> Self {
+    pub(super) fn from_stored(stored: &StoredIndex, live: Option<&StoredIndex>) -> Self {
         let config = RuntimeConfig::default();
         let scope = all_scope();
-        let edges = definitive_stored_arcs(stored, &scope);
+        let mut edges = definitive_stored_arcs(stored, &scope);
         // Call-site records are not retained in the baseline. Charge only
         // definitions and proven edges against its storage limits.
         let mut by_path = BTreeMap::<String, Vec<u64>>::new();
@@ -145,6 +150,7 @@ impl RiskBaseline {
                 (
                     d.node_id,
                     RiskSymbol {
+                        body_start: d.body_start,
                         incoming: Vec::new(),
                         incoming_truncated: false,
                         path: d.path.to_string(),
@@ -156,6 +162,22 @@ impl RiskBaseline {
                 )
             })
             .collect();
+        // Keep the original order within each group. Later edits to a cached
+        // baseline still see incoming_truncated on every omitted target.
+        if edges.len() > config.max_edges
+            && let Some(live) = live
+        {
+            let removed: BTreeSet<_> = symbols
+                .iter()
+                .filter_map(|(&id, old)| {
+                    (stored.path_hashes.get(&old.path) != live.path_hashes.get(&old.path)
+                        && scan_helpers::matching_symbols(live, &old.symbol, Some(&old.path))
+                            .is_empty())
+                    .then_some(id)
+                })
+                .collect();
+            edges.sort_by_key(|edge| !removed.contains(&edge.target));
+        }
         // A focused review needs historical callers only for removed targets.
         // Remember omissions per target without retaining extra edge proofs.
         for (i, edge) in edges.iter().enumerate() {
@@ -167,7 +189,13 @@ impl RiskBaseline {
                 }
             }
         }
+        let site_count =
+            stored.coverage.dynamic_dispatch.len() + stored.coverage.parser_error_ranges.len();
+        let site_paths = live
+            .filter(|_| site_count > config.max_documents)
+            .map(|live| changed_paths(&stored.path_hashes, &live.path_hashes));
         RiskBaseline {
+            sites: sites::locations(&stored.coverage, site_paths.as_ref()),
             snapshot: stored.snapshot.clone(),
             path_hashes: stored.path_hashes.clone(),
             symbols,
@@ -181,12 +209,23 @@ impl RiskBaseline {
     }
 }
 
+enum ScanMode<'a> {
+    Risks(&'a [TestRunRecord]),
+    Impact,
+    Review,
+}
+
 impl Runtime {
     /// Retain only bounded proven relation metadata and source identities,
     /// not a second full index.
     #[must_use]
     pub fn risk_baseline(&self) -> RiskBaseline {
-        RiskBaseline::from_stored(&self.stored)
+        RiskBaseline::from_stored(&self.stored, None)
+    }
+
+    #[must_use]
+    pub fn risk_baseline_for(&self, live: &Self) -> RiskBaseline {
+        RiskBaseline::from_stored(&self.stored, Some(&live.stored))
     }
 
     /// Resolve a commit expression without checking out or modifying Git state.
@@ -200,9 +239,37 @@ impl Runtime {
         root: &Path,
         revision: &str,
     ) -> Result<RiskBaseline, RuntimeError> {
+        Self::risk_baseline_at_commit_for(root, revision, None)
+    }
+
+    pub fn risk_baseline_at_commit_for(
+        root: &Path,
+        revision: &str,
+        live: Option<&Self>,
+    ) -> Result<RiskBaseline, RuntimeError> {
         let revision = Self::resolve_commit(root, revision)?;
+        let cache = index_helpers::review_cache(root, &revision, live.map(|r| &r.stored.snapshot));
+        if let Some((owner, key)) = &cache
+            && let Some(bytes) = owner.read(key)
+            && let Ok(base) = serde_json::from_slice::<RiskBaseline>(&bytes)
+            && base.revision() == revision
+            && base
+                .symbols
+                .values()
+                .all(|s| s.incoming.iter().all(|&i| i < base.edges.len()))
+        {
+            return Ok(base);
+        }
         let stored = index_helpers::committed_index(root, &revision, None)?;
-        Ok(RiskBaseline::from_stored(&stored))
+        let base = RiskBaseline::from_stored(&stored, live.map(|r| &*r.stored));
+        drop(stored);
+        if let Some((owner, key)) = cache
+            && let Ok(bytes) = serde_json::to_vec(&base)
+        {
+            owner.write(&key, &bytes);
+            owner.maintain();
+        }
+        Ok(base)
     }
 
     /// Old caller proofs are needed only for removals. Never publish or cache
@@ -224,7 +291,7 @@ impl Runtime {
         }
         let paths = historical_paths(root, &revision, &status)?;
         let stored = index_helpers::committed_index(root, &revision, Some(&paths))?;
-        let baseline = RiskBaseline::from_stored(&stored);
+        let baseline = RiskBaseline::from_stored(&stored, None);
         if baseline.symbols_truncated
             || baseline.symbols.values().any(|old| {
                 scan_helpers::matching_symbols(&self.stored, &old.symbol, Some(&old.path))
@@ -233,7 +300,14 @@ impl Runtime {
         {
             return Ok(None);
         }
-        let report = self.scan_changes(&baseline, root, limit, None, Some(&paths), cursor)?;
+        let report = self.scan_changes(
+            &baseline,
+            root,
+            limit,
+            ScanMode::Review,
+            Some(&paths),
+            cursor,
+        )?;
         let mut report = self.enrich_review(root, limit, report)?;
         report["baseline_scope"] = json!("changed_paths");
         report["baseline_cache_hit"] = json!(false);
@@ -260,7 +334,7 @@ impl Runtime {
         limit: usize,
         runs: &[TestRunRecord],
     ) -> Result<Value, RuntimeError> {
-        self.scan_changes(baseline, root, limit, Some(runs), None, None)
+        self.scan_changes(baseline, root, limit, ScanMode::Risks(runs), None, None)
     }
 
     pub fn analyze_change_impact(
@@ -269,7 +343,7 @@ impl Runtime {
         root: &Path,
         limit: usize,
     ) -> Result<Value, RuntimeError> {
-        self.scan_changes(baseline, root, limit, None, None, None)
+        self.scan_changes(baseline, root, limit, ScanMode::Impact, None, None)
     }
 
     /// MCP calls this immediately after refresh. Reuse that Git observation
@@ -300,6 +374,13 @@ impl Runtime {
         // report across limits only when every section still fits.
         let hit = scan.and_then(|s| s.analysis.as_ref()).filter(|entry| {
             cursor.is_none()
+                && (entry.get("site_coverage").is_some() == review
+                    || (entry["coverage_gap_count"] == 0
+                        && entry.get("site_coverage").is_none_or(|s| {
+                            s["unchanged_dynamic"] == 0
+                                && s["unchanged_parser"] == 0
+                                && s["reparsed"] == 0
+                        })))
                 && (1..=50).contains(&limit)
                 && entry.as_object().is_some_and(|sections| {
                     sections
@@ -316,7 +397,11 @@ impl Runtime {
                 baseline,
                 root,
                 limit,
-                None,
+                if review {
+                    ScanMode::Review
+                } else {
+                    ScanMode::Impact
+                },
                 scan.map(|s| &s.discovered),
                 cursor,
             )?;
@@ -337,6 +422,8 @@ impl Runtime {
         if review {
             report = self.enrich_review(root, limit, report)?;
             report["baseline_scope"] = json!("full");
+        } else {
+            report.as_object_mut().unwrap().remove("site_coverage");
         }
         report["analysis_cache_hit"] = json!(reused);
         Ok(report)
@@ -347,10 +434,14 @@ impl Runtime {
         baseline: &RiskBaseline,
         root: &Path,
         limit: usize,
-        runs: Option<&[TestRunRecord]>,
+        mode: ScanMode<'_>,
         refreshed: Option<&BTreeSet<String>>,
         cursor: Option<&str>,
     ) -> Result<Value, RuntimeError> {
+        let runs = match mode {
+            ScanMode::Risks(runs) => Some(runs),
+            _ => None,
+        };
         if !(1..=50).contains(&limit) {
             return Err(RuntimeError::new(
                 "cgrx.invalid_arguments",
@@ -380,6 +471,14 @@ impl Runtime {
         }
         if refreshed.is_none() && baseline.revision() != self.base_snapshot.repo_revision {
             worktree_paths = historical_paths(root, baseline.revision(), &status)?;
+        }
+        // Git collapses an untracked directory into one path. Preserve the gap
+        // for unknown files, symlinks, or unreadable directories.
+        if worktree_paths.contains(".cgrx/") && memory_files_only(root).unwrap_or(false) {
+            worktree_paths.remove(".cgrx/");
+        }
+        if runs.is_none() && worktree_paths.iter().any(|p| p.ends_with('/')) {
+            expand_review_dirs(root, &mut worktree_paths);
         }
         // Hash deltas also contain ignored resolution inputs and synthetic
         // blockers. Only Git can establish membership in the selected diff.
@@ -477,7 +576,7 @@ impl Runtime {
             gaps.insert((".".to_owned(), "INDEX_TRAVERSAL_TRUNCATED".to_owned()));
         }
         let baseline_gap_index = &baseline.coverage;
-        let current_gap_index = CoverageGapIndex::new(&self.stored.coverage);
+        let mut current_gap_index = CoverageGapIndex::new(&self.stored.coverage);
         let mut current = BTreeMap::<(&str, &str), Vec<&StoredDocument>>::new();
         let mut current_by_id = BTreeMap::<u64, Vec<&StoredDocument>>::new();
         let mut names = BTreeSet::new();
@@ -497,6 +596,9 @@ impl Runtime {
                     .or_default()
                     .push(d);
             }
+        }
+        for group in current.values_mut().filter(|docs| docs.len() > 1) {
+            group.sort_by_key(|doc| doc.body_start);
         }
         // Keep one actual proof per live pair; do not reuse a baseline callsite
         // whose byte span or source hash may no longer describe the working tree.
@@ -518,6 +620,18 @@ impl Runtime {
                     .map(|p| (p.path.as_str(), p.span.start, p.span.end))
             })
             .collect();
+        let site_report = if matches!(mode, ScanMode::Review) && !partial {
+            sites::scope(
+                root,
+                baseline,
+                &self.stored,
+                &changed,
+                &current,
+                &mut current_gap_index,
+            )
+        } else {
+            sites::Report::default()
+        };
         for path in &changed {
             for reason in current_gap_index.reasons(path) {
                 gaps.insert((path.clone(), reason.to_owned()));
@@ -700,6 +814,7 @@ impl Runtime {
                     root.to_string_lossy(),
                     baseline.revision(),
                     self.snapshot(),
+                    &worktree_paths,
                 ))
                 .unwrap(),
             )
@@ -718,6 +833,9 @@ impl Runtime {
                         )
                     })?,
             };
+            // Caller evidence depends on the selected symbols. Keep it out of
+            // the stable offset space used to page through worktree gaps.
+            let mut page_gaps = BTreeSet::new();
             let mut result = impact::summarize(
                 &self.stored,
                 baseline,
@@ -726,34 +844,58 @@ impl Runtime {
                 &findings,
                 &mut impact::LiveReview {
                     evidence: &mut evidence,
-                    gaps: &mut gaps,
+                    gaps: &mut page_gaps,
                     coverage: &current_gap_index,
                     budget_exceeded,
                     offset,
                 },
                 limit,
             );
-            let total = result["total_changes"].as_u64().unwrap() as usize;
+            let total = [
+                result["total_changes"].as_u64().unwrap() as usize,
+                changed.len(),
+                unindexed_changed_paths.len(),
+                gaps.len(),
+            ]
+            .into_iter()
+            .max()
+            .unwrap();
             if offset > 0 && offset >= total {
                 return Err(RuntimeError::new(
                     "cgrx.invalid_arguments",
                     "review cursor outside change set",
                 ));
             }
-            let end = offset + result["changes"].as_array().unwrap().len();
+            let end = offset + limit;
+            if matches!(mode, ScanMode::Review) {
+                result["site_coverage"] = site_report.page(&changed, &gaps, offset, limit);
+                if end < total
+                    && !partial
+                    && gaps.is_empty()
+                    && page_gaps.is_empty()
+                    && result["truncated"] == false
+                    && result["ambiguous_symbols"] == false
+                {
+                    result["pagination_only"] = json!(true);
+                }
+            }
             result["next_cursor"] = json!((end < total).then(|| format!("{key}:{end}")));
-            let truncated = result["truncated"] == true
-                || changed.len() > limit
-                || unindexed_changed_paths.len() > limit
-                || gaps.len() > limit;
-            let incomplete =
-                partial || !gaps.is_empty() || truncated || result["ambiguous_symbols"] == true;
+            page_gaps.retain(|pair| !gaps.contains(pair));
+            let truncated = result["truncated"] == true || end < total || page_gaps.len() > limit;
+            let incomplete = partial
+                || !gaps.is_empty()
+                || !page_gaps.is_empty()
+                || truncated
+                || result["ambiguous_symbols"] == true;
             result.as_object_mut().unwrap().extend(json!({
                 "snapshot":self.snapshot(),"base_revision":baseline.revision(),
-                "changed_paths":changed.iter().take(limit).collect::<Vec<_>>(),"changed_path_count":changed.len(),
-                "unindexed_changed_paths":unindexed_changed_paths.iter().take(limit).collect::<Vec<_>>(),
+                "changed_paths":changed.iter().skip(offset).take(limit).collect::<Vec<_>>(),"changed_path_count":changed.len(),
+                "unindexed_changed_paths":unindexed_changed_paths.iter().skip(offset).take(limit).collect::<Vec<_>>(),
                 "unindexed_changed_path_count":unindexed_changed_paths.len(),
-                "coverage_gaps":gaps.iter().take(limit).map(|(path,code)|json!({"path":path,"code":code})).collect::<Vec<_>>(),
+                "coverage_gaps":gaps.iter().skip(offset).take(limit).map(|(path,code)|json!({"path":path,"code":code})).collect::<Vec<_>>(),
+                "coverage_gap_count":gaps.len(),
+                "page_gaps":page_gaps.iter().take(limit).map(|(path,code)|json!({"path":path,"code":code})).collect::<Vec<_>>(),
+                "page_gap_count":page_gaps.len(),
                 "partial":incomplete,"partial_reason":partial_reason,
                 "truncated":truncated || gaps.contains(&(".".to_owned(),"RESULT_LIMIT".to_owned()))
             }).as_object().unwrap().clone());
@@ -815,6 +957,90 @@ impl Runtime {
     }
 }
 
+fn memory_files_only(root: &Path) -> std::io::Result<bool> {
+    let dir = root.join(".cgrx");
+    if !dir.symlink_metadata()?.is_dir() {
+        return Ok(false);
+    }
+    let mut found = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        match entry.file_name().to_str() {
+            Some("WRITER.lock") if kind.is_file() => found = true,
+            Some("memory") if kind.is_dir() => {
+                for file in std::fs::read_dir(entry.path())? {
+                    let file = file?;
+                    if file.file_name() == "decisions"
+                        && file.file_type()?.is_dir()
+                        && std::fs::read_dir(file.path())?.next().is_none()
+                    {
+                        continue;
+                    }
+                    if file.file_name() != "agent.mv2" || !file.file_type()?.is_file() {
+                        return Ok(false);
+                    }
+                    found = true;
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(found)
+}
+
+// Keep collapsed paths as explicit gaps if Git cannot enumerate them completely.
+fn expand_review_dirs(root: &Path, paths: &mut BTreeSet<String>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let dirs: Vec<_> = paths.iter().filter(|p| p.ends_with('/')).cloned().collect();
+    if dirs.len() > 256 {
+        return;
+    }
+    let Ok(mut git) = Command::new(crate::git_executable())
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
+        .args(&dirs)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    let read = git
+        .stdout
+        .take()
+        .unwrap()
+        .take(1_048_577)
+        .read_to_end(&mut bytes);
+    if !git.wait().is_ok_and(|s| s.success()) || read.is_err() || bytes.len() > 1_048_576 {
+        return;
+    }
+    let Ok(names) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let files: Vec<_> = names.split_terminator('\0').collect();
+    if files.len() > 4096 {
+        return;
+    }
+    for dir in dirs {
+        let mut children = files.iter().filter(|p| p.starts_with(&dir)).peekable();
+        if children.peek().is_some() {
+            paths.remove(&dir);
+            paths.extend(children.map(|p| (*p).to_owned()));
+        }
+    }
+}
+
 fn historical_paths(
     root: &Path,
     revision: &str,
@@ -851,6 +1077,35 @@ fn all_scope() -> Scope {
         max_depth: 1,
     }
 }
+fn previous_definitions<'a>(
+    baseline: &'a RiskBaseline,
+    changed: &'a BTreeSet<String>,
+) -> BTreeMap<(&'a str, &'a str), Vec<&'a RiskSymbol>> {
+    let mut groups = BTreeMap::new();
+    for old in baseline.definitions(changed) {
+        groups
+            .entry((old.path.as_str(), old.symbol.as_str()))
+            .or_insert_with(Vec::new)
+            .push(old);
+    }
+    for group in groups.values_mut() {
+        group.sort_by_key(|s| s.body_start);
+    }
+    groups
+}
+
+// For overloads, require the entire group at the same relative offsets. Never pick
+// a likely target from a changed or reordered overload set.
+fn unchanged_group(old: &[&RiskSymbol], docs: &[&StoredDocument]) -> bool {
+    if old.len() != docs.len() {
+        return false;
+    }
+    old.iter().zip(docs).all(|(o, d)| {
+        o.body_start - old[0].body_start == d.body_start - docs[0].body_start
+            && o.body_hash == body_hash(d)
+    })
+}
+
 fn body_hash(d: &StoredDocument) -> Hash32 {
     Hash32(*blake3::hash(d.search_text.as_bytes()).as_bytes())
 }

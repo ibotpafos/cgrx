@@ -1,5 +1,9 @@
 //! Embedded QuickJS-NG stateful REPL runtime (`rquickjs`).
 
+mod data_flow;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod edit;
+
 use crate::catalog::{Catalog, MEMORY_ALIASES, SHORT_ALIASES};
 use crate::repl_rewrite::rewrite_repl_code;
 use crate::{ToolDispatcher, ToolError};
@@ -137,10 +141,12 @@ pub struct ReplRuntime {
     ctx: Context,
     guard: Arc<CpuGuard>,
     user_vars: BTreeSet<String>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    edits: edit::EditSession,
 }
 
 impl ReplRuntime {
-    pub fn new(catalog: &Catalog) -> Result<Self, String> {
+    pub fn new(catalog: &Catalog, multi_repo: bool) -> Result<Self, String> {
         let rt = Runtime::new().map_err(|e| format!("quickjs runtime init failed: {e}"))?;
         rt.set_memory_limit(HEAP_LIMIT_BYTES);
         rt.set_max_stack_size(STACK_LIMIT_BYTES);
@@ -154,13 +160,15 @@ impl ReplRuntime {
             ctx,
             guard,
             user_vars: BTreeSet::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            edits: edit::EditSession::default(),
         };
-        this.install_bootstrap(catalog)?;
+        this.install_bootstrap(catalog, multi_repo)?;
         Ok(this)
     }
 
-    pub fn reset(&mut self, catalog: &Catalog) -> Result<(), String> {
-        *self = Self::new(catalog)?;
+    pub fn reset(&mut self, catalog: &Catalog, multi_repo: bool) -> Result<(), String> {
+        *self = Self::new(catalog, multi_repo)?;
         Ok(())
     }
 
@@ -169,7 +177,7 @@ impl ReplRuntime {
         self.user_vars.iter().take(24).cloned().collect()
     }
 
-    fn install_bootstrap(&mut self, catalog: &Catalog) -> Result<(), String> {
+    fn install_bootstrap(&mut self, catalog: &Catalog, multi_repo: bool) -> Result<(), String> {
         let methods_json = serde_json::to_string(&catalog.method_names()).unwrap();
         let short_aliases: Vec<(&str, &str)> = SHORT_ALIASES
             .iter()
@@ -185,16 +193,31 @@ impl ReplRuntime {
         let mem_json = serde_json::to_string(&mem_aliases).unwrap();
         let help_items = catalog.search("");
         let help_json = serde_json::to_string(&help_items).unwrap();
-        let describe_map: Map<String, Value> = catalog
+        let mut describe_map: Map<String, Value> = catalog
             .method_names()
             .into_iter()
             .filter_map(|name| catalog.describe(&name).map(|d| (name, d)))
             .collect();
+        if let Some(solve) = catalog.describe("solve") {
+            describe_map.insert("solve".to_owned(), solve);
+        }
         let describe_json = serde_json::to_string(&describe_map).unwrap();
 
         let logic = include_str!("logic.js");
         let desktop = include_str!("desktop.js");
-        let workflows = include_str!("workflows.js");
+        let workflows = concat!(
+            include_str!("focus.js"),
+            "\n",
+            include_str!("optimizer.js"),
+            "\n",
+            include_str!("workflows.js")
+        );
+        let data_flow = include_str!("data_flow.js");
+        let cross_repo_graph = if multi_repo {
+            include_str!("cross_repo_graph.js")
+        } else {
+            ""
+        };
         let bootstrap = format!(
             r#"(function() {{
   "use strict";
@@ -296,6 +319,8 @@ impl ReplRuntime {
     obj.memory = makeMemoryProxy(repoOverride);
     obj.sharedMemory = makeMemoryProxy("@shared");
     {workflows}
+    {cross_repo_graph}
+    {data_flow}
     if (obj.computer && METHODS.length > 1) {{
       {desktop}
       {logic}
@@ -423,6 +448,19 @@ impl ReplRuntime {
             .map_err(|e| e.to_string())?;
             ctx.globals()
                 .set("__cgrx_count", count)
+                .map_err(|e| e.to_string())?;
+            let digest = rquickjs::Function::new(ctx.clone(), |text: String| {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(text.as_bytes()))
+            })
+            .map_err(|e| e.to_string())?;
+            ctx.globals()
+                .set("__cgrx_digest", digest)
+                .map_err(|e| e.to_string())?;
+            let parse_flow = rquickjs::Function::new(ctx.clone(), data_flow::parse)
+                .map_err(|e| e.to_string())?;
+            ctx.globals()
+                .set("__cgrx_parse_flow", parse_flow)
                 .map_err(|e| e.to_string())?;
             ctx.eval::<(), _>(bootstrap.as_str()).map_err(|e| {
                 let detail = format_js_exception(&ctx, e);
@@ -680,7 +718,19 @@ impl ReplRuntime {
                     return Err("timed_out".to_owned());
                 }
                 let skip_refresh = !may_mutate_files && refreshed_repos.contains(&repo_key);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let native_edit = edit::is_edit(&spec.name);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let native_edit = false;
                 let result = match pending {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    None if native_edit => {
+                        if spec.effect {
+                            refreshed_repos.clear();
+                        }
+                        self.edits
+                            .call(&spec.name, args, input, default_repo, dispatcher)
+                    }
                     Some(receive) => receive(),
                     None => dispatcher.call_underlying_tool(&spec.name, args, skip_refresh),
                 };
@@ -689,7 +739,11 @@ impl ReplRuntime {
                     Ok(outcome) => {
                         if may_mutate_files {
                             refreshed_repos.remove(&repo_key);
-                        } else if !matches!(spec.name.as_str(), "computer" | "browser") {
+                        } else if !native_edit
+                            && !matches!(spec.name.as_str(), "computer" | "browser")
+                            && !spec.name.starts_with("memory_")
+                        {
+                            // Memory-only calls can bypass the graph refresh entirely.
                             refreshed_repos.insert(repo_key);
                         }
                         let bytes = serde_json::to_string(&outcome.data)

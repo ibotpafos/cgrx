@@ -85,7 +85,11 @@ For an example, the pending-journal regression fixture contains 20 history recor
 
 Project memory requires an attached repository backend. Multi-repo calls require the absolute Git worktree root in `repo`. Single-repo mode derives it and accepts `repo` only when it matches. The server refreshes its snapshot before project memory operations. `standard` and `full` expose memory commands. `minimal` exposes only recall.
 
-On an indexed worktree, multi-repo mode can answer `memory_recall` without code and `memory_record` without a symbol from a verified snapshot when the graph is unloaded. Call these tools directly. The server checks worktree changes first and opens the full graph when needed, including for `include_code: true` or symbol binding. Only the server writes memory, so a failed snapshot check cannot cause a duplicate write.
+Call memory tools directly in multi-repo mode. Recall without code, record and update without symbol binding, batches of unbound records, and forget can run without loading a graph. The daemon queues these requests on its memory lane so they can proceed during a cold graph open. Code excerpts and symbol binding still use the graph.
+
+On a cold worktree, these operations use a verified publication when it matches HEAD. A worktree with no publication or a verified publication from an older HEAD uses a revision-only snapshot with graph generation zero. Daemon working checkpoints also use revision-only snapshots. An unreadable or unverifiable publication fails before the memory operation. The memory store checks source fingerprints against live files and applies the same version checks and durability rules on either path.
+
+Across browse and exact latest-version reads, CGRX can reuse a bounded worktree-local cache of verified records under the writer lease. Expiry, privacy filters, and source freshness still apply on every read. History and ranked search read the durable store. Repeating a ranked query can reuse its last successful embedding for the same worktree and model revision.
 
 ### Record
 

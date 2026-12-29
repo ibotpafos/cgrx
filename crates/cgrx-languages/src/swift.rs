@@ -28,122 +28,7 @@ impl LanguagePack for Swift {
         if path.is_absolute() {
             return Err(ExtractError::AbsolutePath);
         }
-        let mut parser = Parser::new();
-        parser
-            .set_language(&self.language())
-            .map_err(|_| ExtractError::ParserLanguage)?;
-        let tree = parser
-            .parse(source, None)
-            .ok_or(ExtractError::ParseFailed)?;
-        let root = tree.root_node();
-        let mut out = Extraction::default();
-        let mut nodes = Vec::new();
-        walk_with(root, source, &mut out, false, &mut |node, source, out| {
-            self.classify(node, source, out);
-            nodes.push(node);
-        });
-        let declarations: Vec<_> = nodes
-            .iter()
-            .flat_map(|&node| {
-                declaration_names(node)
-                    .into_iter()
-                    .map(move |name| Decl { node, name })
-            })
-            .collect();
-        // Directives are siblings of declarations in this grammar. A branch
-        // cannot be evaluated without the build configuration. Unknown attached
-        // attributes may be macros that introduce overloads anywhere in scope.
-        let closed_file = out.parser_error_ranges.is_empty()
-            && !nodes.iter().any(|&node| {
-                matches!(
-                    node.kind(),
-                    "directive" | "macro_invocation" | "macro_declaration"
-                ) || (node.kind() == "attribute" && !known_attribute(node, source))
-            });
-        let mut proof = Proof {
-            source,
-            declarations,
-            closed_file,
-            by_name: BTreeMap::new(),
-            types_by_name: BTreeMap::new(),
-            by_size: Vec::new(),
-            node_counts: BTreeMap::new(),
-            bound_names: std::cell::RefCell::new(BTreeMap::new()),
-            members_index: BTreeMap::new(),
-            blocked_nominals: BTreeSet::new(),
-        };
-        proof.build_indexes();
-        for &node in &nodes {
-            match node.kind() {
-                "call_expression" => {
-                    // The grammar represents defer as a call with a closure.
-                    // A defer statement has no callee of its own.
-                    if node.named_child(0).is_some_and(|first| {
-                        first.kind() == "simple_identifier" && text(first, source) == "defer"
-                    }) && source
-                        .get(node.start_byte()..node.end_byte())
-                        .is_some_and(|bytes| {
-                            bytes
-                                .strip_prefix(b"defer")
-                                .is_some_and(|tail| tail.trim_ascii_start().starts_with(b"{"))
-                        })
-                    {
-                        continue;
-                    }
-                    if let Some((owner, target)) = proof.call(node) {
-                        proof.edge(RelationKind::Calls, node, owner, target, &mut out);
-                    } else {
-                        unresolved(UnresolvedKind::Dispatch, node, source, &mut out);
-                    }
-                }
-                "constructor_expression" | "macro_invocation" => {
-                    unresolved(UnresolvedKind::Dispatch, node, source, &mut out);
-                }
-                "user_type" => {
-                    // Effects and language-defined Any/Self are exposed as
-                    // user_type by this grammar. They name no user declaration;
-                    // escaped identifiers remain ordinary dependencies.
-                    if matches!(
-                        text(node, source).as_str(),
-                        "throws" | "rethrows" | "Any" | "Self" | "Any.Type" | "Self.Type"
-                    ) {
-                        continue;
-                    }
-                    if node
-                        .parent()
-                        .is_some_and(|parent| parent.kind() == "attribute")
-                        && matches!(
-                            text(node, source).as_str(),
-                            "main"
-                                | "available"
-                                | "discardableResult"
-                                | "inlinable"
-                                | "inline"
-                                | "usableFromInline"
-                                | "Sendable"
-                                | "escaping"
-                                | "autoclosure"
-                                | "preconcurrency"
-                                | "objc"
-                                | "objcMembers"
-                                | "nonobjc"
-                                | "unchecked"
-                        )
-                    {
-                        continue;
-                    }
-                    out.swift_type_references.push(node.into());
-                    if let Some((owner, target)) = proof.type_reference(node) {
-                        proof.edge(RelationKind::References, node, owner, target, &mut out);
-                    } else {
-                        unresolved(UnresolvedKind::Dispatch, node, source, &mut out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        normalize_extraction(&mut out);
-        Ok(out)
+        extract_swift(source, false)
     }
 
     fn classify(&self, node: Node<'_>, source: &[u8], out: &mut Extraction) {
@@ -180,6 +65,131 @@ impl LanguagePack for Swift {
             }
         }
     }
+}
+
+/// The caller must supply the complete, validated source inventory of one module.
+pub fn swift_module_dependencies(source: &[u8]) -> Result<Vec<Edge>, ExtractError> {
+    Ok(extract_swift(source, true)?.edges)
+}
+
+fn extract_swift(source: &[u8], closed_module: bool) -> Result<Extraction, ExtractError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&SWIFT_PACK.language())
+        .map_err(|_| ExtractError::ParserLanguage)?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or(ExtractError::ParseFailed)?;
+    let root = tree.root_node();
+    let mut out = Extraction::default();
+    let mut nodes = Vec::new();
+    walk_with(root, source, &mut out, false, &mut |node, source, out| {
+        SWIFT_PACK.classify(node, source, out);
+        nodes.push(node);
+    });
+    let declarations: Vec<_> = nodes
+        .iter()
+        .flat_map(|&node| {
+            declaration_names(node)
+                .into_iter()
+                .map(move |name| Decl { node, name })
+        })
+        .collect();
+    // Directives are siblings of declarations in this grammar. A branch
+    // cannot be evaluated without the build configuration. Unknown attached
+    // attributes may be macros that introduce overloads anywhere in scope.
+    let closed_file = out.parser_error_ranges.is_empty()
+        && !nodes.iter().any(|&node| {
+            matches!(
+                node.kind(),
+                "directive" | "macro_invocation" | "macro_declaration"
+            ) || (node.kind() == "attribute" && !known_attribute(node, source))
+        });
+    let mut proof = Proof {
+        source,
+        declarations,
+        closed_file,
+        closed_module,
+        by_name: BTreeMap::new(),
+        types_by_name: BTreeMap::new(),
+        by_size: Vec::new(),
+        node_counts: BTreeMap::new(),
+        bound_names: std::cell::RefCell::new(BTreeMap::new()),
+        members_index: BTreeMap::new(),
+        blocked_nominals: BTreeSet::new(),
+    };
+    proof.build_indexes();
+    for &node in &nodes {
+        match node.kind() {
+            "call_expression" => {
+                // The grammar represents defer as a call with a closure.
+                // A defer statement has no callee of its own.
+                if node.named_child(0).is_some_and(|first| {
+                    first.kind() == "simple_identifier" && text(first, source) == "defer"
+                }) && source
+                    .get(node.start_byte()..node.end_byte())
+                    .is_some_and(|bytes| {
+                        bytes
+                            .strip_prefix(b"defer")
+                            .is_some_and(|tail| tail.trim_ascii_start().starts_with(b"{"))
+                    })
+                {
+                    continue;
+                }
+                if let Some((owner, target)) = proof.call(node) {
+                    proof.edge(RelationKind::Calls, node, owner, target, &mut out);
+                } else {
+                    unresolved(UnresolvedKind::Dispatch, node, source, &mut out);
+                }
+            }
+            "constructor_expression" | "macro_invocation" => {
+                unresolved(UnresolvedKind::Dispatch, node, source, &mut out);
+            }
+            "user_type" => {
+                // Effects and language-defined Any/Self are exposed as
+                // user_type by this grammar. They name no user declaration;
+                // escaped identifiers remain ordinary dependencies.
+                if matches!(
+                    text(node, source).as_str(),
+                    "throws" | "rethrows" | "Any" | "Self" | "Any.Type" | "Self.Type"
+                ) {
+                    continue;
+                }
+                if node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "attribute")
+                    && matches!(
+                        text(node, source).as_str(),
+                        "main"
+                            | "available"
+                            | "discardableResult"
+                            | "inlinable"
+                            | "inline"
+                            | "usableFromInline"
+                            | "Sendable"
+                            | "escaping"
+                            | "autoclosure"
+                            | "preconcurrency"
+                            | "objc"
+                            | "objcMembers"
+                            | "nonobjc"
+                            | "unchecked"
+                    )
+                {
+                    continue;
+                }
+                out.swift_type_references.push(node.into());
+                if let Some((owner, target)) = proof.type_reference(node) {
+                    proof.edge(RelationKind::References, node, owner, target, &mut out);
+                } else {
+                    unresolved(UnresolvedKind::Dispatch, node, source, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    normalize_extraction(&mut out);
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -276,7 +286,11 @@ fn spelling(node: Node<'_>, source: &[u8]) -> String {
 
 /// All names bound anywhere inside `scope` (see the per-node rules that
 /// `shadows` used to evaluate inline for every call site).
-fn collect_bound_names(scope: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+fn collect_bound_names(
+    scope: Node<'_>,
+    source: &[u8],
+    ignored_pattern: Option<Node<'_>>,
+) -> BTreeSet<String> {
     fn identifiers(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
         let mut stack = vec![node];
         while let Some(n) = stack.pop() {
@@ -289,6 +303,9 @@ fn collect_bound_names(scope: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut stack = vec![scope];
     while let Some(node) = stack.pop() {
+        if Some(node) == ignored_pattern {
+            continue;
+        }
         // Optional bindings in if/guard/while are flattened by 0.7.3;
         // unlike for-loop bindings, they need not have a pattern node.
         let mut cursor = node.walk();
@@ -373,6 +390,7 @@ struct Proof<'a> {
     source: &'a [u8],
     declarations: Vec<Decl<'a>>,
     closed_file: bool,
+    closed_module: bool,
     // Precomputed once per file: per-site scans over all declarations were
     // quadratic on large files (owner/shadows/members called per call site).
     by_name: BTreeMap<String, Vec<Decl<'a>>>,
@@ -521,7 +539,7 @@ impl<'a> Proof<'a> {
         let mut cache = self.bound_names.borrow_mut();
         let names = cache
             .entry(scope.id())
-            .or_insert_with(|| collect_bound_names(scope, self.source));
+            .or_insert_with(|| collect_bound_names(scope, self.source, None));
         names.contains(name)
     }
 
@@ -549,6 +567,9 @@ impl<'a> Proof<'a> {
         }; // Qualified/nested lookup needs a type checker.
         let name = spelling(*name, self.source);
         let target = self.local_type(&name)?;
+        if self.closed_module && !self.module_visible(target.node) {
+            return None;
+        }
         // Another source file may extend a visible nominal with a nested
         // typealias that changes this lookup. A same-file spelling cannot rule
         // that out. Only a file-private, closed nominal owns a closed type
@@ -578,7 +599,7 @@ impl<'a> Proof<'a> {
                         .iter()
                         .find(|declaration| declaration.node == context)?
                 };
-                if !self.file_private_nominal(nominal) {
+                if !self.closed_nominal(nominal) {
                     return None;
                 }
             }
@@ -663,12 +684,26 @@ impl<'a> Proof<'a> {
             })
     }
 
-    fn file_private_nominal(&self, nominal: Decl<'a>) -> bool {
+    fn module_visible(&self, mut node: Node<'_>) -> bool {
+        loop {
+            if modifier(node, "private", self.source) || modifier(node, "fileprivate", self.source)
+            {
+                return false;
+            }
+            let Some(parent) = node.parent() else {
+                return true;
+            };
+            node = parent;
+        }
+    }
+
+    fn closed_nominal(&self, nominal: Decl<'a>) -> bool {
         nominal
             .node
             .parent()
             .is_some_and(|parent| parent.kind() == "source_file")
-            && (modifier(nominal.node, "private", self.source)
+            && (self.closed_module
+                || modifier(nominal.node, "private", self.source)
                 || modifier(nominal.node, "fileprivate", self.source))
             && self.members(nominal, "").is_some()
     }
@@ -738,6 +773,112 @@ impl<'a> Proof<'a> {
             labels.push(if label == "_" { String::new() } else { label });
         }
         Some(labels)
+    }
+
+    fn parameter_nominal(&self, owner: Decl<'a>, receiver: Node<'_>) -> Option<Decl<'a>> {
+        // Top-level signatures avoid nested nominal and generic type lookup.
+        if receiver.kind() != "simple_identifier" || owner.node.parent()?.kind() != "source_file" {
+            return None;
+        }
+        let body = owner.node.child_by_field_name("body")?;
+        let name = spelling(receiver, self.source);
+        if !contains(body, receiver) || self.shadows(body, &name) {
+            return None;
+        }
+        let parameters: Vec<_> = children(owner.node)
+            .into_iter()
+            .filter(|node| {
+                node.kind() == "parameter"
+                    && node
+                        .child_by_field_name("name")
+                        .is_some_and(|binding| spelling(binding, self.source) == name)
+            })
+            .collect();
+        let [parameter] = parameters.as_slice() else {
+            return None;
+        };
+        let mut cursor = parameter.walk();
+        // The pinned grammar assigns both the internal binding and annotation to "name".
+        let names: Vec<_> = parameter
+            .children_by_field_name("name", &mut cursor)
+            .collect();
+        let [_, ty] = names.as_slice() else {
+            return None;
+        };
+        if ty.kind() != "user_type"
+            || ty.named_child_count() != 1
+            || ty.end_byte() != parameter.end_byte()
+        {
+            return None;
+        }
+        let (_, nominal) = self.type_reference(*ty)?;
+        if nominal.node.kind() != "class_declaration" || !self.closed_nominal(nominal) {
+            return None;
+        }
+        Some(nominal)
+    }
+
+    fn local_constructor_nominal(&self, owner: Decl<'a>, receiver: Node<'_>) -> Option<Decl<'a>> {
+        if owner.node.parent()?.kind() != "source_file" || receiver.kind() != "simple_identifier" {
+            return None;
+        }
+        let body = owner.node.child_by_field_name("body")?;
+        let statements = body.named_child(0)?;
+        if statements.kind() != "statements" || !contains(statements, receiver) {
+            return None;
+        }
+        let name = spelling(receiver, self.source);
+        for binding in children(statements) {
+            if binding.start_byte() >= receiver.start_byte() {
+                break;
+            }
+            if binding.kind() != "property_declaration" {
+                continue;
+            }
+            let parts = children(binding);
+            let [keyword, pattern, value] = parts.as_slice() else {
+                continue;
+            };
+            if keyword.kind() != "value_binding_pattern"
+                || text(*keyword, self.source) != "let"
+                || pattern.kind() != "pattern"
+                || text(*pattern, self.source) != name
+                || value.kind() != "call_expression"
+                || binding.end_byte() > receiver.start_byte()
+            {
+                continue;
+            }
+            let call = children(*value);
+            let [callee, suffix] = call.as_slice() else {
+                return None;
+            };
+            let arguments = suffix.named_child(0)?;
+            if callee.kind() != "simple_identifier"
+                || suffix.kind() != "call_suffix"
+                || suffix.named_child_count() != 1
+                || arguments.kind() != "value_arguments"
+                || arguments.named_child_count() != 0
+            {
+                return None;
+            }
+            let type_name = spelling(*callee, self.source);
+            let nominal = self.local_type(&type_name)?;
+            if nominal.node.kind() != "class_declaration"
+                || !matches!(declaration_kind(nominal.node), "struct" | "class")
+                || !self.closed_nominal(nominal)
+                || self.shadows(owner.node, &type_name)
+                || self
+                    .by_name
+                    .get(&type_name)?
+                    .iter()
+                    .any(|d| d.node != nominal.node)
+                || collect_bound_names(owner.node, self.source, Some(*pattern)).contains(&name)
+            {
+                return None;
+            }
+            return Some(nominal);
+        }
+        None
     }
 
     fn call(&self, site: Node<'_>) -> Option<(Decl<'a>, Decl<'a>)> {
@@ -818,6 +959,11 @@ impl<'a> Proof<'a> {
                     return None;
                 }
                 (name, Some(nominal), true)
+            } else if let Some(nominal) = self
+                .parameter_nominal(owner, receiver)
+                .or_else(|| self.local_constructor_nominal(owner, receiver))
+            {
+                (name, Some(nominal), false)
             } else {
                 if !matches!(receiver.kind(), "simple_identifier" | "user_type")
                     || self.lexical_shadow(owner, &receiver_name)
@@ -834,8 +980,14 @@ impl<'a> Proof<'a> {
             return None;
         };
         let candidates = if let Some(nominal) = nominal {
+            if self.closed_module && !self.module_visible(nominal.node) {
+                return None;
+            }
             self.members(nominal, &name)?
         } else {
+            if self.closed_module {
+                return None;
+            }
             // Global variables/closures and types share the value lookup scope.
             self.by_name.get(&name).map_or_else(Vec::new, |decls| {
                 decls
@@ -858,12 +1010,15 @@ impl<'a> Proof<'a> {
             return None;
         };
         let target = *target;
+        if self.closed_module && !self.module_visible(target.node) {
+            return None;
+        }
         if let Some(nominal) = nominal {
             // A different file can add a label-matched overload or a different
             // contextual return type. Broad member lookup is closed only for
-            // file-private types. Visible types retain the same zero-argument
+            // file-private types or a validated module. Other types retain the same zero-argument
             // Void statement slice used for free functions.
-            if !self.file_private_nominal(nominal) && !self.void_statement(site, target, &labels) {
+            if !self.closed_nominal(nominal) && !self.void_statement(site, target, &labels) {
                 return None;
             }
             if static_call != modifier(target.node, "static", self.source) {

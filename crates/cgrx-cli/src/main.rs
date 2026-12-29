@@ -6,6 +6,7 @@ mod multi_repo;
 mod resources;
 mod rules;
 mod skill;
+mod usage_lifecycle;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -37,10 +38,55 @@ fn main() {
     }
 }
 
+fn rank_candidates() -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        query: String,
+        items: Vec<String>,
+    }
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take(262145)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 262144 {
+        return Err("rank input exceeds 256 KiB".into());
+    }
+    let req: Request = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if req.query.trim().is_empty()
+        || req.query.len() > 8192
+        || !(1..=128).contains(&req.items.len())
+        || req
+            .items
+            .iter()
+            .any(|s| s.len() > 8192 || s.trim().is_empty())
+    {
+        return Err("expected query and 1..128 nonempty items up to 8192 bytes each".into());
+    }
+    if !cgrx_store::code_model_available() {
+        println!("{}", json!({"status":"unavailable"}));
+        return Ok(());
+    }
+    let query = cgrx_store::code_embeddings(&[req.query], true).map_err(|e| e.to_string())?;
+    let vectors = cgrx_store::code_embeddings(&req.items, false).map_err(|e| e.to_string())?;
+    let mut scores: Vec<_> = vectors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let score: f32 = query[0].iter().zip(v).map(|(a, b)| a * b).sum();
+            (i, score)
+        })
+        .collect();
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    println!("{}", json!({"status":"ranked","scores":scores}));
+    Ok(())
+}
+
 fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(
-            "expected index, observe, memory, serve, search, orient, status, doctor, check-gates, schema, skill, usage-report, ui, computer, or bench"
+            "expected index, observe, memory, serve, search, orient, status, doctor, project, project-doctor, git, research, semantic, semantic-review, rank, lsp, local, perf, check-gates, schema, skill, usage-event, usage-report, ui, computer, or bench"
                 .to_owned(),
         );
     };
@@ -59,6 +105,64 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "connect" if args.len() == 2 => multi_repo::connect(&args[1])?,
         #[cfg(unix)]
         "doctor" if args.len() == 3 && args[2] == "--json" => multi_repo::doctor(&args[1])?,
+        "doctor" => {
+            let help =
+                "usage: cgrx doctor SOCKET --json (daemon) or cgrx project doctor (Git worktree)";
+            if !matches!(&args[1..], [flag] if flag == "--help" || flag == "-h") {
+                return Err(help.into());
+            }
+            println!("{help}");
+        }
+        "rank" if args.len() == 1 => rank_candidates()?,
+        "semantic" | "semantic-review" => {
+            // Keep the installed executable self-contained, including its local CommonJS dependency.
+            let script = if command == "semantic-review" {
+                include_str!("../../../scripts/semantic-review.cjs")
+            } else {
+                concat!(
+                    "const transaction = {};\n((module)=>{\n",
+                    include_str!("../../../scripts/semantic-transaction.cjs"),
+                    "\n})(transaction);\n((require)=>{\n",
+                    include_str!("../../../scripts/semantic.cjs"),
+                    "\n})(id=>id==='./semantic-transaction.cjs'?transaction.exports:require(id));"
+                )
+            };
+            let status = Command::new("node")
+                .args(["--input-type=commonjs", "-e", script, "--", command])
+                .args(&args[1..])
+                .status()
+                .map_err(|e| e.to_string())?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        "project" | "project-doctor" | "git" | "research" | "lsp" | "local" | "perf" => {
+            let (script, start) = if command == "project" {
+                (include_str!("../../../scripts/cgrx_project.py"), 1)
+            } else if command == "project-doctor" {
+                if args.get(1).map(String::as_str) == Some("compiler") {
+                    (include_str!("../../../scripts/compiler_evidence.py"), 2)
+                } else {
+                    (include_str!("../../../scripts/project_doctor.py"), 1)
+                }
+            } else if command == "git" {
+                (include_str!("../../../scripts/git_intelligence.py"), 1)
+            } else if command == "research" {
+                (include_str!("../../../scripts/research_cache.py"), 1)
+            } else if command == "perf" {
+                (include_str!("../../../scripts/performance.py"), 1)
+            } else {
+                (include_str!("../../../scripts/code_assist.py"), 0)
+            };
+            let status = Command::new("python3")
+                .env(
+                    "CGRX_BINARY",
+                    env::current_exe().map_err(|e| e.to_string())?,
+                )
+                .args(["-I", "-B", "-c", script])
+                .args(&args[start..])
+                .status()
+                .map_err(|e| e.to_string())?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
         "--version" | "-V" => {
             if args.len() != 1 {
                 return Err("version accepts no arguments".to_owned());
@@ -97,6 +201,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "skill" => skill::run(&args[1..])?,
         "rules" => rules::run(&args[1..])?,
         "usage-report" => usage_report(&args[1..])?,
+        "usage-event" => {
+            validate_flags(&args[1..], &["--log"])?;
+            let path = optional_flag(&args[1..], "--log").ok_or("usage-event requires --log")?;
+            usage_lifecycle::append(Path::new(path))?;
+        }
         #[cfg(target_os = "macos")]
         "computer" => computer::serve(&args[1..])?,
         "ui" => {
@@ -659,6 +768,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
 
     let mut events = Vec::new();
     let mut ignored_events = 0_u64;
+    let mut tasks = usage_lifecycle::Tasks::default();
     for (file_index, path) in paths.iter().enumerate() {
         // Stream lines instead of loading the whole log: usage logs are
         // append-only and grow without bound while a server runs.
@@ -673,6 +783,13 @@ fn usage_report(args: &[String]) -> Result<(), String> {
                 ignored_events = ignored_events.saturating_add(1);
                 continue;
             };
+            if kind.event == "task_lifecycle" {
+                match usage_lifecycle::Event::parse(line.as_bytes()) {
+                    Ok(event) => tasks.insert(event),
+                    Err(_) => ignored_events = ignored_events.saturating_add(1),
+                }
+                continue;
+            }
             if kind.event != "tool_call" {
                 ignored_events = ignored_events.saturating_add(1);
                 continue;
@@ -780,7 +897,7 @@ fn usage_report(args: &[String]) -> Result<(), String> {
             row
         })
         .collect();
-    let report = json!({
+    let mut report = json!({
         "version":1,
         "inputs":{"files":paths.len(),"include_probes":include_probes},
         "events":events.len(),
@@ -800,28 +917,51 @@ fn usage_report(args: &[String]) -> Result<(), String> {
         "clients":client_rows,
         "groups":group_rows
     });
+    if let Some(tasks) = tasks.report()? {
+        report["task_lifecycle"] = tasks;
+    }
     println!("{report}");
     Ok(())
 }
 
 fn index(args: &[String]) -> Result<(), String> {
-    validate_flags(args, &["--root", "--state", "--scip", "--json"])?;
+    validate_flags(
+        args,
+        &[
+            "--root",
+            "--state",
+            "--scip",
+            "--compiler-evidence",
+            "--compiler-calls",
+            "--json",
+        ],
+    )?;
     if !args.iter().any(|argument| argument == "--json") {
         return Err("index requires --json".to_owned());
     }
     let root = Path::new(flag(args, "--root")?);
     let state = Path::new(flag(args, "--state")?);
-    let report = if let Some(path) = optional_flag(args, "--scip") {
+    let report = if let Some(path) = optional_flag(args, "--compiler-calls") {
+        if optional_flag(args, "--scip").is_some() {
+            return Err("--compiler-calls and --scip are mutually exclusive".into());
+        }
+        Runtime::index_compiler_calls(root, state, path)?
+    } else if let Some(path) = optional_flag(args, "--scip") {
         let path = repository_relative_path(root, path);
-        Runtime::index_with_scip(root, state, &path)
+        Runtime::index_with_scip(root, state, &path).map_err(|error| error.to_string())?
     } else {
-        Runtime::index(root, state)
+        Runtime::index(root, state).map_err(|error| error.to_string())?
+    };
+    if let Some(path) = optional_flag(args, "--compiler-evidence") {
+        let mut output = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+        output["compiler_evidence"] = report.compiler_evidence(root, state, path);
+        println!("{output}");
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string(&report).map_err(|error| error.to_string())?
+        );
     }
-    .map_err(|error| error.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string(&report).map_err(|error| error.to_string())?
-    );
     Ok(())
 }
 
@@ -996,7 +1136,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             memory_root,
         )
     };
-    if let Some(dir) = memory_root {
+    if let Some(dir) = memory_root.clone() {
         server.attach_memory_store(dir);
     }
     if let Ok(path) = env::var("CGRX_USAGE_LOG") {
@@ -1016,7 +1156,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             toolset,
             read_only,
             multi_repo: false,
-            default_repo: None,
+            default_repo: memory_root.and_then(|root| root.canonicalize().ok()),
             workflow_store,
         };
         Some(code_mode_bridge::LazyCodeModeSession::new(

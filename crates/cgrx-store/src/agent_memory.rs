@@ -27,7 +27,7 @@ const AGENT_SCHEMA: u32 = 2;
 const MAX_INDEXED_RECORDS: usize = 4096;
 
 // Each daemon owner serves one registered worktree. Keep only the latest
-// working records for its most recent store, never inferred scores or excerpts.
+// records for its most recent store, never inferred scores or excerpts.
 #[cfg(unix)]
 #[derive(PartialEq)]
 struct StoreStamp(PathBuf, [(u64, u64, i64, i64, u64); 3]);
@@ -41,6 +41,9 @@ impl StoreStamp {
             (!m.is_symlink()).then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
         };
         let dir = store.root.join(".cgrx/memory");
+        if dir.canonicalize().ok()? != dir {
+            return None;
+        }
         Some(Self(
             store.root.clone(),
             [
@@ -54,28 +57,27 @@ impl StoreStamp {
 
 #[cfg(unix)]
 #[derive(Default)]
-struct TaskIndex {
+struct LatestIndex {
     stamp: Option<StoreStamp>,
-    tasks: BTreeMap<String, Vec<AgentMemoryRecord>>,
+    records: BTreeMap<String, AgentMemoryRecord>,
 }
 
 #[cfg(unix)]
 thread_local! {
-    static TASKS: std::cell::RefCell<TaskIndex> = Default::default();
+    static LATEST: std::cell::RefCell<LatestIndex> = Default::default();
 }
 
-#[cfg(unix)]
-impl TaskIndex {
-    fn put(&mut self, record: &AgentMemoryRecord) {
-        if record.memory_kind == MemoryKind::Working
-            && let Some(task) = &record.task_id
-        {
-            let rows = self.tasks.entry(task.clone()).or_default();
-            rows.retain(|r| r.decision.id != record.decision.id);
-            rows.push(record.clone());
-        }
-    }
+struct QueryVector {
+    key: blake3::Hash,
+    vector: Vec<f32>,
 }
+
+thread_local! {
+    static LAST_QUERY_VECTOR: std::cell::RefCell<Option<QueryVector>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 // A non-UTF-8 prefix keeps Memvid's document chunker from splitting the
 // structured envelope. Only the separately supplied retrieval text is searchable.
 const PAYLOAD_MAGIC: &[u8] = b"CGRX-MEMORY\xff\x02";
@@ -805,42 +807,48 @@ impl MemoryStore {
             }
         }
         let query_vector = match query.recall.query.as_deref() {
-            Some(text) if query.id.is_none() => self.vector(text, true)?,
+            Some(text) if query.id.is_none() => self.query_vector(text)?,
             _ => None,
         };
         let _lock = acquire_writer_lock(&self.root)?;
         #[cfg(unix)]
-        if query.memory_kind == Some(MemoryKind::Working)
-            && query.recall.query.is_none()
-            && query.id.is_none()
-            && let Some(task) = &query.task_id
-        {
-            let records = TASKS.with_borrow_mut(|index| -> io::Result<_> {
+        if !query.include_history && (query.recall.query.is_none() || query.id.is_some()) {
+            let records = LATEST.with_borrow_mut(|index| -> io::Result<Vec<_>> {
                 let stamp = StoreStamp::read(self);
                 if stamp.is_none() || stamp != index.stamp {
+                    *index = LatestIndex::default();
                     let mut memory = self.open_agent_memory(&_lock)?;
-                    let rows = latest(&read_versions(&mut memory)?);
+                    let rows: BTreeMap<_, _> = latest(&read_versions(&mut memory)?)
+                        .into_iter()
+                        .map(|(id, (_, record))| (id, record))
+                        .collect();
                     drop(memory);
-                    index.tasks.clear();
-                    if rows.len() > MAX_INDEXED_RECORDS {
-                        index.stamp = None;
-                        return Ok(rows
-                            .into_values()
-                            .map(|(_, r)| r)
-                            .filter(|r| r.task_id.as_ref() == Some(task))
-                            .collect());
+                    let verified = StoreStamp::read(self);
+                    if rows.len() > MAX_INDEXED_RECORDS || verified.is_none() {
+                        return Ok(rows.into_values().filter(|r| query.matches(r)).collect());
                     }
-                    for (_, record) in rows.values() {
-                        index.put(record);
-                    }
-                    index.stamp = StoreStamp::read(self);
+                    index.records = rows;
+                    index.stamp = verified;
                 }
-                Ok(index.tasks.get(task).cloned().unwrap_or_default())
+                Ok(match &query.id {
+                    Some(id) => index
+                        .records
+                        .get(id)
+                        .filter(|r| query.matches(r))
+                        .cloned()
+                        .into_iter()
+                        .collect(),
+                    None => index
+                        .records
+                        .values()
+                        .filter(|r| query.matches(r))
+                        .cloned()
+                        .collect(),
+                })
             })?;
             let mut sources = SourceFingerprints::default();
             let results = records
                 .into_iter()
-                .filter(|r| query.matches(r))
                 .filter_map(|record| {
                     let freshness = self.freshness(&record, &mut sources);
                     (query.include_stale || freshness != MemoryFreshness::NeedsReview).then_some(
@@ -1295,23 +1303,17 @@ impl MemoryStore {
         }
         self.commit_agent_write(memory, pending)?;
         #[cfg(unix)]
-        TASKS.with_borrow_mut(|index| {
+        LATEST.with_borrow_mut(|index| {
             if before.is_some() && index.stamp == before {
-                if versions.len() >= MAX_INDEXED_RECORDS {
-                    *index = TaskIndex::default();
-                    return;
+                index
+                    .records
+                    .insert(record.decision.id.clone(), record.clone());
+                if index.records.len() <= MAX_INDEXED_RECORDS {
+                    index.stamp = StoreStamp::read(self);
                 }
-                if let Some((_, old)) = versions
-                    .iter()
-                    .rev()
-                    .find(|(_, r)| r.decision.id == record.decision.id)
-                    && let Some(task) = &old.task_id
-                    && let Some(rows) = index.tasks.get_mut(task)
-                {
-                    rows.retain(|r| r.decision.id != record.decision.id);
+                if index.stamp == before || index.stamp.is_none() {
+                    *index = LatestIndex::default();
                 }
-                index.put(record);
-                index.stamp = StoreStamp::read(self);
             }
         });
         Ok(())
@@ -1783,6 +1785,37 @@ impl MemoryStore {
             }
             Ok(())
         })
+    }
+
+    fn query_vector(&self, text: &str) -> io::Result<Option<Vec<f32>>> {
+        let Some(model) = self.embeddings.then(code_model_key).flatten() else {
+            return self.vector(text, true);
+        };
+        // Keep only a worktree-scoped key and one successful vector in memory.
+        let mut key = blake3::Hasher::new_keyed(model.as_bytes());
+        key.update(self.root.as_os_str().as_encoded_bytes());
+        key.update(&[0]);
+        key.update(text.as_bytes());
+        let key = key.finalize();
+        if let Some(vector) = LAST_QUERY_VECTOR.with_borrow(|slot| {
+            slot.as_ref()
+                .filter(|hit| hit.key == key)
+                .map(|hit| hit.vector.clone())
+        }) {
+            return Ok(Some(vector));
+        }
+        let vector = self.vector(text, true)?;
+        if let Some(vector) = &vector
+            && code_model_key() == Some(model)
+        {
+            LAST_QUERY_VECTOR.with_borrow_mut(|slot| {
+                *slot = Some(QueryVector {
+                    key,
+                    vector: vector.clone(),
+                });
+            });
+        }
+        Ok(vector)
     }
 
     fn vector(&self, text: &str, query: bool) -> io::Result<Option<Vec<f32>>> {
@@ -2820,7 +2853,7 @@ mod tests {
     }
 
     #[test]
-    fn working_index_tracks_writes_retries_and_forget() {
+    fn latest_index_tracks_writes_retries_history_and_forget() {
         let f = Fixture::new();
         let mut input = f.input("first checkpoint");
         input.memory_kind = MemoryKind::Working;
@@ -2837,16 +2870,29 @@ mod tests {
             .id;
         assert!(f.store.agent_record(&input, NOW + 1).unwrap().duplicate);
         assert_eq!(f.store.agent_recall(&q).unwrap().results.len(), 1);
+        #[cfg(unix)]
+        LATEST.with_borrow(|index| assert!(index.records.contains_key(&id)));
         let other = MemoryStore::open_lexical(f.store.root()).unwrap();
         input.decision.fact = "revised checkpoint".into();
-        other
-            .agent_update(&id, 1, &input, "revised", NOW + 2)
-            .unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| other.agent_update(&id, 1, &input, "revised", NOW + 2))
+                .join()
+                .unwrap()
+                .unwrap();
+        });
         q.recall.now_unix_nanos = NOW + 3;
         assert_eq!(
             f.store.agent_recall(&q).unwrap().results[0].record.version,
             2
         );
+        q.id = Some(id.clone());
+        q.recall.privacy_tag = Some("different-privacy-tag".into());
+        assert!(f.store.agent_recall(&q).unwrap().results.is_empty());
+        q.recall.privacy_tag = None;
+        q.include_history = true;
+        assert_eq!(f.store.agent_recall(&q).unwrap().results.len(), 2);
+        q.include_history = false;
         other.agent_forget(&id, 2).unwrap();
         assert!(f.store.agent_recall(&q).unwrap().results.is_empty());
     }

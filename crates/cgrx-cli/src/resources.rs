@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Limits {
     pub idle: Duration,
     pub memory_bytes: u64,
+    pub adaptive: bool,
     pub active: usize,
     pub wait: Duration,
 }
@@ -17,6 +18,7 @@ impl Default for Limits {
         Self {
             idle: Duration::from_secs(180),
             memory_bytes: 512 * 1024 * 1024,
+            adaptive: false,
             active: 2,
             wait: Duration::from_secs(30),
         }

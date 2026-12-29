@@ -44,7 +44,8 @@ def serve(binary, source, targets, requests):
     with tempfile.TemporaryDirectory(prefix="cgrx-verify-") as directory:
         private = Path(directory).resolve()
         copy = private / "snapshot"
-        env = os.environ | {"CGRX_RESOURCE_DIR": str(private / "resources"),
+        env = os.environ | {"CGRX_MCP_MODE": "classic",
+                            "CGRX_RESOURCE_DIR": str(private / "resources"),
                             "TMPDIR": str(private), "CGRX_QUALITY_TOOLS": "1"}
         names = set()
         for key in ("CGRX_QUALITY_CHECKS", "CGRX_INDEPENDENT_CHECKS"):

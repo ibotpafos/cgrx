@@ -750,6 +750,9 @@ pub(super) fn compact_architecture(value: &Value) -> Value {
         "symbol_community_detection":value.get("symbol_community_detection"),
         "totals":value.get("totals"),
         "import_resolution":value.get("import_resolution"),
+        "external_imports":value.get("external_imports"),
+        "external_imports_more":value.get("external_imports_more"),
+        "module_provider":value.get("module_provider"),
         "reference_resolution":value.get("reference_resolution"),
         "gaps":value.get("coverage_gap_count"),
         "partial":value.get("partial")
@@ -1026,6 +1029,7 @@ pub(super) fn compact_status(value: &Value) -> Value {
         "server": value.get("server"),
         "graph": value.get("graph"),
         "swift_compiler": value.get("swift_compiler"),
+        "auto_compiler": value.get("auto_compiler"),
         "changed": value.get("changed_paths"),
         "gaps_n": value.get("coverage_gap_count"),
         "gap_kinds": value.get("coverage_summary"),

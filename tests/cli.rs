@@ -128,15 +128,16 @@ fn managed_bootstrap_reads_committed_blobs_through_one_git_batch_process() {
     );
 
     let trace = fs::read_to_string(log).expect("wrapper log exists");
-    let cat_file_calls: Vec<_> = trace
+    let mut commands = trace
         .lines()
+        .map(|line| line.strip_prefix("--no-replace-objects ").unwrap_or(line));
+    let cat_file_calls: Vec<_> = commands
+        .clone()
         .filter(|line| line.starts_with("cat-file "))
         .collect();
     assert_eq!(cat_file_calls, ["cat-file --batch"]);
     assert!(
-        trace
-            .lines()
-            .all(|line| !line.starts_with("status --porcelain")),
+        commands.all(|line| !line.starts_with("status --porcelain")),
         "committed bootstrap must not scan the working tree: {trace}"
     );
 }
@@ -2361,4 +2362,78 @@ fn fixture_clock_parallel_allocations_are_unique() {
     });
     let paths: std::collections::BTreeSet<_> = directories.iter().map(|d| d.path()).collect();
     assert_eq!(paths.len(), 16);
+}
+
+#[test]
+fn index_compiler_evidence_reports_observations_and_gaps() {
+    let dir = TestDirectory::new("index-compiler-evidence");
+    let root = dir.path().join("repo");
+    let state = dir.path().join("state");
+    let tools = dir.path().join("tools");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&tools).unwrap();
+    fs::write(
+        root.join("example.c"),
+        "int compiler_example(void) { return 1; }",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    for name in ["git", "python3"] {
+        let path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(path.canonicalize().unwrap(), tools.join(name)).unwrap();
+    }
+    let index = |extra: &[&str], path: Option<&Path>| {
+        let mut command = cli();
+        command
+            .args(["index", "--root"])
+            .arg(&root)
+            .arg("--state")
+            .arg(&state)
+            .arg("--json")
+            .args(extra);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let default = index(&[], Some(&tools));
+    assert!(default.get("compiler_evidence").is_none());
+    let unavailable = index(&["--compiler-evidence", "example.c"], Some(&tools));
+    assert_eq!(unavailable["snapshot"], default["snapshot"]);
+    assert_eq!(unavailable["compiler_evidence"]["status"], "unavailable");
+    assert_eq!(unavailable["compiler_evidence"]["backend"], "clangd");
+    let missing = index(&["--compiler-evidence", "missing.c"], Some(&tools));
+    assert_eq!(missing["compiler_evidence"]["status"], "inconclusive");
+    if Command::new("clangd")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        let observed = index(&["--compiler-evidence", "example.c"], None);
+        let evidence = &observed["compiler_evidence"];
+        assert_eq!(evidence["status"], "observed", "{evidence}");
+        assert_eq!(evidence["items"][0]["name"], "compiler_example");
+    }
 }

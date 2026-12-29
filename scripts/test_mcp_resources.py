@@ -83,6 +83,50 @@ class Client:
 
 @unittest.skipUnless(BINARY.is_file(), "build CGRX or set CGRX_TEST_BINARY")
 class ResourceTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tsc") and shutil.which("node"), "TypeScript unavailable")
+    def test_auto_compiler_recovers_local_calls_after_import_overflow(self):
+        (self.a / "local.ts").write_text("class A { static run() {} }\nfunction use() { A.run(); }")
+        (self.a / "entry.ts").write_text('import { B } from "./dep0"; export function f() { B.run(); }')
+        for i in range(130):
+            (self.a / f"dep{i}.ts").write_text(f'export {{ B }} from "./dep{i+1}";')
+        (self.a / "dep130.ts").write_text('export class B { static run() {} }')
+        c = self.client("--toolset", "full", extra_env={"CGRX_MCP_MODE":"classic","CGRX_AUTO_COMPILER":"1"})
+        status = c.tool("status", self.a)["auto_compiler"]
+        self.assertEqual((status["edges"], status["failed"]), (1, 1), status)
+
+    @unittest.skipUnless(shutil.which("tsc") and shutil.which("node"), "TypeScript unavailable")
+    def test_auto_compiler_batch(self):
+        for i, ext in enumerate(["ts"] * 15 + ["tsx"]):
+            (self.a / f"case{i}.{ext}").write_text(
+                f"class A{i} {{ static run{i}() {{}} }}\nfunction use{i}() {{ A{i}.run{i}(); }}")
+        c = self.client("--toolset", "full", extra_env={"CGRX_MCP_MODE":"classic","CGRX_AUTO_COMPILER":"1"})
+        status = c.tool("status", self.a)["auto_compiler"]
+        self.assertEqual((status["edges"], status["omitted"], status["failed"]), (16, 0, 0), status)
+
+    @unittest.skipUnless(shutil.which("tsc") and shutil.which("node"), "TypeScript unavailable")
+    def test_auto_compiler_calls(self):
+        source = self.a / "sample.ts"
+        for i in range(14):
+            (self.a/f"decoy{i}.ts").write_text(
+                f"class B{i} {{}}\nfunction make{i}(x: any) {{ new B{i}(); x.run(); x.run(); }}")
+        source.write_text("class A { static run() {} }\nfunction use() { A.run(); }")
+        c = self.client("--toolset", "full", extra_env={"CGRX_MCP_MODE":"classic","CGRX_AUTO_COMPILER":"1"})
+        def trace():
+            return c.tool("trace_path", self.a, symbol="use", path="sample.ts", direction="callees", depth=1,
+                          scope={"relation_kinds":["CALLS"]}, limit=10)
+        first = trace()
+        self.assertIn("run", [n["symbol"] for n in first["nodes"]])
+        self.assertEqual(first, trace())
+        compact=self.client("--toolset","full","--response-profile","token-efficient",
+                            extra_env={"CGRX_MCP_MODE":"classic","CGRX_AUTO_COMPILER":"1"})
+        self.assertEqual(compact.tool("status",self.a)["auto_compiler"]["edges"],1)
+        source.write_text("class A { static run() {} }\nfunction use(a: typeof A) { a.run(); }")
+        self.assertNotIn("run", [n["symbol"] for n in trace()["nodes"]])
+        source.write_text("class A { run() {} }\nfunction use() { new A().run(); }")
+        self.assertIn("run", [n["symbol"] for n in trace()["nodes"]])
+        source.unlink()
+        self.assertEqual(c.tool("status", self.a)["auto_compiler"]["edges"], 0)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="cgrx-resource-tests-")
         self.fixture = Path(self.temporary.name).resolve()
@@ -450,6 +494,20 @@ class ResourceTests(unittest.TestCase):
         result = client.tool("review_change", self.a, base="HEAD~1")
         self.assertEqual(result["baseline_scope"], "full")
         self.assertIn("removed", [r["change"] for r in result["changes"]])
+
+    @unittest.skipUnless(shutil.which("tsc") and shutil.which("node"), "TypeScript unavailable")
+    def test_auto_compiler_retry_syntax(self):
+        source = self.a / "view.tsx"
+        source.write_text('type Props = { items?: import("./types").Item[] };')
+        def review(enabled):
+            c = self.client("--toolset", "full", extra_env={"CGRX_MCP_MODE":"classic","CGRX_AUTO_COMPILER":enabled})
+            return c.tool("review_change", self.a)
+        self.assertTrue(review("0")["parser_error_ranges"])
+        checked = review("1")
+        self.assertEqual(checked["parser_error_ranges"], [])
+        self.assertIn("view.tsx", checked["site_coverage"]["cleared_parser_paths"])
+        source.write_text('type Props = { items?: import("./types").Item[ };')
+        self.assertTrue(review("1")["parser_error_ranges"])
 
     def test_review_change_parser_gap_reports_ranges(self):
         (self.a / "broken.ts").write_text("export function broken( {\n")

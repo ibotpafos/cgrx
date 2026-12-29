@@ -65,3 +65,7 @@ class VerifySessionTests(unittest.TestCase):
             for path in ["alias", "../x", ".git/config", "/etc/passwd"]:
                 with self.assertRaises(ValueError):
                     inputs(root, [path])
+
+
+if __name__ == "__main__":
+    unittest.main()

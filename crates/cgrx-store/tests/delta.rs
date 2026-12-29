@@ -19,6 +19,7 @@ fn extraction(name: &str, target: &str) -> Extraction {
         lexical_arrows: Vec::new(),
         swift_free_functions: Vec::new(),
         swift_type_references: Vec::new(),
+        cpp_member_calls: Vec::new(),
         symbols: vec![Symbol {
             name: name.to_owned(),
             span: Span { start: 0, end: 4 },

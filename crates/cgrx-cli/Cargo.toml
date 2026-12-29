@@ -35,6 +35,7 @@ scip = "=0.10.0"
 
 [target.'cfg(unix)'.dependencies]
 notify = "=8.2.0"
+rustix = { version = "1.1.5", features = ["fs"] }
 
 [dev-dependencies]
 # Test oracle only: production fuzzy matching is bounded_levenshtein in-tree.

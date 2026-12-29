@@ -187,12 +187,17 @@ impl ObservationStore {
     }
 
     pub fn load(&self, revision: &str) -> io::Result<Option<ObservationSnapshot>> {
-        let path = self.revision_path(revision)?;
-        if !path.exists() {
-            return Ok(None);
-        }
-        let envelope: SnapshotEnvelope = serde_json::from_slice(&fs::read(path)?)
-            .map_err(|error| invalid_data(error.to_string()))?;
+        Ok(self.load_with_size(revision)?.map(|(snapshot, _)| snapshot))
+    }
+
+    fn load_with_size(&self, revision: &str) -> io::Result<Option<(ObservationSnapshot, u64)>> {
+        let bytes = match fs::read(self.revision_path(revision)?) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let envelope: SnapshotEnvelope =
+            serde_json::from_slice(&bytes).map_err(|error| invalid_data(error.to_string()))?;
         if envelope.schema_version != OBSERVATION_SCHEMA_VERSION
             || canonical_hash(&envelope.snapshot)
                 .map_err(|error| invalid_data(error.to_string()))?
@@ -201,7 +206,32 @@ impl ObservationStore {
         {
             return Err(invalid_data("invalid runtime observation snapshot"));
         }
-        Ok(Some(envelope.snapshot))
+        Ok(Some((envelope.snapshot, bytes.len() as u64)))
+    }
+
+    /// Read and verify evidence for the exact graph without initializing the store.
+    pub fn status_for_snapshot(
+        root: &Path,
+        expected: &RepoSnapshot,
+    ) -> io::Result<ObservationStatus> {
+        let store = Self {
+            root: root.to_path_buf(),
+            crash_injection: None,
+        };
+        let Some((snapshot, bytes)) = store.load_with_size(&expected.repo_revision)? else {
+            return Ok(ObservationStatus::default());
+        };
+        if snapshot.snapshot != *expected {
+            return Ok(ObservationStatus::default());
+        }
+        Ok(ObservationStatus {
+            revisions: 1,
+            batches: snapshot.batch_ids.len(),
+            edges: snapshot.edges.len(),
+            unresolved: snapshot.unresolved,
+            ambiguous: snapshot.ambiguous,
+            bytes,
+        })
     }
 
     pub fn status(&self, revision: Option<&str>) -> io::Result<ObservationStatus> {
@@ -217,7 +247,7 @@ impl ObservationStore {
             if revision.is_some_and(|expected| expected != found_revision) {
                 continue;
             }
-            let Some(snapshot) = self.load(found_revision)? else {
+            let Some((snapshot, bytes)) = self.load_with_size(found_revision)? else {
                 continue;
             };
             status.revisions += 1;
@@ -225,7 +255,7 @@ impl ObservationStore {
             status.edges += snapshot.edges.len();
             status.unresolved = status.unresolved.saturating_add(snapshot.unresolved);
             status.ambiguous = status.ambiguous.saturating_add(snapshot.ambiguous);
-            status.bytes = status.bytes.saturating_add(fs::metadata(entry)?.len());
+            status.bytes = status.bytes.saturating_add(bytes);
         }
         Ok(status)
     }

@@ -9,6 +9,17 @@ One Rust executable. One stdio MCP server. Multiple Git repositories selected
 explicitly on each request. No embedding service, hosted index or API key.
 
 [Русская инструкция](docs/installation.md) ·
+[Project commands and semantic edits](docs/project-commands.md) ·
+[Task execution and recovery](docs/code-mode.md#task-execution-and-recovery) ·
+[Native edits](docs/native-edit.md) ·
+[Indexing and worktree caches](docs/continuous-indexing.md) ·
+[Git analysis](docs/git-intelligence.md) ·
+[Project health](docs/project-doctor.md) ·
+[Shared research cache](docs/research-cache.md) ·
+[Smart Context](docs/smart-context.md) ·
+[Review coverage](docs/review-coverage.md) ·
+[Language servers and local assistance](docs/code-assist.md) ·
+[Performance measurements](docs/performance.md) ·
 [Releases](https://github.com/ibotpafos/cgrx/releases) ·
 [Agent skill](docs/agent-usage.md) · [Local screenshot checks](docs/ui-observation.md) · [Contributing](CONTRIBUTING.md)
 
@@ -338,6 +349,11 @@ task, and scope. `orient` needs only `task`: its default mode is `BOUNDED`, with
 `CALLS` at depth 1. Prefer a narrow scope, supplied as a path, paths or a partial
 scope object. An explicit `budget` takes precedence over `budget_preset`.
 
+For same-file TypeScript class calls, use
+`cgrx index --root . --state /path/to/state --compiler-calls src/app.ts --json`.
+See [compiler evidence](docs/project-doctor.md#publishing-typescript-calls)
+for supported receivers and how to inspect candidates.
+
 Compiler-backed method resolution is available through a SCIP index. For Rust,
 generate it with rust-analyzer and pass it when the managed MCP server starts:
 
@@ -380,8 +396,12 @@ open; the next tool call reloads the graph and
 persistent memory. `ping`, initialization and tool-list discovery do not renew
 repository activity. A running request is never stopped by the idle timer.
 
-A soft 512 MiB **post-request retention** budget uses macOS physical footprint,
-including compressed memory, or Linux RSS plus swap. Above the budget, CGRX
+The default **post-request retention** budget follows macOS physical footprint
+(including compressed memory) or Linux RSS plus swap. It selects 512, 1024
+or 2048 MiB according to current usage. A macOS warning caps retention at
+1024 MiB. Critical macOS pressure or low available memory on Linux caps it
+at 512 MiB. An explicit `--memory-budget-mib` fixes the budget.
+Above the budget, CGRX
 returns free allocator pages when the platform supports it, then evicts
 repository entries if necessary. Active
 request allocations can exceed the budget; this is not an operating-system
@@ -405,7 +425,7 @@ If the MCP process exits, its inference child stops even during model
 initialization. A caller can resubmit a request refused before admission;
 `request_started: false` distinguishes that case from an uncertain write.
 
-Options: `--max-repos 1`, `--idle-seconds 180`, `--memory-budget-mib 512`,
+Options include `--max-repos 1`, `--idle-seconds 180`, `--memory-budget-mib N`,
 `--max-active-requests 2`, and `--resource-wait-seconds 30`. `status.resource_control`
 reports these limits, retention and reclaim counters. Automatic resource control
 applies to multi-repository STDIO mode; standalone `--root`/`--state` servers retain

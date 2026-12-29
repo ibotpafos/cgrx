@@ -232,3 +232,63 @@ fn untracked_cpp_after_large_document_directory_is_indexed_and_refreshed() {
             .is_empty()
     );
 }
+
+#[test]
+fn cpp_concrete_member_call_persists_exact_evidence_and_keeps_virtual_gap() {
+    let source = "struct Other { void process(int frames) {} };\n\
+                  struct Engine { void process(int frames) {} };\n\
+                  struct Dynamic { virtual void run() {} };\n\
+                  struct Rack { Engine* engine; };\n\
+                  void render(Rack& rack) { rack.engine->process(64); }\n\
+                  void callback() { Dynamic service; service.run(); }\n";
+    let mut fixture = Fixture::new(&[("src/engine.cpp", source)], true);
+    let graph = fixture
+        .runtime
+        .repository_graph(&scope(), 100, 100)
+        .unwrap();
+    let edges = graph["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{graph}");
+    let target = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == edges[0]["target"])
+        .unwrap();
+    let target_start = source.rfind("process(int frames)").unwrap();
+    assert_eq!(target["span"]["start"], target_start, "{graph}");
+    assert_eq!(edges[0]["confidence"], "PROVEN", "{graph}");
+    let evidence = &edges[0]["evidence"];
+    let concrete_start = source.find("rack.engine->process(64)").unwrap();
+    assert_eq!(evidence["span"]["start"], concrete_start, "{graph}");
+    assert_eq!(
+        evidence["span"]["end"],
+        concrete_start + "rack.engine->process(64)".len(),
+        "{graph}"
+    );
+    assert_eq!(evidence["path"], "src/engine.cpp", "{graph}");
+    assert!(evidence["source_hash"].is_string(), "{graph}");
+    let calls = fixture
+        .runtime
+        .trace_path("render", Some("src/engine.cpp"), "callees", 1, &scope(), 20)
+        .unwrap();
+    assert_eq!(calls["total"], 1, "{calls}");
+    let gaps = &fixture.runtime.coverage().dynamic_dispatch;
+    let virtual_start = source.find("service.run()").unwrap();
+    assert_eq!(
+        gaps.as_slice(),
+        [format!(
+            "src/engine.cpp:{virtual_start}-{}",
+            virtual_start + "service.run()".len()
+        )]
+    );
+
+    let changed = source.replace("struct Engine { void", "struct Engine { virtual void");
+    fs::write(fixture.root.join("src/engine.cpp"), changed).unwrap();
+    fixture.runtime.refresh(&fixture.root).unwrap();
+    let graph = fixture
+        .runtime
+        .repository_graph(&scope(), 100, 100)
+        .unwrap();
+    assert_eq!(graph["total_edges"], 0, "{graph}");
+    assert_eq!(fixture.runtime.coverage().dynamic_dispatch.len(), 2);
+}

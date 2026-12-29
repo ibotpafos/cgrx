@@ -70,8 +70,8 @@ fn javascript_registry_policy_has_separate_cache_identity_and_reindexes_the_same
         enabled
     );
     let other_languages = 2 * u32::from(cgrx_languages::EXPERIMENTAL_PHP_ENABLED);
-    let active_policy = (if enabled { 309 } else { 301 }) + other_languages;
-    let foreign_policy = (if enabled { 301 } else { 309 }) + other_languages;
+    let active_policy = (if enabled { 341 } else { 333 }) + other_languages;
+    let foreign_policy = (if enabled { 333 } else { 341 }) + other_languages;
     let report = Runtime::index(&root, &fresh).unwrap();
     assert_eq!(report.indexed_files, if enabled { 2 } else { 1 });
     assert_eq!(

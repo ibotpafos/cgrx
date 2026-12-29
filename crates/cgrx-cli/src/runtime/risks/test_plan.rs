@@ -89,6 +89,11 @@ impl Runtime {
         }
         preview["cases"] = json!(cases);
         preview["needs_test_search"] = json!(gaps);
+        preview["file_checks"] = review["file_changes"].clone();
+        preview["coverage_gaps"] = review["coverage_gaps"].clone();
+        preview["coverage_gap_count"] = review["coverage_gap_count"].clone();
+        preview["page_gaps"] = review["page_gaps"].clone();
+        preview["page_gap_count"] = review["page_gap_count"].clone();
         preview["review_status"] = review["status"].clone();
         if review["partial"] == true || review["truncated"] == true {
             preview["partial"] = json!(true);

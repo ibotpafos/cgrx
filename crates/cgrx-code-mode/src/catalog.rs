@@ -1,9 +1,16 @@
 //! Method catalog, TypeScript projection, and read-only policy enforcement.
 
 use serde_json::{Map, Value, json};
+
+const SOLVE_SIGNATURE: &str =
+    "solve(options: { task: string; budget?: number }): Promise<CgrxSolveContext>";
+const SOLVE_DESCRIPTION: &str =
+    "Gather compact task context with graph evidence, memory, tests, and implementation examples.";
 use std::collections::{BTreeMap, BTreeSet};
 
 const WRITE_TOOLS: &[&str] = &[
+    "edit_apply",
+    "edit_rollback",
     "computer",
     "browser",
     "memory_record",
@@ -67,7 +74,14 @@ impl Catalog {
     #[must_use]
     pub fn from_tools(tools: &[Value], read_only: bool) -> Self {
         let mut methods = BTreeMap::new();
-        for tool in tools {
+        let edit_tools = if cfg!(any(target_os = "linux", target_os = "macos"))
+            && tools.iter().any(|tool| tool["name"] == "status")
+        {
+            native_edit_tools()
+        } else {
+            Vec::new()
+        };
+        for tool in tools.iter().chain(&edit_tools) {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -233,7 +247,7 @@ impl Catalog {
             .collect();
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        scored
+        let mut results: Vec<_> = scored
             .into_iter()
             .map(|(_, spec)| {
                 let mut row = json!({
@@ -250,11 +264,35 @@ impl Catalog {
                 }
                 row
             })
-            .collect()
+            .collect();
+        let solve_keywords = format!(
+            "cgrx.solve context {}",
+            SOLVE_DESCRIPTION.to_ascii_lowercase()
+        );
+        if self.contains("prepare_task_context")
+            && terms.iter().all(|term| solve_keywords.contains(term))
+        {
+            results.insert(
+                0,
+                json!({
+                    "method": "cgrx.solve", "category": "context", "effect": false,
+                    "summary": SOLVE_DESCRIPTION,
+                }),
+            );
+        }
+        results
     }
 
     #[must_use]
     pub fn describe(&self, raw: &str) -> Option<Value> {
+        if self.contains("prepare_task_context")
+            && matches!(raw.trim(), "solve" | "cgrx.solve" | "api.cgrx.solve")
+        {
+            return Some(json!({
+                "method": "cgrx.solve", "category": "context", "effect": false,
+                "typescript": SOLVE_SIGNATURE, "description": SOLVE_DESCRIPTION,
+            }));
+        }
         let spec = self.resolve(raw)?;
         let mut out = json!({
             "method": format!("cgrx.{}", spec.name),
@@ -322,16 +360,58 @@ impl Catalog {
                 out.push_str(";\n");
             }
         }
+        if self.contains("prepare_task_context") {
+            out.push_str("  ");
+            out.push_str(SOLVE_SIGNATURE);
+            out.push_str(";\n");
+        }
         out.push_str(
             "  memory: CgrxMemoryAPI;\n\
                sharedMemory: CgrxMemoryAPI;\n\
                at(repo: string): CgrxAPI;\n\
+               task: { prepare(options: { intent: string; paths?: string[]; base?: string; budget?: number; sourceBudget?: number; includeMemory?: boolean; maxTokens?: number; optimize?: boolean; known?: { repo: string; hashes: string[] } }): CgrxTask };\n\
                help(query?: string): { methods: Array<{ method: string; alias?: string; category: string; effect: boolean; summary?: string }> };\n\
                describe(method: string): { method: string; alias?: string; category: string; effect: boolean; typescript: string; description: string } | null;\n\
              }\n\n\
              declare const cgrx: CgrxAPI;\n\
              declare const api: { cgrx: CgrxAPI };\n\
              declare const input: unknown;\n",
+        );
+        if self.contains("prepare_task_context") {
+            out.push_str(
+                "interface CgrxSolveContext {
+  snapshot?: unknown; semantic?: string; partial: boolean; constraints: string[];
+  entry_points: Record<string, unknown>[]; dependencies: Record<string, unknown>[];
+  consumers: Record<string, unknown>[]; memory: Record<string, unknown>[];
+  similar_implementations: Record<string, unknown>[]; tests: Record<string, unknown>[];
+  test_hints: Record<string, unknown>[]; reference_hints: Record<string, unknown>[];
+}\n\n",
+            );
+        }
+        out.push_str(
+            "interface CgrxTask {
+  call(method: string, args?: object, options?: { fresh?: boolean }): Promise<unknown>;
+  emit(value: unknown, label?: string): unknown;
+  read(key: number | string): unknown;
+  resolve(link: string): Record<string, unknown>;
+  feedback(path: string, helpful: boolean): void;
+  known(): { repo: string; hashes: string[] };
+  pack(value: unknown, options?: { reset?: boolean }): unknown;
+  usage(report: CgrxUsage): void;
+  importUsage(reports: CgrxUsage[]): void;
+  analyze(): Promise<unknown>; plan(): Promise<unknown>; edit(edits: unknown[]): Promise<unknown>;
+  test(): Promise<unknown>; review(): Promise<unknown>;
+  run(options?: { stages?: (\"analyze\"|\"plan\"|\"test\"|\"review\"|\"verify\")[]; run?: boolean; confirm?: boolean; editId?: string }): Promise<unknown>;
+  save(options: { key: string; confirm: true }): Promise<unknown>;
+  restore(options: { key: string }): Promise<unknown>;
+  learn(options: { path: string; fact: string; helpful: boolean; confirm: true }): Promise<unknown>;
+  verify(options?: { run?: boolean; confirm?: boolean; remember?: boolean }): Promise<unknown>;
+  pause(): void; resume(): void; summary(): Record<string, unknown>;
+}
+interface CgrxUsage {
+  model: string; provider?: string; input: number; output: number; cached?: number;
+  usd?: number; usdPerMillion?: [number, number, number?]; eventId?: string;
+}\n",
         );
         out
     }
@@ -351,7 +431,51 @@ fn sanitize_schema_for_code_mode(mut schema: Value, strip_effects: bool) -> Valu
     schema
 }
 
+fn native_edit_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "edit_preview",
+            "description": "Preview a bounded syntax-node replacement or extraction in the bound worktree.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "operation", "node_kind", "start_byte", "end_byte"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "operation": {"enum": ["replace_node", "extract"]},
+                    "node_kind": {"type": "string"},
+                    "start_byte": {"type": "integer"},
+                    "end_byte": {"type": "integer"},
+                    "replacement": {"type": "string"},
+                    "name": {"type": "string"},
+                    "return_type": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "edit_apply",
+            "description": "Apply a native edit preview with confirm:true and matching execute.input.edit_authorization.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "confirm"],
+                "properties": {"id": {"type": "string"}, "confirm": {"enum": [true]}, "require_rollback": {"type": "boolean"}}
+            }
+        }),
+        json!({
+            "name": "edit_rollback",
+            "description": "Restore an applied native edit with confirm:true and matching execute.input.edit_authorization.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "confirm"],
+                "properties": {"id": {"type": "string"}, "confirm": {"enum": [true]}}
+            }
+        }),
+    ]
+}
+
 fn categorize(name: &str) -> &'static str {
+    if matches!(name, "edit_preview" | "edit_apply" | "edit_rollback") {
+        return "edit";
+    }
     if name.starts_with("memory_") {
         "memory"
     } else if matches!(
@@ -598,5 +722,22 @@ mod tests {
         assert!(dts.contains("search(args: { query: string }): CgrxPromise<"));
         assert!(dts.contains("status(args?: { brief?: boolean }): CgrxPromise<"));
         assert!(dts.contains("at(repo: string): CgrxAPI;"));
+    }
+
+    #[test]
+    fn solve_is_discoverable_only_with_task_context() {
+        let absent = Catalog::from_tools(&sample_tools(), true);
+        assert!(absent.describe("solve").is_none());
+        let cat = Catalog::from_tools(
+            &[
+                json!({"name":"prepare_task_context","description":"Read task context",
+                "inputSchema":{"type":"object","properties":{}}}),
+            ],
+            true,
+        );
+        assert_eq!(cat.describe("cgrx.solve").unwrap()["effect"], false);
+        assert_eq!(cat.search("solve")[0]["method"], "cgrx.solve");
+        assert!(cat.declarations().contains("solve(options:"));
+        assert!(cat.resolve("solve").is_none());
     }
 }

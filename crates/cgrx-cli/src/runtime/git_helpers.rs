@@ -296,9 +296,10 @@ pub(super) struct GitBlobBatch {
 }
 
 impl GitBlobBatch {
-    pub(super) fn spawn(root: &Path) -> Result<Self, RuntimeError> {
+    pub(super) fn spawn(root: &Path, replacements: bool) -> Result<Self, RuntimeError> {
+        let args = ["--no-replace-objects", "cat-file", "--batch"];
         let mut child = Command::new(crate::git_executable())
-            .args(["cat-file", "--batch"])
+            .args(if replacements { &args[1..] } else { &args })
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

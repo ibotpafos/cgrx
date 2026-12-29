@@ -357,7 +357,11 @@ fn serve_snapshot(root: &Path, state: &Path) -> Result<(), String> {
         if line != SNAPSHOT {
             return Err("expected snapshot request".to_owned());
         }
-        let snapshot = snapshots.refresh(root).map_err(|e| e.to_string())?;
+        let snapshot = match snapshots.refresh(root) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) if error.code() == "revision_changed" => None,
+            Err(error) => return Err(error.to_string()),
+        };
         let encoded = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
         send(&format!("0\t{encoded}"))?;
     }

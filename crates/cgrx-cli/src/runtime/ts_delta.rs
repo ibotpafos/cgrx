@@ -1,4 +1,4 @@
-//! Refresh a native overlay without carrying dependency decisions across snapshots.
+//! Refresh text-only native edits and TypeScript dependency changes.
 use super::*;
 use std::ops::Range;
 
@@ -41,34 +41,47 @@ impl Delta {
         path: &str,
         new: &mut extraction::ExtractedPath,
     ) -> Option<Range<usize>> {
-        let old = stored.ts_files.get(path)?;
-        let facts = new.ts_file.as_ref()?;
-        if !ts(path)
-            || path.ends_with(".d.ts")
-            || old.inventory_only
-            || stored.path_hashes.get(path) != Some(&old.source_hash)
-            || !new.parser_error_ranges.is_empty()
+        if !new.parser_error_ranges.is_empty()
             || stored
                 .coverage
                 .parser_error_ranges
                 .iter()
                 .any(|r| r.path == path)
-            || [&old.facts, facts].iter().any(|f| {
-                !f.valid
-                    || f.declaration_facts
-                        .as_ref()
-                        .is_none_or(|d| d.ambient_augmentation || !d.augmentations.is_empty())
-            })
         {
             return None;
         }
+        let ts_facts = if ts(path) {
+            let old = stored.ts_files.get(path)?;
+            let facts = new.ts_file.as_ref()?;
+            if path.ends_with(".d.ts")
+                || old.inventory_only
+                || stored.path_hashes.get(path) != Some(&old.source_hash)
+                || [&old.facts, facts].iter().any(|f| {
+                    !f.valid
+                        || f.declaration_facts
+                            .as_ref()
+                            .is_none_or(|d| d.ambient_augmentation || !d.augmentations.is_empty())
+                })
+            {
+                return None;
+            }
+            Some((&old.facts, facts))
+        } else {
+            // Rust name resolution also depends on Cargo-facing file facts.
+            // Structural Rust edits use the complete resolver.
+            let facts = new.rust_file.as_ref()?;
+            if stored.rust_files.get(path) != Some(facts) || !new.dynamic_dispatch.is_empty() {
+                return None;
+            }
+            None
+        };
         let start = stored.documents.partition_point(|d| d.path.as_str() < path);
         let end = stored
             .documents
             .partition_point(|d| d.path.as_str() <= path);
         let previous = &stored.documents[start..end];
         new.documents.sort_by_key(|d| (d.span_start, d.node_id));
-        if &old.facts == facts
+        if ts_facts.is_none_or(|(old, new)| old == new)
             && previous.len() == new.documents.len()
             && previous.iter().zip(&new.documents).all(|(a, b)| {
                 let mut copy = a.clone();
@@ -81,9 +94,10 @@ impl Delta {
             self.unchanged_edges.insert(path.to_owned());
             return Some(start..end);
         }
+        let (old, facts) = ts_facts?;
         self.structural.insert(path.to_owned());
         self.imports_changed |=
-            ts_helpers::ts_module_specifiers(&old.facts) != ts_helpers::ts_module_specifiers(facts);
+            ts_helpers::ts_module_specifiers(old) != ts_helpers::ts_module_specifiers(facts);
         for doc in previous
             .iter()
             .chain(&new.documents)
@@ -145,13 +159,7 @@ impl Delta {
     }
 
     pub fn apply(self, stored: &mut StoredIndex, paths: &mut ts_helpers::ModulePaths) {
-        for arc in &mut stored.arcs {
-            if let Some(e) = &mut arc.evidence
-                && self.unchanged_edges.contains(&e.path)
-            {
-                e.source_hash = stored.path_hashes[&e.path];
-            }
-        }
+        scan_helpers::rebase_arc_evidence(stored, &self.unchanged_edges);
         if self.structural.is_empty() {
             return;
         }

@@ -145,7 +145,19 @@ impl TaskIndex {
                     .filter(|s| s.len() >= 4 && symbol.contains(s.as_str()))
                     .count()
                     .min(names);
-                let score = 7 * names + 2 * paths + 3 * bodies + 2 * full;
+                // A module and file can identify an entry point named only "main".
+                let path_weight = if paths >= 2
+                    && paths == terms.len()
+                    && std::path::Path::new(&doc.path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| tokens.iter().any(|t| stem.eq_ignore_ascii_case(t)))
+                {
+                    7
+                } else {
+                    2
+                };
+                let score = 7 * names + path_weight * paths + 3 * bodies + 2 * full;
                 ranked.push((
                     body_only,
                     test_document(doc),
@@ -160,6 +172,25 @@ impl TaskIndex {
         ranked.sort_unstable();
         ranked.into_iter().map(|row| &docs[row.6]).collect()
     }
+}
+
+#[test]
+fn matching_module_and_filename_outrank_a_partial_symbol() {
+    let mut docs = Vec::new();
+    for (path, body) in [
+        ("auth.py", "def prepare(): pass"),
+        ("deploy/chat/prepare.py", "def main(): pass"),
+    ] {
+        docs.extend(
+            super::extraction::extract_path(path, body.as_bytes())
+                .unwrap()
+                .documents,
+        );
+    }
+    let index = TaskIndex::build(&docs);
+    let first = |task| index.select(task, &docs, |_| true)[0].path.as_str();
+    assert_eq!(first("chat prepare"), "deploy/chat/prepare.py");
+    assert_eq!(first("prepare"), "auth.py");
 }
 
 // Conservative query expansion for common development vocabulary. Keep

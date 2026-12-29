@@ -109,6 +109,12 @@ fn corrupted_observation_snapshot_fails_closed() {
         store.load(REVISION).unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
+    assert_eq!(
+        ObservationStore::status_for_snapshot(&root, &snapshot())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
 }
 
 #[test]
@@ -119,6 +125,18 @@ fn status_and_dry_run_prune_are_non_mutating() {
     let before = revision_bytes(&root);
 
     let status = store.status(Some(REVISION)).unwrap();
+    assert_eq!(
+        ObservationStore::status_for_snapshot(&root, &snapshot()).unwrap(),
+        status
+    );
+    let mut stale = snapshot();
+    stale.graph_generation += 1;
+    assert_eq!(
+        ObservationStore::status_for_snapshot(&root, &stale)
+            .unwrap()
+            .revisions,
+        0
+    );
     let prune = store.prune_before(1, true).unwrap();
 
     assert_eq!(status.batches, 1);

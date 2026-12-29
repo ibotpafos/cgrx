@@ -219,11 +219,10 @@ impl Runtime {
     }
 
     pub fn runtime_evidence_status(&self) -> Result<ObservationStatus, RuntimeError> {
-        if self.load_current_observations()?.is_none() {
+        if self.stored.snapshot.repo_revision == super::git_helpers::UNBORN_REVISION {
             return Ok(ObservationStatus::default());
         }
-        ObservationStore::open(&self.state_root)
-            .and_then(|store| store.status(Some(&self.stored.snapshot.repo_revision)))
+        ObservationStore::status_for_snapshot(&self.state_root, &self.stored.snapshot)
             .map_err(|error| RuntimeError::new("cgrx.runtime_evidence_store", error.to_string()))
     }
 
